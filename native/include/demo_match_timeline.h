@@ -74,6 +74,15 @@ struct MatchTimelineRound {
   std::size_t sharpTurns = 0;
 };
 
+// Active round interval from round start/active to round_win/stalemate (leaving
+// inter-round post-win/setup intervals outside segments so the timeline can show gaps).
+struct RoundSegment {
+  std::int32_t startTick = 0;
+  std::int32_t endTick = 0;
+  std::int32_t winnerTeam = 0;    // 2 = RED, 3 = BLU, 0 = draw/undecided
+  bool hasWin = false;
+};
+
 struct MatchTimelineReport {
   bool valid = false;             // false: the demo carried no game events at all
   std::int32_t serverToEntryOffset = 0;
@@ -100,6 +109,7 @@ struct MatchTimelineReport {
   std::size_t killsWithTeam = 0;
   std::size_t teamResolveQueries = 0;
   std::vector<MatchTimelineRound> rounds;
+  std::vector<RoundSegment> roundSegments;
   std::vector<MatchTimelineKill> kills;
 };
 

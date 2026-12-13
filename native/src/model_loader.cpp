@@ -49,6 +49,9 @@ constexpr std::size_t kVtxModelStride = 8;
 constexpr std::size_t kVtxLodStride = 12;
 constexpr std::size_t kVtxMeshStride = 9;
 constexpr std::size_t kVtxStripGroupStride = 25;
+constexpr std::size_t kVtxStripStride = 27;
+constexpr std::uint8_t kVtxStripIsTrilist = 0x01u;
+constexpr std::uint8_t kVtxStripIsTristrip = 0x02u;
 constexpr std::size_t kVtxIndexStride = 2;
 // OptimizedModel::Vertex_t is packed: boneWeightIndex[3], numBones,
 // origMeshVertID (uint16), and boneID[3] = 9 bytes.
@@ -216,7 +219,7 @@ void parseVvd(const Bytes& b, ModelMetadata& out) {
   }
   std::uint32_t numFixups = 0, fixupTableStart = 0;
   readAt(b, 48, numFixups); readAt(b, 52, fixupTableStart);
-  if (numFixups <= 4096 && fixupTableStart != 0
+  if (numFixups <= 65536 && fixupTableStart != 0
       && rangeFits(fixupTableStart, numFixups, 12, b.size())) {
     out.vvdFixups.reserve(numFixups);
     for (std::uint32_t i = 0; i < numFixups; ++i) {
@@ -317,7 +320,9 @@ bool parseVtxHierarchyWithStrides(const Bytes& b, ModelMetadata& out, std::size_
           for (std::uint32_t group = 0; group < groupCount; ++group) {
             const auto groupOff = meshOff + groupRel + group * stripGroupStride;
             std::uint32_t vertexCount = 0, vertexRel = 0, indexCount = 0, indexRel = 0;
+            std::uint32_t numStrips = 0, stripRel = 0;
             readAt(b, groupOff, vertexCount); readAt(b, groupOff + 4, vertexRel); readAt(b, groupOff + 8, indexCount); readAt(b, groupOff + 12, indexRel);
+            readAt(b, groupOff + 16, numStrips); readAt(b, groupOff + 20, stripRel);
             if (vertexCount == 0 || indexCount < 3 || vertexCount > 4000000 || indexCount > 12000000
                 || !rangeFits(groupOff + vertexRel, vertexCount, vertexStride, b.size())
                 || !rangeFits(groupOff + indexRel, indexCount, kVtxIndexStride, b.size())) {
@@ -340,43 +345,101 @@ bool parseVtxHierarchyWithStrides(const Bytes& b, ModelMetadata& out, std::size_
                 out.vtxLodOids.push_back(std::move(fresh));
                 lodOids = &out.vtxLodOids.back();
               }
+              std::vector<std::uint32_t> groupOids;
+              groupOids.reserve(vertexCount);
               for (std::uint32_t i = 0; i < vertexCount; ++i) {
                 std::uint16_t slotOid = 0;
                 if (!readAt(b, groupOff + vertexRel + i * vertexStride + 4, slotOid)) break;
-                if (std::find(lodOids->oids.begin(), lodOids->oids.end(), slotOid) == lodOids->oids.end()) {
-                  lodOids->oids.push_back(slotOid);
-                }
+                groupOids.push_back(slotOid);
               }
+              lodOids->oids.insert(lodOids->oids.end(), groupOids.begin(), groupOids.end());
+              std::sort(lodOids->oids.begin(), lodOids->oids.end());
+              lodOids->oids.erase(std::unique(lodOids->oids.begin(), lodOids->oids.end()), lodOids->oids.end());
             }
-            ModelIndexDescriptor descriptor{bp, model, lod, mesh, group, static_cast<std::uint32_t>(groupOff + indexRel), indexCount, static_cast<std::uint32_t>(groupOff + vertexRel), vertexCount, static_cast<std::uint32_t>(out.renderIndices.size()), indexCount};
             const auto renderStart = out.renderIndices.size();
             bool conversionOk = true;
-            for (std::uint32_t i = 0; i < indexCount; ++i) {
-              std::uint16_t localIndex = 0;
-              readAt(b, groupOff + indexRel + i * kVtxIndexStride, localIndex);
-              if (localIndex >= vertexCount) { ++d.vtxOutOfBoundsCount; conversionOk = false; break; }
-              std::uint16_t originalIndex = 0;
+            const auto resolveVertex = [&](std::uint16_t localIndex, std::uint16_t& originalIndex) -> bool {
+              if (localIndex >= vertexCount) {
+                ++d.vtxOutOfBoundsCount;
+                return false;
+              }
               if (!readAt(b, groupOff + vertexRel + localIndex * vertexStride + 4, originalIndex)
-                  || originalIndex >= out.vertices.size()) { ++d.vtxOutOfBoundsCount; conversionOk = false; break; }
-              // The draw index is the strip-group's local index: it is the
-              // position inside the VVD model vertex block once the model base
-              // is added. origMeshVertID is kept only as a fallback.
-              out.renderIndices.push_back(localIndex);
-              out.renderIndicesOriginal.push_back(originalIndex);
+                  || originalIndex >= out.vertices.size()) {
+                ++d.vtxOutOfBoundsCount;
+                return false;
+              }
+              return true;
+            };
+            const auto emitTriangle = [&](std::uint16_t l0, std::uint16_t l1, std::uint16_t l2) -> bool {
+              std::uint16_t o0 = 0, o1 = 0, o2 = 0;
+              if (!resolveVertex(l0, o0) || !resolveVertex(l1, o1) || !resolveVertex(l2, o2)) return false;
+              if (l0 == l1 || l1 == l2 || l0 == l2) {
+                ++d.vtxDegenerateTriangleCount;
+                return true;
+              }
+              out.renderIndices.push_back(l0);
+              out.renderIndicesOriginal.push_back(o0);
+              out.renderIndices.push_back(l1);
+              out.renderIndicesOriginal.push_back(o1);
+              out.renderIndices.push_back(l2);
+              out.renderIndicesOriginal.push_back(o2);
+              return true;
+            };
+
+            const bool hasValidStrips = numStrips > 0 && numStrips <= 65536 && stripRel != 0
+              && rangeFits(groupOff + stripRel, numStrips, kVtxStripStride, b.size());
+            if (hasValidStrips) {
+              for (std::uint32_t s = 0; s < numStrips && conversionOk; ++s) {
+                const auto stripOff = groupOff + stripRel + s * kVtxStripStride;
+                std::uint32_t stripNumIndices = 0, stripIndexOffset = 0;
+                std::uint8_t stripFlags = 0;
+                readAt(b, stripOff, stripNumIndices);
+                readAt(b, stripOff + 4, stripIndexOffset);
+                readAt(b, stripOff + 18, stripFlags);
+                if (stripIndexOffset > indexCount || stripNumIndices > indexCount - stripIndexOffset) {
+                  ++d.vtxOutOfBoundsCount;
+                  conversionOk = false;
+                  break;
+                }
+                if ((stripFlags & kVtxStripIsTristrip) != 0) {
+                  for (std::uint32_t k = 0; k + 2 < stripNumIndices; ++k) {
+                    std::uint16_t l0 = 0, l1 = 0, l2 = 0;
+                    const std::uint32_t odd = k & 1u;
+                    readAt(b, groupOff + indexRel + (stripIndexOffset + k) * kVtxIndexStride, l0);
+                    readAt(b, groupOff + indexRel + (stripIndexOffset + k + (odd ? 2u : 1u)) * kVtxIndexStride, l1);
+                    readAt(b, groupOff + indexRel + (stripIndexOffset + k + (odd ? 1u : 2u)) * kVtxIndexStride, l2);
+                    if (!emitTriangle(l0, l1, l2)) { conversionOk = false; break; }
+                  }
+                } else {
+                  const std::uint32_t triIndices = (stripNumIndices / 3u) * 3u;
+                  for (std::uint32_t i = 0; i < triIndices; i += 3u) {
+                    std::uint16_t l0 = 0, l1 = 0, l2 = 0;
+                    readAt(b, groupOff + indexRel + (stripIndexOffset + i) * kVtxIndexStride, l0);
+                    readAt(b, groupOff + indexRel + (stripIndexOffset + i + 1u) * kVtxIndexStride, l1);
+                    readAt(b, groupOff + indexRel + (stripIndexOffset + i + 2u) * kVtxIndexStride, l2);
+                    if (!emitTriangle(l0, l1, l2)) { conversionOk = false; break; }
+                  }
+                }
+              }
+            } else {
+              const std::uint32_t triIndices = (indexCount / 3u) * 3u;
+              for (std::uint32_t i = 0; i < triIndices; i += 3u) {
+                std::uint16_t l0 = 0, l1 = 0, l2 = 0;
+                readAt(b, groupOff + indexRel + i * kVtxIndexStride, l0);
+                readAt(b, groupOff + indexRel + (i + 1u) * kVtxIndexStride, l1);
+                readAt(b, groupOff + indexRel + (i + 2u) * kVtxIndexStride, l2);
+                if (!emitTriangle(l0, l1, l2)) { conversionOk = false; break; }
+              }
             }
-            if (!conversionOk) {
+            if (!conversionOk || out.renderIndices.size() - renderStart < 3) {
               out.renderIndices.resize(renderStart);
               out.renderIndicesOriginal.resize(renderStart);
               continue;
             }
-            d.vtxIndexCount += indexCount;
+            const auto emittedCount = static_cast<std::uint32_t>(out.renderIndices.size() - renderStart);
+            ModelIndexDescriptor descriptor{bp, model, lod, mesh, group, static_cast<std::uint32_t>(groupOff + indexRel), indexCount, static_cast<std::uint32_t>(groupOff + vertexRel), vertexCount, static_cast<std::uint32_t>(renderStart), emittedCount};
+            d.vtxIndexCount += emittedCount;
             ++d.vtxDescriptorCount;
-            for (std::uint32_t i = 0; i + 2 < indexCount; i += 3) {
-              const auto a = out.renderIndices[renderStart + i];
-              const auto bIndex = out.renderIndices[renderStart + i + 1];
-              const auto c = out.renderIndices[renderStart + i + 2];
-              if (a == bIndex || a == c || bIndex == c) ++d.vtxDegenerateTriangleCount;
-            }
             out.indices.push_back(descriptor);
           }
         }
@@ -741,6 +804,10 @@ void decodeMeshMaterials(const Bytes& b, ModelMetadata& out) {
     candidate.slots.resize(out.bodyParts.size());
     candidate.modelVertexBase.clear();
     candidate.modelVertexBase.resize(out.bodyParts.size());
+    candidate.meshVertexOffsets.clear();
+    candidate.meshVertexOffsets.resize(out.bodyParts.size());
+    candidate.meshVertexCounts.clear();
+    candidate.meshVertexCounts.resize(out.bodyParts.size());
     for (std::size_t bp = 0; bp < out.bodyParts.size(); ++bp) {
       const auto& part = out.bodyParts[bp];
       if (part.modelCount < 0 || part.modelIndex < 0) { candidate.reason = "bodypart declares a negative model count or table offset"; return false; }
@@ -754,6 +821,8 @@ void decodeMeshMaterials(const Bytes& b, ModelMetadata& out) {
         + bp * bodyPartStride + static_cast<std::size_t>(part.modelIndex);
       candidate.slots[bp].resize(static_cast<std::size_t>(part.modelCount));
       candidate.modelVertexBase[bp].resize(static_cast<std::size_t>(part.modelCount));
+      candidate.meshVertexOffsets[bp].resize(static_cast<std::size_t>(part.modelCount));
+      candidate.meshVertexCounts[bp].resize(static_cast<std::size_t>(part.modelCount));
       for (std::int32_t model = 0; model < part.modelCount; ++model) {
         const std::size_t modelOff = bodyPartOff + static_cast<std::size_t>(model) * modelStride;
         if (model > 0) candidate.modelStrideExercised = true;
@@ -806,17 +875,26 @@ void decodeMeshMaterials(const Bytes& b, ModelMetadata& out) {
           return false;
         }
         auto& slots = candidate.slots[bp][static_cast<std::size_t>(model)];
+        auto& mOffsets = candidate.meshVertexOffsets[bp][static_cast<std::size_t>(model)];
+        auto& mCounts = candidate.meshVertexCounts[bp][static_cast<std::size_t>(model)];
         slots.reserve(numMeshes);
+        mOffsets.reserve(numMeshes);
+        mCounts.reserve(numMeshes);
         for (std::uint32_t mesh = 0; mesh < numMeshes; ++mesh) {
           if (mesh > 0) candidate.meshStrideExercised = true;
           std::int32_t material = -1;
+          std::uint32_t meshNumVerts = 0, meshVertOffset = 0;
           readAt(b, meshBase + mesh * kMeshStride, material);
+          readAt(b, meshBase + mesh * kMeshStride + 8, meshNumVerts);
+          readAt(b, meshBase + mesh * kMeshStride + 12, meshVertOffset);
           if (material < 0 || static_cast<std::uint32_t>(material) >= textureLimit) {
             candidate.reason = "mesh " + std::to_string(mesh) + " names material slot "
               + std::to_string(material) + ", outside the " + std::to_string(out.textureCount) + "-slot texture table";
             return false;
           }
           slots.push_back(material);
+          mCounts.push_back(meshNumVerts);
+          mOffsets.push_back(meshVertOffset);
         }
         candidate.meshCount += numMeshes;
       }
@@ -901,48 +979,77 @@ void decodeMeshMaterials(const Bytes& b, ModelMetadata& out) {
   out.diagnostics.push_back("mesh material table unavailable: " + table.reason);
 }
 
-// The older reading, kept as a last resort and named as such: it is right only
-// where a mesh's strip-group slot happens to equal its storage position.
-void applyModelVertexBaseFallback(ModelMetadata& out, const std::string& reason) {
-  const auto& bases = out.meshMaterials.modelVertexBase;
-  if (!out.meshMaterials.available || bases.empty()) {
-    out.renderIndices = out.renderIndicesOriginal;
-    out.diagnostics.push_back("render indices left as VTX origMeshVertID: pool mapping unavailable ("
-      + reason + ") and no validated model vertex base");
-    return;
+// Reconstruct the flat LOD0 vertex pool via VVD fixups (or direct order when
+// numFixups == 0) and resolve each mesh's origMeshVertID through
+// modelVertexBase + mstudiomesh_t::vertexoffset + origMeshVertID.
+// Handles multi-mesh props and models with unreferenced VVD vertices cleanly.
+bool applyVvdFixupMeshMapping(ModelMetadata& out, const std::string& priorReason) {
+  if (!out.meshMaterials.available || out.renderIndicesOriginal.size() != out.renderIndices.size()
+      || out.vertices.empty()) {
+    return false;
   }
-  auto direct = out.renderIndices;
-  for (const auto& descriptor : out.indices) {
-    if (descriptor.bodyPart >= bases.size()
-        || descriptor.model >= bases[descriptor.bodyPart].size()) {
-      out.renderIndices = out.renderIndicesOriginal;
-      out.diagnostics.push_back("render indices left as VTX origMeshVertID: pool mapping unavailable ("
-        + reason + ") and descriptor (bodyPart " + std::to_string(descriptor.bodyPart)
-        + ", model " + std::to_string(descriptor.model) + ") has no vertex base");
-      return;
+  const std::size_t lod0Cap = !out.vvdLodVertexCounts.empty()
+    ? std::min<std::size_t>(out.vvdLodVertexCounts[0], out.vertices.size())
+    : out.vertices.size();
+  std::vector<std::uint32_t> flatToRaw;
+  if (!out.vvdFixups.empty()) {
+    flatToRaw.reserve(lod0Cap);
+    for (const auto& fixup : out.vvdFixups) {
+      if (fixup.sourceVertexId > out.vertices.size()
+          || fixup.numVertices > out.vertices.size() - fixup.sourceVertexId) {
+        return false;
+      }
+      for (std::uint32_t k = 0; k < fixup.numVertices; ++k) {
+        flatToRaw.push_back(fixup.sourceVertexId + k);
+      }
     }
-    const auto base = bases[descriptor.bodyPart][descriptor.model];
+    if (!out.vvdLodVertexCounts.empty() && flatToRaw.size() != out.vvdLodVertexCounts[0]) {
+      return false;
+    }
+  } else {
+    flatToRaw.resize(lod0Cap);
+    for (std::size_t i = 0; i < lod0Cap; ++i) flatToRaw[i] = static_cast<std::uint32_t>(i);
+  }
+  auto mapped = out.renderIndicesOriginal;
+  for (const auto& descriptor : out.indices) {
+    if (descriptor.bodyPart >= out.meshMaterials.modelVertexBase.size()
+        || descriptor.model >= out.meshMaterials.modelVertexBase[descriptor.bodyPart].size()
+        || descriptor.bodyPart >= out.meshMaterials.meshVertexOffsets.size()
+        || descriptor.model >= out.meshMaterials.meshVertexOffsets[descriptor.bodyPart].size()
+        || descriptor.mesh >= out.meshMaterials.meshVertexOffsets[descriptor.bodyPart][descriptor.model].size()) {
+      return false;
+    }
+    const std::uint64_t modelBase = out.meshMaterials.modelVertexBase[descriptor.bodyPart][descriptor.model];
+    const std::uint64_t meshOff = out.meshMaterials.meshVertexOffsets[descriptor.bodyPart][descriptor.model][descriptor.mesh];
+    const std::uint32_t meshVerts = out.meshMaterials.meshVertexCounts[descriptor.bodyPart][descriptor.model][descriptor.mesh];
     const std::size_t start = descriptor.renderIndexStart;
     const std::size_t count = descriptor.renderIndexCount;
-    if (start > direct.size() || count > direct.size() - start) {
-      out.renderIndices = out.renderIndicesOriginal;
-      out.diagnostics.push_back("render indices left as VTX origMeshVertID: pool mapping unavailable ("
-        + reason + ") and a descriptor render range is outside the decoded index stream");
-      return;
-    }
+    if (start > mapped.size() || count > mapped.size() - start) return false;
     for (std::size_t i = 0; i < count; ++i) {
-      const std::uint64_t rebased = static_cast<std::uint64_t>(direct[start + i]) + base;
-      if (rebased >= out.vertices.size()) {
-        out.renderIndices = out.renderIndicesOriginal;
-        out.diagnostics.push_back("render indices left as VTX origMeshVertID: pool mapping unavailable ("
-          + reason + ") and a rebased index exceeds the VVD vertex count");
-        return;
-      }
-      direct[start + i] = static_cast<std::uint32_t>(rebased);
+      const std::uint32_t oid = mapped[start + i];
+      if (meshVerts > 0 && oid >= meshVerts) return false;
+      const std::uint64_t flatIdx = modelBase + meshOff + oid;
+      if (flatIdx >= flatToRaw.size()) return false;
+      mapped[start + i] = flatToRaw[static_cast<std::size_t>(flatIdx)];
     }
   }
-  out.renderIndices = std::move(direct);
-  out.diagnostics.push_back("render indices fell back to model vertex base + strip-group local index: pool mapping unavailable ("
+  out.renderIndices = std::move(mapped);
+  out.diagnostics.push_back("render indices resolved from VVD fixup pool + MDL mesh vertex offsets ("
+    + priorReason + "; fixups=" + std::to_string(out.vvdFixups.size()) + ")");
+  return true;
+}
+
+// When neither the strict T62 run-check nor VVD fixup+meshOffset mapping can
+// resolve a valid storage index, never leave raw strip-group local indices to
+// read across mesh boundaries (which causes criss-crossing spikes). Zero out
+// unmapped descriptors and emit an explicit refusal diagnostic.
+void applyModelVertexBaseFallback(ModelMetadata& out, const std::string& reason) {
+  if (applyVvdFixupMeshMapping(out, reason)) return;
+  for (auto& descriptor : out.indices) {
+    descriptor.renderIndexCount = 0;
+  }
+  out.renderIndices.clear();
+  out.diagnostics.push_back("render indices skipped: pool mapping and VVD fixup+meshOffset unavailable ("
     + reason + ")");
 }
 

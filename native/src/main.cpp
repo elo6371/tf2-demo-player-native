@@ -1,6 +1,8 @@
 #include "native_renderer.h"
 #include "launcher_surface.h"
 #include "main_launcher_import.h"
+#include "frame_pacing.h"
+#include <deque>
 #include <limits>
 #include "asset_root.h"
 #include "map_lookup.h"
@@ -701,11 +703,17 @@ WorkspaceCameraPose g_pane1FreeCamera;
 std::uint32_t g_freeCameraDragPane = 0;
 bool g_fullscreenFreeCapture = false;
 std::int32_t g_fullscreenFreeTarget[2] = {-1, -1};
+bool g_freeCameraSmoothEnabled = true;
+bool g_rawFreeLookActive = false;
+tf2::native::FreeCameraDampedLook g_freeCameraDampedLook;
+bool g_cameraSplineSmoothEnabled = true;
 
 void releaseFullscreenFreeCapture(HWND window) {
   if (!g_fullscreenFreeCapture) return;
   g_fullscreenFreeCapture = false;
   g_workspaceFreeDrag = false;
+  g_rawFreeLookActive = false;
+  g_freeCameraDampedLook.reset();
   if (GetCapture() == window) ReleaseCapture();
   ShowCursor(TRUE);
 }
@@ -4125,6 +4133,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
       if (!g_workspaceFreeCamera.valid) return false;
       g_workspaceFreeDrag = true;
       g_freeCameraDragPane = 0;
+      g_rawFreeLookActive = false;
+      g_freeCameraDampedLook.reset();
       g_lastMouse = {static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
       SetCapture(window);
       return true;
@@ -4145,6 +4155,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     }
     g_workspaceFreeDrag = true;
     g_freeCameraDragPane = pane;
+    g_rawFreeLookActive = false;
+    g_freeCameraDampedLook.reset();
     g_lastMouse = {static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
     SetCapture(window);
     return true;
@@ -4299,6 +4311,27 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     }
   }
   switch (message) {
+  case WM_INPUT: {
+    if (!g_workspaceFreeDrag && !g_fullscreenFreeCapture) return DefWindowProcW(window, message, wParam, lParam);
+    UINT rawSize = 0;
+    if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, nullptr, &rawSize,
+          sizeof(RAWINPUTHEADER)) != 0 || rawSize == 0 || rawSize > 256u) {
+      return DefWindowProcW(window, message, wParam, lParam);
+    }
+    std::uint8_t rawBuf[256]{};
+    if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, rawBuf, &rawSize,
+          sizeof(RAWINPUTHEADER)) == rawSize) {
+      const auto* raw = reinterpret_cast<const RAWINPUT*>(rawBuf);
+      if (raw->header.dwType == RIM_TYPEMOUSE
+          && (raw->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0
+          && (raw->data.mouse.lLastX != 0 || raw->data.mouse.lLastY != 0)) {
+        g_rawFreeLookActive = true;
+        g_freeCameraDampedLook.addDelta(static_cast<float>(raw->data.mouse.lLastX),
+          static_cast<float>(raw->data.mouse.lLastY));
+      }
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+  }
   case WM_SIZE:
     if (g_renderer) g_renderer->resize(LOWORD(lParam), HIWORD(lParam));
     applyUiLayout(window);
@@ -4340,7 +4373,11 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
   case WM_LBUTTONUP:
     if (g_fullscreenFreeCapture) return 0;
     if (g_workspaceFreeDrag && message == WM_LBUTTONUP) {
+      WorkspaceCameraPose& endCamera =
+        (g_paneSplit && g_freeCameraDragPane == 1u) ? g_pane1FreeCamera : g_workspaceFreeCamera;
+      g_freeCameraDampedLook.step(endCamera.pitch, endCamera.yaw, 1.0f, false);
       g_workspaceFreeDrag = false;
+      g_rawFreeLookActive = false;
       if (GetCapture() == window) ReleaseCapture();
       return 0;
     }
@@ -4476,6 +4513,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
   case WM_CAPTURECHANGED:
     g_workspaceFreeDrag = false;
     g_freeCameraDragPane = 0;
+    g_rawFreeLookActive = false;
+    g_freeCameraDampedLook.reset();
     g_orbiting = false;
     return 0;
   case WM_RBUTTONDOWN: {
@@ -4508,14 +4547,16 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
       static_cast<int>(static_cast<short>(HIWORD(lParam))), "hover");
     if (g_workspaceFreeDrag) {
       const POINT current{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
-      // §17.4: the drag turns the pose of the pane it started in. In a
-      // single-pane window g_freeCameraDragPane is 0, so this is the pane-0 pose
-      // with the same arithmetic as before, now taken from the shared helper.
-      WorkspaceCameraPose& dragCamera =
-        (g_paneSplit && g_freeCameraDragPane == 1u) ? g_pane1FreeCamera : g_workspaceFreeCamera;
-      tf2::native::applyFreeCameraDrag(dragCamera.pitch, dragCamera.yaw,
-        static_cast<float>(current.x - g_lastMouse.x),
-        static_cast<float>(current.y - g_lastMouse.y));
+      // §17.4: when WM_INPUT delivers relative mouse motion, Raw Input owns the
+      // free-look deltas (preventing screen-edge clamping & DPI drift); synthetic
+      // probes that only post WM_MOUSEMOVE still fall through here cleanly.
+      if (!g_rawFreeLookActive) {
+        WorkspaceCameraPose& dragCamera =
+          (g_paneSplit && g_freeCameraDragPane == 1u) ? g_pane1FreeCamera : g_workspaceFreeCamera;
+        tf2::native::applyFreeCameraDrag(dragCamera.pitch, dragCamera.yaw,
+          static_cast<float>(current.x - g_lastMouse.x),
+          static_cast<float>(current.y - g_lastMouse.y));
+      }
       g_lastMouse = current;
       return 0;
     }
@@ -5100,6 +5141,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             g_fullscreenFreeCapture = true;
             g_workspaceFreeDrag = true;
             g_freeCameraDragPane = pane;
+            g_rawFreeLookActive = false;
+            g_freeCameraDampedLook.reset();
             ShowCursor(FALSE);
           }
         }
@@ -5537,6 +5580,10 @@ int WINAPI wWinMain(HINSTANCE processInstance, HINSTANCE, PWSTR, int showCommand
     nullptr, nullptr, processInstance, nullptr);
   if (!window) return 11;
   g_productWindow = window;
+  {
+    RAWINPUTDEVICE rawMouse{0x01u, 0x02u, 0u, window};
+    RegisterRawInputDevices(&rawMouse, 1u, sizeof(rawMouse));
+  }
   if (g_d2dShellMode) applyD2dStartupWindowSize(window);
   {
     RECT createdClient{};
@@ -10427,9 +10474,47 @@ bool outlineVertexExtent = false;
     }
     return false;
   };
+  struct DeferredAttachTexture {
+    std::string cacheKey;
+    std::uint32_t materialSlot = 0;
+    std::uint32_t skinFamily = 0;
+    std::vector<std::uint8_t> rgba;
+    UINT width = 0;
+    UINT height = 0;
+    std::string vtfPath;
+    bool lowMemory = false;
+  };
+  std::deque<DeferredAttachTexture> pendingAttachTextures;
+  const auto drainPendingAttachTextures = [&](double budgetMs) {
+    const double startMs = tf2::native::main_internal::traceNowMs();
+    std::size_t drained = 0;
+    while (!pendingAttachTextures.empty()) {
+      if (budgetMs > 0.0 && drained > 0u
+          && (tf2::native::main_internal::traceNowMs() - startMs) >= budgetMs) {
+        break;
+      }
+      auto tex = std::move(pendingAttachTextures.front());
+      pendingAttachTextures.pop_front();
+      const double texUpStartMs = g_perfScene.active ? tf2::native::main_internal::traceNowMs() : 0.0;
+      const bool texUploaded = renderer.uploadEntityModelTexture(tex.cacheKey, tex.materialSlot,
+            tex.skinFamily, tex.rgba, tex.width, tex.height);
+      if (g_perfScene.active) {
+        g_perfScene.attachUploadMs += tf2::native::main_internal::traceNowMs() - texUpStartMs;
+      }
+      if (!texUploaded) {
+        traceFmt("attach: texture result=refused key=%s slot=%u family=%u lastError=0x%08lX",
+          tex.cacheKey.c_str(), tex.materialSlot, tex.skinFamily,
+          static_cast<unsigned long>(renderer.lastError()));
+      } else if (tex.lowMemory) {
+        traceResourceMemory("after-attachment-upload");
+      }
+      ++drained;
+    }
+  };
   const auto commitAttachMeshPayload = [&](PreparedAttachPayload&& payload,
                                            MeshSupplyBooks& books,
-                                           std::unordered_set<std::string>& tried) -> std::string {
+                                           std::unordered_set<std::string>& tried,
+                                           double textureUploadBudgetMs = 0.0) -> std::string {
     const char* stage = payload.stage ? payload.stage : "attach";
     if (!tried.insert(payload.normalizedPath).second) {
       ++books.requests;
@@ -10450,6 +10535,7 @@ bool outlineVertexExtent = false;
         payload.failStage.c_str(), payload.modelPath.c_str(), payload.failReason.c_str());
       return std::string();
     }
+    const double commitStartMs = textureUploadBudgetMs > 0.0 ? tf2::native::main_internal::traceNowMs() : 0.0;
     const double meshUpStartMs = g_perfScene.active ? tf2::native::main_internal::traceNowMs() : 0.0;
     const bool meshUploaded = renderer.uploadEntityModelMesh(payload.cacheKey, payload.vertices, payload.runs,
           payload.priority, false, &books == &cosmeticMeshBooks);
@@ -10470,10 +10556,17 @@ bool outlineVertexExtent = false;
     }
     std::size_t painted = 0;
     const bool lowMemoryAttachment = renderer.settings().preset == tf2::native::QualityPreset::LowMemory;
-    for (const auto& tex : payload.decodedTextures) {
+    for (auto& tex : payload.decodedTextures) {
       if (!tex.decoded) {
         traceFmt("attach: texture result=decode-failed key=%s slot=%u family=%u path=%s",
           payload.cacheKey.c_str(), tex.materialSlot, tex.skinFamily, tex.vtfPath.c_str());
+        continue;
+      }
+      if (textureUploadBudgetMs > 0.0 && painted > 0u
+          && (tf2::native::main_internal::traceNowMs() - commitStartMs) >= textureUploadBudgetMs) {
+        pendingAttachTextures.push_back(DeferredAttachTexture{
+          payload.cacheKey, tex.materialSlot, tex.skinFamily, std::move(tex.rgba),
+          tex.width, tex.height, tex.vtfPath, lowMemoryAttachment});
         continue;
       }
       const double texUpStartMs = g_perfScene.active ? tf2::native::main_internal::traceNowMs() : 0.0;
@@ -13140,7 +13233,8 @@ bool outlineVertexExtent = false;
     // does not have to infer it from an argument nobody passed.
     traceFmt("ui: shell mode=d2d switch=%s size=940x640", g_d2dShellModeReason);
   }
-  renderer.setFrameTimingEnabled(tf2::native::main_internal::traceActive());
+  tf2::native::FramePacingMonitor framePacingMonitor;
+  renderer.setFrameTimingEnabled(tf2::native::main_internal::traceActive() || framePacingMonitor.enabled());
   renderer.setGpuFrameTimingEnabled(interactivePlayback && tf2::native::main_internal::traceActive());
   // D-95 (J) reading: the flags the device was created with and the adapter it
   // landed on. One line per run, none at all when the trace is closed.
@@ -17822,6 +17916,43 @@ bool outlineVertexExtent = false;
     bool inFlightIsCosmetic = false;
     std::string lastQueueTraceSignature;
   };
+  std::vector<std::uint8_t> scratchInterpolatedPoseSlots;
+  std::vector<tf2::native::EntityModelDrawInstance> scratchEntityDraws;
+  std::vector<tf2::native::EntityMarker> scratchFallbackMarkers;
+  std::vector<std::array<float, 16>> scratchEntityBoneMatrices;
+  std::unordered_map<std::int32_t, std::pair<int, float>> scratchAttachOwnerVisibility;
+  struct RankedHolder {
+    std::size_t candidateIdx = 0;
+    int tier = 2;
+    float distSq = 0.0f;
+    std::size_t entityIdx = 0;
+  };
+  std::vector<RankedHolder> scratchRankedHolders;
+  std::unordered_set<std::string> scratchAttachSignatures;
+  struct CosmeticDraw {
+    std::int32_t ownerEntityIndex = -1;
+    std::int32_t wearableEntityIndex = -1;
+    std::string cacheKey;
+    std::string modelPath;
+    std::uint32_t skinFamily = 0;
+    std::uint32_t familyCount = 0;
+  };
+  std::unordered_map<std::int32_t, std::vector<CosmeticDraw>> scratchCosmeticsByOwner;
+  std::unordered_map<int, std::vector<int>> scratchCosmeticItemsByOwner;
+  std::unordered_set<std::int32_t> scratchCosmeticOwnedEntities;
+  std::unordered_set<std::string> scratchCosmeticSignatures;
+  std::unordered_set<std::int32_t> scratchDrawnBodyEntities;
+  struct RankedCosmetic {
+    std::size_t rowIdx = 0;
+    int tier = 2;
+    float distSq = 0.0f;
+    std::int32_t ownerIndex = -1;
+  };
+  std::vector<RankedCosmetic> scratchRankedCosmetics;
+  scratchEntityDraws.reserve(96);
+  scratchFallbackMarkers.reserve(32);
+  scratchEntityBoneMatrices.reserve(1024);
+
   AsyncAttachCoordinator asyncAttach;
   const bool interactivePacing = interactivePlayback && captureFramePath.empty()
     && captureSequenceDir.empty();
@@ -18303,12 +18434,13 @@ bool outlineVertexExtent = false;
     const bool interpolatePlaybackFrame = !g_playback.paused
       && ((cameraInterp && g_cameraDemoViewUsable && g_scenePovEye.offsetApplied)
           || (interactivePlayback && g_entityInterpLimits.enabled));
+    const bool pendingTexWork = !deferWorkspaceScene && !pendingAttachTextures.empty();
     if (g_renderer && g_playback.enabled
         && (interpolatePlaybackFrame || g_playback.tick != lastSceneTick
           || outlineChanged || damageModeChanged
-          || trajectoryChanged || observerChanged || viewModelLoadReady || attachLoadReady)
+          || trajectoryChanged || observerChanged || viewModelLoadReady || attachLoadReady || pendingTexWork)
         && !deferWorkspaceScene) {
-      g_perfScene.active = tf2::native::main_internal::traceActive();
+      g_perfScene.active = tf2::native::main_internal::traceActive() || framePacingMonitor.enabled();
       g_perfScene.reset();
       renderer.resetFrameUploadTiming();
       pendingSceneAttach.clear();
@@ -18456,9 +18588,9 @@ bool outlineVertexExtent = false;
             demoNetworkSummary.packetServerTicks, demoNetworkSummary.packetServerTickKnown,
             g_playbackControl.fractionalTick())
         : tf2::native::ServerTickSample{};
-      const bool smoothStvAnimation = animationClockSample.known
-        && demoHeader.recordingType == tf2::native::DemoRecordingType::SourceTv;
-      std::vector<std::uint8_t> interpolatedPoseSlots;
+      const bool smoothStvAnimation = animationClockSample.known;
+      auto& interpolatedPoseSlots = scratchInterpolatedPoseSlots;
+      interpolatedPoseSlots.clear();
       if (g_entityInterpLimits.enabled && sceneTickResolved && sceneTickKnown) {
         const double interpStartMs = g_perfScene.active ? tf2::native::main_internal::traceNowMs() : 0.0;
         interpolatedPoseSlots = interpolateSceneEntities(sceneSnapshot, demoNetworkSummary,
@@ -18703,7 +18835,8 @@ bool outlineVertexExtent = false;
                    && (std::strcmp(g_scenePovEye.source, "camera") == 0
                      || std::strcmp(g_scenePovEye.source, "camera-backfill") == 0)) {
           sample = interpolateDemoCamera(demoNetworkSummary, clock.tick,
-            firstPacketTick + playbackTick, g_playback.tickRate, g_scenePovEye.rowTick);
+            firstPacketTick + playbackTick, g_playback.tickRate, g_scenePovEye.rowTick,
+            interactivePacing && !captureArmed && g_cameraSplineSmoothEnabled);
           if (!sample.held) {
             std::copy_n(sample.eye, 3, g_scenePovEye.eye);
             g_scenePovEye.offsetZ = sample.offsetZ;
@@ -19446,14 +19579,12 @@ bool outlineVertexExtent = false;
         traceFmt("scene: buildInstances=%zu requests=%zu states=%zu scanned=%zu classLookups=%zu cap=256",
           modelInstances.size(), resolverStats.instanceRequests, currentEntityStates.size(),
           resolverStats.fallbackEntitiesScanned, resolverStats.classLookups);
-        std::vector<tf2::native::EntityModelDrawInstance> draws;
-        std::vector<tf2::native::EntityMarker> fallbackMarkers;
-        // Every skinned instance's matrices, concatenated. One upload per scene
-        // update; the instances index into it by boneOffset.
-        std::vector<std::array<float, 16>> entityBoneMatrices;
-        draws.reserve(96);
-        fallbackMarkers.reserve(32);
-        entityBoneMatrices.reserve(1024);
+        auto& draws = scratchEntityDraws;
+        auto& fallbackMarkers = scratchFallbackMarkers;
+        auto& entityBoneMatrices = scratchEntityBoneMatrices;
+        draws.clear();
+        fallbackMarkers.clear();
+        entityBoneMatrices.clear();
         if (animationStats.hasObservedTick && sceneTick < animationStats.lastObservedTick) {
           animationStats = AnimationSceneStats{};
           // D-26 item 1: the pure phase is a function of the tick and the
@@ -19975,11 +20106,13 @@ bool outlineVertexExtent = false;
         // "slot read as 0".
         std::size_t attachSlotMissing = 0;
         std::string attachSlotMissingFirst = "-";
+        const double attachTexBudgetMs = (interactivePacing && !captureArmed) ? 3.0 : 0.0;
+        drainPendingAttachTextures(attachTexBudgetMs);
         for (auto& readyPayload : asyncAttach.readyPayloads) {
           if (readyPayload.isCosmetic) {
-            commitAttachMeshPayload(std::move(readyPayload), cosmeticMeshBooks, cosmeticMeshTried);
+            commitAttachMeshPayload(std::move(readyPayload), cosmeticMeshBooks, cosmeticMeshTried, attachTexBudgetMs);
           } else {
-            commitAttachMeshPayload(std::move(readyPayload), attachMeshBooks, attachMeshTried);
+            commitAttachMeshPayload(std::move(readyPayload), attachMeshBooks, attachMeshTried, attachTexBudgetMs);
           }
         }
         asyncAttach.readyPayloads.clear();
@@ -20000,8 +20133,8 @@ bool outlineVertexExtent = false;
           attachCamFwd[1] = cp * std::sin(yawRad);
           attachCamFwd[2] = -std::sin(pitchRad);
         }
-        std::unordered_map<std::int32_t, std::pair<int, float>> attachOwnerVisibility;
-        attachOwnerVisibility.reserve(drawCandidates.size());
+        auto& attachOwnerVisibility = scratchAttachOwnerVisibility;
+        attachOwnerVisibility.clear();
         const auto classifyAttachOrigin = [&](std::int32_t entityId,
             const float (&originVec)[3]) -> std::pair<int, float> {
           if (entityId >= 0 && entityId == attachActiveOwner) {
@@ -20019,14 +20152,8 @@ bool outlineVertexExtent = false;
           return {visTier, distSq};
         };
         if (playerWeaponAttachEnabled) {
-          struct RankedHolder {
-            std::size_t candidateIdx = 0;
-            int tier = 2;
-            float distSq = 0.0f;
-            std::size_t entityIdx = 0;
-          };
-          std::vector<RankedHolder> rankedHolders;
-          rankedHolders.reserve(drawCandidates.size());
+          auto& rankedHolders = scratchRankedHolders;
+          rankedHolders.clear();
           for (std::size_t idx = 0; idx < drawCandidates.size(); ++idx) {
             const auto& holder = drawCandidates[idx];
             if (!holder.transform.hasOrigin || holder.viewModelSkipped) continue;
@@ -20137,31 +20264,14 @@ bool outlineVertexExtent = false;
         std::size_t attachPoseMissing = 0;
         std::size_t attachOverBudget = 0;
         std::size_t attachSkippedStandalone = 0;
-        std::unordered_set<std::string> attachSignatures;
-        // ------------------------------------------------------------ task-41
-        // COSMETICS: resolve the whole frame's wearables ONCE, before the draw
-        // loop, for the same reason the held-weapon pre-pass runs here: a
-        // cosmetic whose owner is in this frame must not ALSO be drawn standing
-        // where the demo left it, and the cull has to happen before the standalone
-        // instance spends a prop slot.
-        //
-        // The table is built from the snapshot the BODIES were drawn from -- the
-        // caller's own resolved states and resolved tick, not a second query --
-        // so a hat can never be placed from a world the bodies are not in.
-        struct CosmeticDraw {
-          std::int32_t ownerEntityIndex = -1;
-          std::int32_t wearableEntityIndex = -1;
-          std::string cacheKey;
-          std::string modelPath;
-          std::uint32_t skinFamily = 0;
-          std::uint32_t familyCount = 0;
-        };
-        // owner entity -> the cosmetics resolved for it, in table order.
-        std::unordered_map<std::int32_t, std::vector<CosmeticDraw>> cosmeticsByOwner;
-        std::unordered_map<int, std::vector<int>> cosmeticItemsByOwner;
-        // Every wearable entity index this stage took ownership of. The standalone
-        // instance of each is culled from the prop pass below.
-        std::unordered_set<std::int32_t> cosmeticOwnedEntities;
+        auto& attachSignatures = scratchAttachSignatures;
+        attachSignatures.clear();
+        auto& cosmeticsByOwner = scratchCosmeticsByOwner;
+        auto& cosmeticItemsByOwner = scratchCosmeticItemsByOwner;
+        auto& cosmeticOwnedEntities = scratchCosmeticOwnedEntities;
+        cosmeticsByOwner.clear();
+        cosmeticItemsByOwner.clear();
+        cosmeticOwnedEntities.clear();
         std::size_t cosmeticExamined = 0;
         // renderable is the TABLE's count and includes rows task-40 routes to the
         // view-model pass; worldRenderable is the subset this stage may touch. The
@@ -20190,7 +20300,8 @@ bool outlineVertexExtent = false;
         std::size_t cosmeticBonesMerged = 0;
         std::size_t cosmeticBonesBindPose = 0;
         std::size_t cosmeticBonesInvalid = 0;
-        std::unordered_set<std::string> cosmeticSignatures;
+        auto& cosmeticSignatures = scratchCosmeticSignatures;
+        cosmeticSignatures.clear();
         // task-41: the TEMPLATE GUARD. task-40 left %s substitution unimplemented,
         // and its resolveWearablePath refuses to set a path source unless the
         // winning candidate is free of placeholders -- so no renderable row can
@@ -20220,10 +20331,8 @@ bool outlineVertexExtent = false;
           cosmeticExamined = cosmeticTable.counters.examined;
           cosmeticRenderable = cosmeticTable.counters.renderable;
           cosmeticWorldRenderable = cosmeticTable.counters.drawPathWorld;
-          // Which player bodies are actually in this frame, by entity index. A
-          // cosmetic whose owner is not drawn has no pose to ride, and the honest
-          // answer is to count it, not to place it.
-          std::unordered_set<std::int32_t> drawnBodyEntities;
+          auto& drawnBodyEntities = scratchDrawnBodyEntities;
+          drawnBodyEntities.clear();
           for (const auto& body : drawCandidates) {
             if (!body.transform.hasOrigin || body.viewModelSkipped) continue;
             const bool bodyIsPlayer = body.className.find("Player") != std::string::npos
@@ -20237,14 +20346,8 @@ bool outlineVertexExtent = false;
               }
             }
           }
-          struct RankedCosmetic {
-            std::size_t rowIdx = 0;
-            int tier = 2;
-            float distSq = 0.0f;
-            std::int32_t ownerIndex = -1;
-          };
-          std::vector<RankedCosmetic> rankedCosmetics;
-          rankedCosmetics.reserve(cosmeticTable.rows.size());
+          auto& rankedCosmetics = scratchRankedCosmetics;
+          rankedCosmetics.clear();
           for (std::size_t rowIdx = 0; rowIdx < cosmeticTable.rows.size(); ++rowIdx) {
             const auto& row = cosmeticTable.rows[rowIdx];
             if (!row.renderable || row.path != tf2::native::WearableDrawPath::World) continue;
@@ -25733,6 +25836,10 @@ bool outlineVertexExtent = false;
         }
       }
       if (pane1Mode == tf2::native::CameraMode::FreeLook && g_pane1FreeCamera.valid) {
+        if (g_workspaceFreeDrag && g_freeCameraDragPane == 1u) {
+          g_freeCameraDampedLook.step(g_pane1FreeCamera.pitch, g_pane1FreeCamera.yaw,
+            static_cast<float>(elapsed), interactivePlayback && g_freeCameraSmoothEnabled);
+        }
         renderer.setPaneCameraDemoViewWorld(1u, g_pane1FreeCamera.eye[0],
           g_pane1FreeCamera.eye[1], g_pane1FreeCamera.eye[2],
           g_pane1FreeCamera.pitch, g_pane1FreeCamera.yaw);
@@ -25970,6 +26077,10 @@ bool outlineVertexExtent = false;
               tf2::native::freeCameraStepDistance(keyDown(VK_SHIFT) != 0,
                 forward != 0 && right != 0, static_cast<float>(elapsed)));
           }
+          if (g_workspaceFreeDrag && g_freeCameraDragPane == 0u) {
+            g_freeCameraDampedLook.step(camera.pitch, camera.yaw,
+              static_cast<float>(elapsed), interactivePlayback && g_freeCameraSmoothEnabled);
+          }
           renderer.setObserverDemoViewWorld(camera.eye[0], camera.eye[1], camera.eye[2], camera.pitch, camera.yaw);
         }
       }
@@ -26048,10 +26159,31 @@ bool outlineVertexExtent = false;
           || g_d2dRuntime.stage() == tf2::native::ShellStage::Workspace;
         renderer.setMapOverviewBlurOpen(g_playback.enabled && workspaceVisible && overviewOpen);
       }
+      const double latencyWaitMs = (interactivePacing && g_renderer) ? renderer.waitForFrameLatency(16u) : 0.0;
       const bool drewFrame = g_renderer && (g_paneSplit
         ? renderer.drawSplit(clearR, clearG, clearB, sceneViewport, g_workspaceSplitFraction)
         : renderer.draw(clearR, clearG, clearB, sceneViewport));
       if (drewFrame) {
+        if (framePacingMonitor.enabled() && interactivePacing && g_playback.enabled && renderedFrames > 0u) {
+          const auto& timing = renderer.frameTimingStats();
+          tf2::native::FramePacingMonitor::Sample sample;
+          sample.frameMs = measuredElapsed * 1000.0;
+          sample.interpMs = g_perfScene.interpMs;
+          sample.uploadMs = g_perfScene.attachUploadMs
+            + timing.uploadEntityMeshMs + timing.uploadEntityTextureMs
+            + timing.uploadEntityInstanceMs + timing.uploadEntityBoneMs
+            + timing.uploadViewModelMeshMs + timing.uploadViewModelTextureMs + timing.uploadViewModelBoneMs;
+          sample.drawPresentMs = timing.drawD3dMs + timing.drawPresentMs;
+          sample.uiD2dMs = timing.drawD2dMs;
+          sample.latencyWaitMs = latencyWaitMs;
+          framePacingMonitor.record(sample);
+          if (framePacingMonitor.shouldEmitPeriodic(120u)) {
+            const std::string line = framePacingMonitor.formatSummaryLine("periodic");
+            OutputDebugStringA((line + "\n").c_str());
+            std::fprintf(stderr, "%s\n", line.c_str());
+            traceFmt("%s", line.c_str());
+          }
+        }
         if (g_paneSplit && sceneViewport) {
           const auto& panes = renderer.paneBoundary();
           if (panes.panes[0].width != reportedWorkspaceLeftWidth
@@ -26351,6 +26483,13 @@ bool outlineVertexExtent = false;
       g_followArgumentRejected, g_followRejectByBucket, g_followQueueCount,
       g_followQueueOverflows, kFollowQueueMax};
     printExitSummaries(exitSummaryInputs);
+  }
+  if (framePacingMonitor.enabled() && framePacingMonitor.summarize().totalFrames > 0u) {
+    const std::string line = framePacingMonitor.formatSummaryLine("final");
+    OutputDebugStringA((line + "\n").c_str());
+    std::fprintf(stderr, "%s\n", line.c_str());
+    std::fflush(stderr);
+    traceFmt("%s", line.c_str());
   }
   // N24 B2-1 (2026-11-20): the exit-path persistence and teardown tail moved to
   // src/main_shutdown.cpp as pure code motion -- the seven steps, their order and

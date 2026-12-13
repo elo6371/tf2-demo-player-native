@@ -971,6 +971,35 @@ void checkWorkspace() {
       "turning off the filter shows all kills");
   }
   {
+    auto gapTimeline = syntheticTimeline();
+    gapTimeline.roundSegments = {
+      {1000, 1750, 2, true},
+      {1900, 2600, 3, true},
+      {2750, 3000, 0, false},
+    };
+    D2dWorkspaceInput input;
+    input.timeline = &gapTimeline;
+    input.playheadPlaybackTick = 1200;
+    const auto layout = tf2::native::computeWorkspaceLayout(940u, 640u, 1.0f);
+    D2dWorkspaceModel model;
+    tf2::native::composeWorkspace(input, layout, model);
+    check(model.roundBars.size() == 3
+        && model.roundBars[0].winnerTeam == 2
+        && model.roundBars[1].winnerTeam == 3
+        && model.roundBars[2].winnerTeam == 0,
+      "workspace round win bars preserve RED, BLU, and draw/open winner states");
+    check(model.roundGaps.size() == 2
+        && model.roundGaps[0].x > model.roundBars[0].x
+        && model.roundGaps[0].w > 0.5f,
+      "workspace round gaps open cleanly between round win and next round start");
+    input.timelinePointerX = model.roundBars[1].x + model.roundBars[1].w * 0.5f;
+    input.timelinePointerY = layout.strip.y + 4.0f;
+    tf2::native::composeWorkspace(input, layout, model);
+    check(model.roundBars[1].hovered && model.roundTooltip.find(L"R2") != std::wstring::npos
+        && model.roundTooltip.find(L"BLU") != std::wstring::npos,
+      "hovering round win bar emits round tooltip with round index and winning team");
+  }
+  {
     const auto layout = tf2::native::computeWorkspaceLayout(940u, 640u, 1.0f);
     D2dWorkspaceInput input;
     const auto reviewTimeline = syntheticTimeline();

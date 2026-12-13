@@ -1695,6 +1695,8 @@ public:
     frameTimingStats_.uploadViewModelBoneMs = 0.0;
   }
   const FrameTimingStats& frameTimingStats() const { return frameTimingStats_; }
+  double waitForFrameLatency(DWORD timeoutMs = 16u);
+  bool waitableSwapChainActive() const { return frameLatencyWaitable_ != nullptr; }
   // D2D step 2 (owner 2026-12-03): the UI shell's pre-present hook. It runs on
   // the last pane of a frame, after every world/HUD pass and before the capture
   // and Present. The renderer unbinds its render target and flushes first, and
@@ -2794,6 +2796,8 @@ private:
   HWND window_ = nullptr;
   UINT width_ = 0;
   UINT height_ = 0;
+  UINT swapChainFlags_ = 0;
+  HANDLE frameLatencyWaitable_ = nullptr;
   Microsoft::WRL::ComPtr<IDXGISwapChain> swapChain_;
   Microsoft::WRL::ComPtr<ID3D11Device> device_;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
@@ -3894,6 +3898,8 @@ private:
   bool frameTimingEnabled_ = false;
   LARGE_INTEGER frameTimingFreq_{};
   FrameTimingStats frameTimingStats_{};
+  std::vector<LeafAmbientCubeFace> entityScratchLeafCubes_;
+  std::vector<std::pair<float, std::size_t>> entityScratchLightCandidates_;
   struct GpuFrameQuery {
     Microsoft::WRL::ComPtr<ID3D11Query> disjoint;
     Microsoft::WRL::ComPtr<ID3D11Query> begin;

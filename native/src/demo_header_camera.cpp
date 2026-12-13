@@ -378,8 +378,40 @@ CameraTickQueryResult queryCameraTickSample(const DemoNetworkSummary& summary, s
   return result;
 }
 
+namespace {
+
+double wrapAngle180Deg(double deltaDeg) {
+  double wrapped = std::fmod(deltaDeg + 180.0, 360.0);
+  if (wrapped < 0.0) wrapped += 360.0;
+  return wrapped - 180.0;
+}
+
+double catmullRomCentripetalAngle(double a0, double a1, double a2, double a3, double t) {
+  // Unwrap relative to a1 along shortest arcs so +-180 crossings stay continuous.
+  const double d01 = wrapAngle180Deg(a1 - a0);
+  const double d12 = wrapAngle180Deg(a2 - a1);
+  const double d23 = wrapAngle180Deg(a3 - a2);
+  const double p0 = a1 - d01;
+  const double p1 = a1;
+  const double p2 = a1 + d12;
+  const double p3 = p2 + d23;
+  const double t2 = t * t;
+  const double t3 = t2 * t;
+  // Tension 0.5 mild Catmull-Rom reduces 66.67 Hz quantized STV stepping without overshoot.
+  const double m1 = 0.5 * (p2 - p0);
+  const double m2 = 0.5 * (p3 - p1);
+  const double h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+  const double h10 = t3 - 2.0 * t2 + t;
+  const double h01 = -2.0 * t3 + 3.0 * t2;
+  const double h11 = t3 - t2;
+  return wrapAngle180Deg(h00 * p1 + h10 * m1 + h01 * p2 + h11 * m2);
+}
+
+} // namespace
+
 DemoCameraInterpolation interpolateDemoCamera(const DemoNetworkSummary& summary,
-    double serverTick, double entryTick, double tickRate, std::int32_t anchorTick) {
+    double serverTick, double entryTick, double tickRate, std::int32_t anchorTick,
+    bool smoothSpline) {
   DemoCameraInterpolation result;
   if (!(serverTick >= 0.0 && serverTick <= INT32_MAX) || !(tickRate > 0.0)
       || !std::isfinite(entryTick) || !summary.viewSamplesOrdered) return result;
@@ -449,6 +481,28 @@ DemoCameraInterpolation interpolateDemoCamera(const DemoNetworkSummary& summary,
   }
   result.eye[2] += result.offsetZ;
   interp_quat::slerpAnglesDeg(startView.angles, nextView->angles, angleFraction, result.angles);
+  if (smoothSpline && nextView >= summary.viewSamples.begin() + 2
+      && nextView + 1 < summary.viewSamples.end()) {
+    const auto& prev0 = *std::prev(nextView, 2);
+    const auto& next2 = *std::next(nextView, 1);
+    const bool validWindow = prev0.hasAngles && next2.hasAngles
+      && prev0.source == startView.source && next2.source == nextView->source
+      && (startView.tick - prev0.tick) > 0 && (next2.tick - nextView->tick) > 0
+      && std::abs(wrapAngle180Deg(startView.angles[1] - prev0.angles[1])) <= 90.0
+      && std::abs(wrapAngle180Deg(nextView->angles[1] - startView.angles[1])) <= 90.0
+      && std::abs(wrapAngle180Deg(next2.angles[1] - nextView->angles[1])) <= 90.0
+      && std::abs(wrapAngle180Deg(nextView->angles[0] - startView.angles[0])) <= 60.0
+      && std::isfinite(prev0.angles[0]) && std::isfinite(prev0.angles[1])
+      && std::isfinite(next2.angles[0]) && std::isfinite(next2.angles[1]);
+    if (validWindow) {
+      const float pitchSmooth = static_cast<float>(catmullRomCentripetalAngle(
+        prev0.angles[0], startView.angles[0], nextView->angles[0], next2.angles[0], angleFraction));
+      const float yawSmooth = static_cast<float>(catmullRomCentripetalAngle(
+        prev0.angles[1], startView.angles[1], nextView->angles[1], next2.angles[1], angleFraction));
+      result.angles[0] = std::clamp(pitchSmooth, -89.0f, 89.0f);
+      result.angles[1] = yawSmooth;
+    }
+  }
   result.held = nullptr;
   return result;
 }

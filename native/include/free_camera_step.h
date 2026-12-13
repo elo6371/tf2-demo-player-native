@@ -69,4 +69,40 @@ inline void applyFreeCameraDrag(float& pitchDegrees, float& yawDegrees,
     -kFreeCameraPitchLimitDegrees, kFreeCameraPitchLimitDegrees);
 }
 
+// Frame-rate independent exponential mouse look smoother for interactive
+// Raw Input (WM_INPUT) free-camera turns: accumulates raw counts without losing
+// precision when the OS cursor hits a monitor edge, and converges smoothly with
+// factor `1 - exp(-stiffness * dt)`.
+struct FreeCameraDampedLook {
+  float pendingDx = 0.0f;
+  float pendingDy = 0.0f;
+  static constexpr float kStiffnessPerSecond = 28.0f;
+
+  void addDelta(float dx, float dy) {
+    pendingDx += dx;
+    pendingDy += dy;
+  }
+
+  void reset() {
+    pendingDx = 0.0f;
+    pendingDy = 0.0f;
+  }
+
+  void step(float& pitchDegrees, float& yawDegrees, float dtSeconds, bool damped) {
+    if (pendingDx == 0.0f && pendingDy == 0.0f) return;
+    float alpha = 1.0f;
+    if (damped && dtSeconds > 0.0f) {
+      alpha = 1.0f - std::exp(-kStiffnessPerSecond * std::min(dtSeconds, 0.25f));
+      if (alpha > 0.999f || (std::abs(pendingDx) < 0.02f && std::abs(pendingDy) < 0.02f)) {
+        alpha = 1.0f;
+      }
+    }
+    const float applyX = pendingDx * alpha;
+    const float applyY = pendingDy * alpha;
+    pendingDx -= applyX;
+    pendingDy -= applyY;
+    applyFreeCameraDrag(pitchDegrees, yawDegrees, applyX, applyY);
+  }
+};
+
 } // namespace tf2::native

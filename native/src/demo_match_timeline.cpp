@@ -134,8 +134,26 @@ MatchTimelineReport buildMatchTimeline(const DemoNetworkSummary& summary,
       round.startServerTick = event.tick;
       report.rounds.push_back(round);
       ++report.roundStarts;
+
+      if (!report.roundSegments.empty() && !report.roundSegments.back().hasWin) {
+        report.roundSegments.back().endTick = event.tick;
+        report.roundSegments.back().hasWin = true;
+      }
+      RoundSegment seg;
+      seg.startTick = event.tick;
+      seg.endTick = event.tick;
+      report.roundSegments.push_back(seg);
+    } else if (event.name == "teamplay_round_active") {
+      if (report.roundSegments.empty() || report.roundSegments.back().hasWin) {
+        RoundSegment seg;
+        seg.startTick = event.tick;
+        seg.endTick = event.tick;
+        report.roundSegments.push_back(seg);
+      }
     } else if (event.name == "teamplay_round_win") {
       ++report.roundWins;
+      std::int32_t team = eventFieldInt(event, "team");
+      if (team != 2 && team != 3) team = eventFieldInt(event, "winteam");
       const std::size_t owner = roundIndexForTick(report.rounds, event.tick);
       // The first win of a round wins: a demo can replay the panel event.
       if (owner < report.rounds.size() && report.rounds[owner].winServerTick == 0) {
@@ -143,14 +161,39 @@ MatchTimelineReport buildMatchTimeline(const DemoNetworkSummary& summary,
         // The winner's team, straight off the event. "team" is what teamplay_round_win
         // carries; the fallback name is only a guard against a decoder that spells it
         // differently, and an unreadable team leaves the stripe grey (never a side).
-        std::int32_t team = eventFieldInt(event, "team");
-        if (team != 2 && team != 3) team = eventFieldInt(event, "winteam");
         if (team == 2 || team == 3) {
           report.rounds[owner].winTeam = team;
           ++report.roundsWithWinTeam;
         }
       }
+      if (!report.roundSegments.empty() && !report.roundSegments.back().hasWin) {
+        auto& seg = report.roundSegments.back();
+        seg.endTick = (std::max)(seg.startTick, event.tick);
+        seg.winnerTeam = (team == 2 || team == 3) ? team : 0;
+        seg.hasWin = true;
+      }
+    } else if (event.name == "teamplay_stalemate") {
+      const std::size_t owner = roundIndexForTick(report.rounds, event.tick);
+      if (owner < report.rounds.size() && report.rounds[owner].winServerTick == 0) {
+        report.rounds[owner].winServerTick = event.tick;
+        report.rounds[owner].winTeam = 0;
+      }
+      if (!report.roundSegments.empty() && !report.roundSegments.back().hasWin) {
+        auto& seg = report.roundSegments.back();
+        seg.endTick = (std::max)(seg.startTick, event.tick);
+        seg.winnerTeam = 0;
+        seg.hasWin = true;
+      }
+    } else if (event.name == "teamplay_restart_round") {
+      if (!report.roundSegments.empty() && !report.roundSegments.back().hasWin) {
+        report.roundSegments.pop_back();
+      }
     }
+  }
+  if (!report.roundSegments.empty() && !report.roundSegments.back().hasWin) {
+    auto& seg = report.roundSegments.back();
+    seg.endTick = (std::max)(seg.startTick, report.lastServerTick);
+    seg.winnerTeam = 0;
   }
   for (std::size_t index = 0; index < report.rounds.size(); ++index) {
     const bool following = index + 1 < report.rounds.size();

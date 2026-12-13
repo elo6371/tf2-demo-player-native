@@ -1024,10 +1024,24 @@ void composeWorkspace(const D2dWorkspaceInput& input, const WorkspaceLayout& lay
     model.overviewWindowX = overviewX(first);
     model.overviewWindowW = overviewX(last) - model.overviewWindowX;
     model.overviewPlayheadX = overviewX(playheadServer);
-    for (const auto& round : timeline.rounds) {
-      const float x = overviewX(round.startServerTick);
-      model.overviewMarks.push_back({{x, layout.overview.y,
-        overviewX(round.endServerTick) - x, layout.overview.h}, round.winTeam});
+    std::vector<RoundSegment> effectiveSegments = timeline.roundSegments;
+    if (effectiveSegments.empty() && !timeline.rounds.empty()) {
+      effectiveSegments.reserve(timeline.rounds.size());
+      for (const auto& round : timeline.rounds) {
+        RoundSegment seg;
+        seg.startTick = round.startServerTick;
+        seg.endTick = (round.winServerTick > round.startServerTick)
+          ? round.winServerTick : round.endServerTick;
+        seg.winnerTeam = (round.winTeam == 2 || round.winTeam == 3) ? round.winTeam : 0;
+        seg.hasWin = (round.winServerTick > 0);
+        effectiveSegments.push_back(seg);
+      }
+    }
+    for (const auto& seg : effectiveSegments) {
+      const float x0 = overviewX(seg.startTick);
+      const float x1 = overviewX((std::max)(seg.startTick + 1, seg.endTick));
+      model.overviewMarks.push_back({{x0, layout.overview.y, x1 - x0, layout.overview.h},
+        seg.winnerTeam == 2 || seg.winnerTeam == 3 ? seg.winnerTeam : -1});
     }
     for (const auto& kill : timeline.kills) {
       model.overviewMarks.push_back({{overviewX(kill.serverTick), layout.overview.y + layout.overview.h * 0.5f,
@@ -1053,19 +1067,22 @@ void composeWorkspace(const D2dWorkspaceInput& input, const WorkspaceLayout& lay
       [&](const D2dPlayerRow& row) { return row.entity == input.followedEntity; });
     if (player != input.players.end()) killUserId = player->userId;
   }
-  MatchTimelineReport windowTimeline = timeline;
+  MatchTimelineReport windowTimeline;
+  windowTimeline.valid = timeline.valid;
+  windowTimeline.serverToEntryOffset = timeline.serverToEntryOffset;
   windowTimeline.firstServerTick = first;
   windowTimeline.lastServerTick = last;
-  windowTimeline.rounds.erase(std::remove_if(windowTimeline.rounds.begin(), windowTimeline.rounds.end(),
-    [&](MatchTimelineRound& round) {
-      if (round.endServerTick < first || round.startServerTick > last) return true;
-      round.startServerTick = (std::max)(first, round.startServerTick);
-      round.endServerTick = (std::min)(last, round.endServerTick);
-      return false;
-    }), windowTimeline.rounds.end());
-  windowTimeline.kills.erase(std::remove_if(windowTimeline.kills.begin(), windowTimeline.kills.end(),
-    [&](const MatchTimelineKill& kill) { return kill.serverTick < first || kill.serverTick > last; }),
-    windowTimeline.kills.end());
+  for (const auto& r : timeline.rounds) {
+    if (r.endServerTick < first || r.startServerTick > last) continue;
+    MatchTimelineRound clipped = r;
+    clipped.startServerTick = (std::max)(first, clipped.startServerTick);
+    clipped.endServerTick = (std::min)(last, clipped.endServerTick);
+    windowTimeline.rounds.push_back(clipped);
+  }
+  for (const auto& k : timeline.kills) {
+    if (k.serverTick < first || k.serverTick > last) continue;
+    windowTimeline.kills.push_back(k);
+  }
   TimelineHudStrip strip = composeTimelineStrip(windowTimeline, clientW, clientH,
     model.playheadInView ? input.playheadPlaybackTick : -1, TimelineHudAvoidRect{}, 0.0f, input.anomalies,
     input.focus, input.view, killUserId);
@@ -1112,6 +1129,66 @@ void composeWorkspace(const D2dWorkspaceInput& input, const WorkspaceLayout& lay
     };
     const float pitch = layout.strip.h / 4.0f;
     const float midline = layout.strip.y + 1.5f * pitch - 1.5f * layout.scale;
+    std::vector<RoundSegment> segments = timeline.roundSegments;
+    if (segments.empty() && !timeline.rounds.empty()) {
+      segments.reserve(timeline.rounds.size());
+      for (const auto& round : timeline.rounds) {
+        RoundSegment seg;
+        seg.startTick = round.startServerTick;
+        seg.endTick = (round.winServerTick > round.startServerTick)
+          ? round.winServerTick : round.endServerTick;
+        seg.winnerTeam = (round.winTeam == 2 || round.winTeam == 3) ? round.winTeam : 0;
+        seg.hasWin = (round.winServerTick > 0);
+        segments.push_back(seg);
+      }
+    }
+    const UiRectF roundLane{strip.trackX0, layout.strip.y, width, pitch - 3.0f * layout.scale};
+    const bool hoverRoundLane = roundLane.contains(input.timelinePointerX, input.timelinePointerY);
+    for (std::size_t i = 0; i < segments.size(); ++i) {
+      const auto& seg = segments[i];
+      if (i + 1 < segments.size() && segments[i + 1].startTick > seg.endTick) {
+        const std::int32_t gapStart = (std::max)(strip.firstServerTick, seg.endTick);
+        const std::int32_t gapEnd = (std::min)(strip.lastServerTick, segments[i + 1].startTick);
+        if (gapEnd > gapStart) {
+          const float gx0 = tickToX(gapStart);
+          const float gx1 = tickToX(gapEnd);
+          if (gx1 - gx0 >= 0.5f) {
+            model.roundGaps.push_back({gx0, gx1 - gx0});
+          }
+        }
+      }
+      if (seg.endTick < strip.firstServerTick || seg.startTick > strip.lastServerTick) continue;
+      const std::int32_t clipStart = (std::max)(strip.firstServerTick, seg.startTick);
+      const std::int32_t clipEnd = (std::min)(strip.lastServerTick,
+        (std::max)(seg.startTick + 1, seg.endTick));
+      const float bx0 = tickToX(clipStart);
+      const float bx1 = tickToX(clipEnd);
+      const float bw = bx1 - bx0;
+      if (bw < 0.5f) continue;
+      const bool hovered = hoverRoundLane
+        && input.timelinePointerX >= bx0 && input.timelinePointerX <= bx1;
+      D2dRoundSegmentBar bar;
+      bar.index = static_cast<int>(i);
+      bar.startTick = seg.startTick;
+      bar.endTick = seg.endTick;
+      bar.winnerTeam = seg.winnerTeam;
+      bar.x = bx0;
+      bar.w = bw;
+      bar.hovered = hovered;
+      model.roundBars.push_back(bar);
+      if (hovered) {
+        const double rate = (std::max)(input.tickRate, 1.0);
+        const float startSec = static_cast<float>((std::max)(0, seg.startTick - model.serverToEntryOffset) / rate);
+        const float endSec = static_cast<float>((std::max)(0, seg.endTick - model.serverToEntryOffset) / rate);
+        const wchar_t* winnerLabel = seg.winnerTeam == 2
+          ? (uiEnglish() ? L"RED Win" : L"RED 胜")
+          : seg.winnerTeam == 3
+            ? (uiEnglish() ? L"BLU Win" : L"BLU 胜")
+            : (uiEnglish() ? L"Draw / Open" : L"平局 / 未决");
+        model.roundTooltip = L"R" + std::to_wstring(i + 1) + L" · " + winnerLabel + L" · "
+          + formatDuration(startSec) + L" - " + formatDuration(endSec);
+      }
+    }
     const UiRectF killLane{strip.trackX0, layout.strip.y + pitch, width, pitch};
     const bool hoverKillLane = killLane.contains(input.timelinePointerX, input.timelinePointerY);
     const MatchTimelineKill* hoveredKill = nullptr;
@@ -2829,13 +2906,28 @@ struct D2dShellRuntime::Impl {
         text(FontSlot::Small, labels[lane], {layout.strip.x, y, 60.0f * scale, pitch},
           UiPalette::Muted, DWRITE_TEXT_ALIGNMENT_LEADING);
       }
-      const float roundColour[] = {0.23f, 0.29f, 0.17f, 1.0f};
-      for (const auto& band : strip.bands) {
-        const UiRectF rect{band.x, layout.strip.y, (std::max)(0.0f, band.w - scale), pitch - 3.0f * scale};
-        fillRgb(rect, roundColour);
-        text(FontSlot::Small, L"R" + std::to_wstring(band.index + 1),
-          {rect.x + 4.0f * scale, rect.y, (std::max)(0.0f, rect.w - 4.0f * scale), rect.h},
-          UiPalette::Text, DWRITE_TEXT_ALIGNMENT_LEADING);
+      // Round gaps leave the top win stripe open and shade the body interval in dark scrim.
+      constexpr float kGapScrim[] = {0.0f, 0.0f, 0.0f, 0.35f};
+      for (const auto& gap : model.roundGaps) {
+        fillRgb({gap.x, layout.strip.y, gap.w, layout.strip.h}, kGapScrim);
+      }
+      constexpr float kWinRed[] = {224.0f / 255.0f, 76.0f / 255.0f, 71.0f / 255.0f, 1.0f};
+      constexpr float kWinBlu[] = {74.0f / 255.0f, 144.0f / 255.0f, 226.0f / 255.0f, 1.0f};
+      constexpr float kWinGrey[] = {107.0f / 255.0f, 114.0f / 255.0f, 128.0f / 255.0f, 1.0f};
+      constexpr float kRoundFill[] = {0.19f, 0.21f, 0.23f, 1.0f};
+      constexpr float kRoundHover[] = {0.25f, 0.28f, 0.32f, 1.0f};
+      const float stripeH = std::clamp(4.0f * scale, 3.0f, pitch * 0.35f);
+      for (const auto& bar : model.roundBars) {
+        const UiRectF rect{bar.x, layout.strip.y, (std::max)(0.0f, bar.w - scale), pitch - 3.0f * scale};
+        if (rect.w <= 0.0f) continue;
+        fillRgb(rect, bar.hovered ? kRoundHover : kRoundFill);
+        const float* winCol = bar.winnerTeam == 2 ? kWinRed : bar.winnerTeam == 3 ? kWinBlu : kWinGrey;
+        fillRgb({rect.x, rect.y, rect.w, stripeH}, winCol);
+        if (rect.w >= 18.0f * scale) {
+          text(FontSlot::Small, L"R" + std::to_wstring(bar.index + 1),
+            {rect.x + 4.0f * scale, rect.y + stripeH * 0.5f, (std::max)(0.0f, rect.w - 4.0f * scale), rect.h - stripeH * 0.5f},
+            UiPalette::Text, DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
       }
       const float killMidline = layout.strip.y + 1.5f * pitch - 1.5f * scale;
       line(strip.trackX0, killMidline, strip.trackX1, killMidline, UiPalette::Muted, scale);
@@ -2892,14 +2984,15 @@ struct D2dShellRuntime::Impl {
       }
     }
     if (model.review.active) drawHudShapes(model.review.primitives, layout.scale);
-    if (!model.killTooltip.empty()) {
+    const std::wstring& activeTooltip = !model.killTooltip.empty() ? model.killTooltip : model.roundTooltip;
+    if (!activeTooltip.empty()) {
       const float scale = layout.scale;
       const float width = (std::min)(layout.strip.w, 450.0f * scale);
       const float left = std::clamp(static_cast<float>(workspaceTimelinePointer.x) - 12.0f * scale,
         layout.strip.x, layout.strip.right() - width);
       const UiRectF tooltip{left, layout.strip.y - 31.0f * scale, width, 27.0f * scale};
       fill(tooltip, UiPalette::Panel);
-      text(FontSlot::Small, model.killTooltip,
+      text(FontSlot::Small, activeTooltip,
         {tooltip.x + 8.0f * scale, tooltip.y, tooltip.w - 16.0f * scale, tooltip.h},
         UiPalette::Text, DWRITE_TEXT_ALIGNMENT_LEADING);
     }
@@ -3511,6 +3604,17 @@ bool D2dShellRuntime::handleMessage(HWND window, UINT message, WPARAM wParam,
       }
       const auto& model = impl_->workspaceModel;
       const auto& strip = model.strip;
+      const float lane0Bottom = workspaceLayout.strip.y + workspaceLayout.strip.h * 0.25f;
+      if (impl_->callbacks.seekTick && matchY >= workspaceLayout.strip.y && matchY < lane0Bottom) {
+        for (const auto& bar : model.roundBars) {
+          if (matchX >= bar.x && matchX <= bar.x + bar.w) {
+            const auto playbackTick = (std::max)(0, bar.startTick - model.serverToEntryOffset);
+            impl_->callbacks.seekTick(impl_->callbacks.user, playbackTick);
+            InvalidateRect(window, nullptr, FALSE);
+            return true;
+          }
+        }
+      }
       std::int32_t tick = 0;
       const float axisX = std::clamp(matchX, strip.trackX0, strip.trackX1);
       const float axisY = matchY >= strip.y && matchY <= strip.y + strip.h

@@ -1877,7 +1877,8 @@ struct DemoCameraInterpolation {
 };
 
 DemoCameraInterpolation interpolateDemoCamera(const DemoNetworkSummary& summary,
-    double serverTick, double entryTick, double tickRate, std::int32_t anchorTick = -1);
+    double serverTick, double entryTick, double tickRate, std::int32_t anchorTick = -1,
+    bool smoothSpline = false);
 
 // The invariant the query's binary search rests on: tick is non-decreasing across
 // cameraTickSamples, because rows are appended in packet order. Exposed for the

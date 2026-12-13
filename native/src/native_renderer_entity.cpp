@@ -714,8 +714,8 @@ void Renderer::setEntityModelInstances(const std::vector<EntityModelDrawInstance
   // cubes only -- a row of props in one room resolves to one leaf and must cost
   // one slot, not one slot per prop. Filled while the instances are walked and
   // uploaded once, below, so the shader indexes cubes rather than instances.
-  std::vector<LeafAmbientCubeFace> leafCubes;
-  leafCubes.reserve(8);
+  auto& leafCubes = entityScratchLeafCubes_;
+  leafCubes.clear();
   LeafAmbientDedupe leafDedupe;
   modelWorldLights_.clear();
   std::size_t accepted = 0;
@@ -876,8 +876,11 @@ void Renderer::setEntityModelInstances(const std::vector<EntityModelDrawInstance
       const float point[3] = {instance.leafCubePoint[0], instance.leafCubePoint[1], instance.leafCubePoint[2]};
       std::array<std::pair<float, std::size_t>, 4> selected{};
       std::size_t selectedCount = 0;
-      std::vector<std::pair<float, std::size_t>> candidates;
-      candidates.reserve(worldLights_.modelLights.size());
+      auto& candidates = entityScratchLightCandidates_;
+      candidates.clear();
+      if (candidates.capacity() < worldLights_.modelLights.size()) {
+        candidates.reserve(worldLights_.modelLights.size());
+      }
       for (std::size_t index = 0; index < worldLights_.modelLights.size(); ++index) {
         const auto& light = worldLights_.modelLights[index];
         if (light.bspType < 0 || light.bspType == 3 || light.bspType == 5) continue;

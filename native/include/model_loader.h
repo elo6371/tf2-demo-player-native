@@ -231,6 +231,10 @@ struct ModelMeshMaterialTable {
   // size and applied only when every rebased index stays in bounds; an
   // unvalidated base is never used.
   std::vector<std::vector<std::uint32_t>> modelVertexBase;
+  // [bodyPart][model][mesh] -> `mstudiomesh_t::vertexoffset` (+12) and
+  // `mstudiomesh_t::numvertices` (+8) in the fixup-resolved flat LOD0 pool.
+  std::vector<std::vector<std::vector<std::uint32_t>>> meshVertexOffsets;
+  std::vector<std::vector<std::vector<std::uint32_t>>> meshVertexCounts;
   std::size_t modelStride = 0;
   std::size_t meshStride = 0;
   // "derived" when the stride was solved from consecutive bodypart tables,

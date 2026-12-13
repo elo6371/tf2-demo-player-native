@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstdio>
 #include <d3dcompiler.h>
+#include <dxgi1_3.h>
 #include <DirectXMath.h>
 #include <cmath>
 #include <cstddef>
@@ -210,6 +211,9 @@ bool Renderer::initialize(HWND window) {
   desc.SampleDesc.Count = 1;
   desc.Windowed = TRUE;
   desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+  const bool wantWaitable = !deterministicDeviceScheduling_ && !useWarpDevice_;
+  swapChainFlags_ = wantWaitable ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0u;
+  desc.Flags = swapChainFlags_;
 
   constexpr std::array<D3D_FEATURE_LEVEL, 2> levels = {
     D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
@@ -240,6 +244,14 @@ bool Renderer::initialize(HWND window) {
   };
   auto createWithFallback = [&](D3D_DRIVER_TYPE driver) {
     HRESULT result = create(driver, levels.data(), static_cast<UINT>(levels.size()));
+    if (FAILED(result) && swapChainFlags_ != 0u) {
+      swapChain_.Reset();
+      device_.Reset();
+      context_.Reset();
+      swapChainFlags_ = 0u;
+      desc.Flags = 0u;
+      result = create(driver, levels.data(), static_cast<UINT>(levels.size()));
+    }
     if (result == E_INVALIDARG) {
       swapChain_.Reset();
       device_.Reset();
@@ -293,6 +305,13 @@ bool Renderer::initialize(HWND window) {
     if (SUCCEEDED(swapChain_->GetParent(__uuidof(IDXGIFactory),
           reinterpret_cast<void**>(factory.GetAddressOf()))) && factory) {
       factory->MakeWindowAssociation(window_, DXGI_MWA_NO_ALT_ENTER);
+    }
+  }
+  if ((swapChainFlags_ & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0u) {
+    Microsoft::WRL::ComPtr<IDXGISwapChain2> swapChain2;
+    if (SUCCEEDED(swapChain_.As(&swapChain2)) && swapChain2) {
+      swapChain2->SetMaximumFrameLatency(1u);
+      frameLatencyWaitable_ = swapChain2->GetFrameLatencyWaitableObject();
     }
   }
   initStage_ = "createTarget";
@@ -1295,7 +1314,7 @@ void Renderer::resize(UINT width, UINT height) {
   }
   ++resizeUnbindCount_;
   releaseTarget();
-  const HRESULT result = swapChain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
+  const HRESULT result = swapChain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, swapChainFlags_);
   if (FAILED(result)) { lastError_ = result; return; }
   if (!createTarget(width, height)) lastError_ = E_FAIL;
   else lastError_ = S_OK;
@@ -1509,11 +1528,30 @@ void Renderer::shutdown() {
   rasterizerState_.Reset();
   pixelShader_.Reset();
   vertexShader_.Reset();
+  if (frameLatencyWaitable_ != nullptr) {
+    CloseHandle(frameLatencyWaitable_);
+    frameLatencyWaitable_ = nullptr;
+  }
+  swapChainFlags_ = 0u;
   swapChain_.Reset();
   context_.Reset();
   device_.Reset();
   window_ = nullptr;
   lastError_ = S_OK;
+}
+
+double Renderer::waitForFrameLatency(DWORD timeoutMs) {
+  if (frameLatencyWaitable_ == nullptr) return 0.0;
+  LARGE_INTEGER freq{};
+  LARGE_INTEGER t0{};
+  QueryPerformanceFrequency(&freq);
+  QueryPerformanceCounter(&t0);
+  WaitForSingleObjectEx(frameLatencyWaitable_, timeoutMs, TRUE);
+  LARGE_INTEGER t1{};
+  QueryPerformanceCounter(&t1);
+  return freq.QuadPart > 0
+    ? 1000.0 * static_cast<double>(t1.QuadPart - t0.QuadPart) / static_cast<double>(freq.QuadPart)
+    : 0.0;
 }
 
 // ---- D-33a: the sampler is the one device state the settings reach once ------

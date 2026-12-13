@@ -475,6 +475,21 @@ struct D2dTimelineKillMark {
   bool focusedKill = false;
 };
 
+struct D2dRoundSegmentBar {
+  int index = 0;
+  std::int32_t startTick = 0;
+  std::int32_t endTick = 0;
+  std::int32_t winnerTeam = 0;  // 2=RED, 3=BLU, 0=tie/undecided
+  float x = 0.0f;
+  float w = 0.0f;
+  bool hovered = false;
+};
+
+struct D2dRoundGapBand {
+  float x = 0.0f;
+  float w = 0.0f;
+};
+
 struct D2dWorkspaceModel {
   std::string broadcaster;
   bool broadcastEnabled = false;
@@ -483,6 +498,9 @@ struct D2dWorkspaceModel {
   float splitFraction = 0.5f;
   bool tracksVisible = false;
   TimelineHudStrip strip;  // composed in CLIENT pixels, placed inside layout.strip
+  std::vector<D2dRoundSegmentBar> roundBars;
+  std::vector<D2dRoundGapBand> roundGaps;
+  std::wstring roundTooltip;
   std::vector<D2dTimelineKillMark> killTicks;
   std::wstring killTooltip;
   std::vector<std::pair<UiRectF, bool>> presenceSpans;
