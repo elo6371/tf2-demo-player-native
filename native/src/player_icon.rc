@@ -1,0 +1,3 @@
+#include "../include/player_resources.h"
+
+IDI_TF2_DEMO_PLAYER ICON "player_icon.ico"
