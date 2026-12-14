@@ -412,6 +412,11 @@ void ensureSendTableWatchMasks(const SendTableSchema& table) {
           else if (name == "m_vecOrigin[2]") mask |= kPropWatchTransform | kPropWatchTravelled | kPropWatchAuditCore;
           else if (name == "m_angEyeAngles[0]" || name == "m_angEyeAngles[1]") {
             mask |= kPropWatchTransform | kPropWatchAuditCore;
+          } else if (name == "m_angRotation[0]" || name == "m_angRotation[1]"
+              || name == "m_angRotation[2]") {
+            mask |= kPropWatchTransform;
+          } else if (name == "m_hViewModel[0]" || name == "m_hViewModel[1]") {
+            mask |= kPropWatchViewModelSeq;
           }
           break;
         case 't':
@@ -941,16 +946,18 @@ bool readSignonState(MessageBits& bits, DemoNetworkSummary& summary) {
 }
 
 bool readServerInfo(MessageBits& bits, DemoNetworkSummary& summary) {
-  std::uint32_t value = 0, hltv = 0, dedicated = 0, replay = 0;
+  std::uint32_t value = 0, hltv = 0, dedicated = 0, replay = 0, playerSlot = 0, maxClients = 0;
   if (!bits.read(16, value) || !bits.read(32, value) || !bits.read(1, hltv) || !bits.read(1, dedicated) || !bits.read(32, value) || !bits.read(16, value)) return false;
   for (int i = 0; i < 16; ++i) if (!bits.read(8, value)) return false;
-  if (!bits.read(8, value) || !bits.read(8, value) || !bits.read(32, value)) return false;
+  if (!bits.read(8, playerSlot) || !bits.read(8, maxClients) || !bits.read(32, value)) return false;
   std::string platform, game, map, skybox, server;
   if (!bits.readStringLimit(platform, 1) || !bits.readString(game) || !bits.readString(map) || !bits.readString(skybox) || !bits.readString(server) || !bits.read(1, replay)) return false;
   summary.serverMap = map; summary.serverName = server;
   summary.serverInfoHltv = hltv != 0;
   summary.serverInfoDedicated = dedicated != 0;
   summary.serverInfoReplayBit = replay != 0;
+  summary.serverInfoPlayerSlot = static_cast<std::int32_t>(playerSlot);
+  summary.serverInfoMaxClients = maxClients;
   summary.sourceTv = summary.serverInfoHltv;
   return true;
 }

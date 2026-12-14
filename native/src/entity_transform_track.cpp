@@ -132,6 +132,23 @@ bool readTransformAngles(const EntityState& state, float out[3]) {
     out[2] = rotation->z;
     return true;
   }
+  const auto* rot0 = findPropertyCandidate(state, "m_angRotation[0]");
+  const auto* rot1 = findPropertyCandidate(state, "m_angRotation[1]");
+  const auto* rot2 = findPropertyCandidate(state, "m_angRotation[2]");
+  if (rot0 != nullptr || rot1 != nullptr || rot2 != nullptr) {
+    const auto scalar = [](const EntityPropertyValue* value, float& dest) {
+      if (!value) { dest = 0.0f; return true; }
+      const float v = value->type == SendPropType::Int ? static_cast<float>(value->intValue) : value->x;
+      if (!std::isfinite(v)) return false;
+      dest = v;
+      return true;
+    };
+    float rx = 0.0f, ry = 0.0f, rz = 0.0f;
+    if (scalar(rot0, rx) && scalar(rot1, ry) && scalar(rot2, rz)) {
+      out[0] = rx; out[1] = ry; out[2] = rz;
+      return true;
+    }
+  }
   return false;
 }
 
@@ -209,6 +226,7 @@ void readSlotTransformAll(const EntityState& state,
     }
   };
   Ranked originVec, originZ, eyeAngles, eyePitch, eyeYaw, rotation;
+  Ranked rotAxes[3];
   const EntityPropertyValue* firstMoveParent = nullptr;
   const EntityPropertyValue* firstAttachment = nullptr;
 
@@ -233,6 +251,12 @@ void readSlotTransformAll(const EntityState& state,
           eyePitch.consider(name, value);
         } else if (transformSuffixEndsWith(name, "m_angEyeAngles[1]", 17)) {
           eyeYaw.consider(name, value);
+        } else if (transformSuffixEndsWith(name, "m_angRotation[0]", 16)) {
+          rotAxes[0].consider(name, value);
+        } else if (transformSuffixEndsWith(name, "m_angRotation[1]", 16)) {
+          rotAxes[1].consider(name, value);
+        } else if (transformSuffixEndsWith(name, "m_angRotation[2]", 16)) {
+          rotAxes[2].consider(name, value);
         }
         break;
       case 's':
@@ -291,6 +315,16 @@ void readSlotTransformAll(const EntityState& state,
     angles[1] = rotation.val->y;
     angles[2] = rotation.val->z;
     hasAngles = true;
+  } else if (rotAxes[0].val != nullptr || rotAxes[1].val != nullptr || rotAxes[2].val != nullptr) {
+    bool ok = true;
+    for (int axis = 0; axis < 3; ++axis) {
+      if (rotAxes[axis].val == nullptr) { angles[axis] = 0.0f; continue; }
+      const float v = rotAxes[axis].val->type == SendPropType::Int
+        ? static_cast<float>(rotAxes[axis].val->intValue) : rotAxes[axis].val->x;
+      if (!std::isfinite(v)) { ok = false; break; }
+      angles[axis] = v;
+    }
+    hasAngles = ok;
   }
 
   hasMoveParent = false;

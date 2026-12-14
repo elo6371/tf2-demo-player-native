@@ -2813,6 +2813,7 @@ private:
   Microsoft::WRL::ComPtr<ID3D11RasterizerState> rasterizerState_;
   Microsoft::WRL::ComPtr<ID3D11VertexShader> vertexShader_;
   Microsoft::WRL::ComPtr<ID3D11VertexShader> worldVertexShader_;
+  Microsoft::WRL::ComPtr<ID3D11VertexShader> worldDynamicBrushVertexShader_;
   Microsoft::WRL::ComPtr<ID3D11VertexShader> modelVertexShader_;
   Microsoft::WRL::ComPtr<ID3D11VertexShader> entityModelVertexShader_;
   Microsoft::WRL::ComPtr<ID3D11PixelShader> worldPixelShader_;
@@ -2856,17 +2857,28 @@ private:
   float worldClipCaptureViewport_[4] = {};
   unsigned int worldClipCaptureConstantsHash_ = 0;
   Microsoft::WRL::ComPtr<ID3D11Buffer> worldVertexBuffer_;
-  // DB-4b: the moving brushes' own buffer. It is rebuilt once per scene tick
-  // from the pose list; independent of worldVertexBuffer_ so the static world
-  // (and its PVS index buffer) is never re-uploaded to move a door.
+  // DB-4b & T1.4: static map-time VB for dynamic brushes + lightweight per-frame CB draw list.
+  struct DynamicBrushGpuSpan {
+    UINT vertexStart = 0;
+    UINT vertexCount = 0;
+    float firstPoint[3] = {0.0f, 0.0f, 0.0f};
+    bool hasFirstPoint = false;
+  };
+  struct DynamicBrushDrawEntry {
+    UINT vertexStart = 0;
+    UINT vertexCount = 0;
+    float rows[12]{};
+  };
   Microsoft::WRL::ComPtr<ID3D11Buffer> worldDynamicBrushVertexBuffer_;
+  Microsoft::WRL::ComPtr<ID3D11Buffer> worldDynamicBrushConstants_;
   UINT worldDynamicBrushVertexCount_ = 0;
   UINT worldDynamicBrushVertexCapacity_ = 0;
-  std::uint64_t worldDynamicBrushPoseSignature_ = 0;
-  bool worldDynamicBrushPoseValid_ = false;
-  const BspTriangle* worldDynamicBrushShadeTriangles_ = nullptr;
-  std::size_t worldDynamicBrushShadeCount_ = 0;
-  std::vector<float> worldDynamicBrushShade_;
+  const BspTriangle* worldDynamicBrushStaticTriangles_ = nullptr;
+  std::size_t worldDynamicBrushStaticTriangleCount_ = 0;
+  const BspDynamicBrushModel* worldDynamicBrushStaticModels_ = nullptr;
+  std::size_t worldDynamicBrushStaticModelCount_ = 0;
+  std::vector<DynamicBrushGpuSpan> worldDynamicBrushModelSpans_;
+  std::vector<DynamicBrushDrawEntry> worldDynamicBrushDrawEntries_;
   UINT worldDynamicBrushDrawCalls_ = 0;
   float worldDynamicBrushSampleVertex_[3] = {0.0f, 0.0f, 0.0f};
   Microsoft::WRL::ComPtr<ID3D11Buffer> worldConstants_;

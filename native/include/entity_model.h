@@ -91,6 +91,8 @@ struct EntityPackedFields {
   EntityPackedProperty eyeYaw;
   bool hasRotation = false;
   EntityPackedProperty rotation;
+  bool hasRotationAxes[3] = {false, false, false};
+  EntityPackedProperty rotationAxes[3];
   bool hasTeam = false;
   EntityPackedProperty team;
   bool hasSkin = false;

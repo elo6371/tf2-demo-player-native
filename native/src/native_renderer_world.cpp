@@ -1428,200 +1428,148 @@ bool Renderer::uploadWorldGeometry(const BspMap& map, const std::vector<WorldTex
   worldLightmapStatus_ = WorldLightmapStatus::FallbackUnlit;
   worldLightmapIntensity_ = std::clamp(map.lightmapIntensity, 0.15f, 2.0f);
   if (map.lightmapTriangleCount > 0) worldLightmapStatus_ = WorldLightmapStatus::Active;
-  worldDynamicBrushPoseValid_ = false;
+  worldDynamicBrushStaticTriangles_ = nullptr;
+  worldDynamicBrushStaticTriangleCount_ = 0;
+  worldDynamicBrushStaticModels_ = nullptr;
+  worldDynamicBrushStaticModelCount_ = 0;
+  worldDynamicBrushModelSpans_.clear();
+  worldDynamicBrushDrawEntries_.clear();
   return true;
 }
 
 bool Renderer::setWorldDynamicBrushes(const std::vector<BspTriangle>& triangles,
     const std::vector<BspDynamicBrushModel>& models,
     const std::vector<DynamicBrushDraw>& draws) {
-  // DB-4b. A separate buffer for the moving brushes, so moving a door never
-  // re-uploads (or re-indexes) the static world. The pose is applied in MAP
-  // space first and only then converted into the box the world pass lives in --
-  // the order DB-2 4.5 requires, because the box conversion is the renderer's
-  // own centre/scale and must not be folded into the entity transform.
-  //
-  // A3: the caller reaches this once per scene tick, but a door stands still on
-  // most of them. Every vertex is a pure function of the draw list (pose and
-  // visibility), the map's immutable triangle list, the world box conversion and
-  // the fog-enable flag, so those inputs are hashed into a pose signature. If it
-  // matches the upload already in the buffer, the previous upload is still
-  // exactly what a rebuild would produce and the whole rebuild is skipped --
-  // including its per-triangle work and its GPU buffer creation.
-  std::uint64_t poseSignature = 1469598103934665603ULL; // FNV-1a offset basis
-  const auto mixSignature = [&poseSignature](std::uint64_t value) {
-    poseSignature ^= value;
-    poseSignature *= 1099511628211ULL;
-  };
-  const auto mixFloat = [&mixSignature](float value) {
-    std::uint32_t bits = 0;
-    std::memcpy(&bits, &value, sizeof(bits));
-    mixSignature(bits);
-  };
-  mixSignature(static_cast<std::uint64_t>(triangles.size()));
-  mixSignature(reinterpret_cast<std::uintptr_t>(triangles.data()));
-  mixSignature(static_cast<std::uint64_t>(models.size()));
-  mixSignature(reinterpret_cast<std::uintptr_t>(models.data()));
-  mixFloat(worldCenterX_);
-  mixFloat(worldCenterY_);
-  mixFloat(worldMinZ_);
-  mixFloat(worldHorizontalScale_);
-  mixSignature(worldFog_.enabled ? 1u : 0u);
-  mixSignature(static_cast<std::uint64_t>(draws.size()));
-  for (const auto& draw : draws) {
-    mixSignature(static_cast<std::uint64_t>(draw.modelRow));
-    mixSignature(draw.visible ? 1u : 0u);
-    for (int row = 0; row < 12; ++row) {
-      const float value = (row == 3 || row == 7 || row == 11)
-        ? std::round(draw.rows[row] * 16.0f) / 16.0f : draw.rows[row];
-      mixFloat(value);
-    }
-  }
-  if (worldDynamicBrushPoseValid_ && poseSignature == worldDynamicBrushPoseSignature_) {
-    worldDynamicBrushDrawCalls_ = 0;
-    return true;
-  }
+  // T1.4: Upload static model-space triangles for all dynamic brush models ONCE
+  // when the map geometry changes; per-tick updates only rebuild the tiny
+  // matrix draw-entry list rendered via b1 constant buffer in drawDynamicBrushPass().
+  worldDynamicBrushDrawEntries_.clear();
   worldDynamicBrushVertexCount_ = 0;
   worldDynamicBrushDrawCalls_ = 0;
   worldDynamicBrushSampleVertex_[0] = worldDynamicBrushSampleVertex_[1] = worldDynamicBrushSampleVertex_[2] = 0.0f;
-  worldDynamicBrushPoseValid_ = false;
   if (draws.empty() || triangles.empty() || models.empty()) {
-    worldDynamicBrushVertexBuffer_.Reset();
-    worldDynamicBrushVertexCapacity_ = 0;
-    worldDynamicBrushPoseSignature_ = poseSignature;
-    worldDynamicBrushPoseValid_ = true;
     return true;
   }
   if (!device_ || !context_ || !worldBoundsValid_) return false;
-  const auto convert = [this](float x, float y, float z) {
-    return std::array<float, 3>{(x - worldCenterX_) * worldHorizontalScale_,
-      (y - worldCenterY_) * worldHorizontalScale_,
-      (z - worldMinZ_) * worldHorizontalScale_ + 0.1f};
-  };
-  if (worldDynamicBrushShadeTriangles_ != triangles.data()
-      || worldDynamicBrushShadeCount_ != triangles.size()) {
-    worldDynamicBrushShade_.resize(triangles.size());
-    for (std::size_t at = 0; at < triangles.size(); ++at) {
-      const std::uint32_t hash = static_cast<std::uint32_t>(
-        std::hash<std::string>{}(triangles[at].material));
-      worldDynamicBrushShade_[at] = 0.78f + static_cast<float>(hash % 23) / 100.0f;
+
+  const bool geometryChanged =
+    worldDynamicBrushStaticTriangles_ != triangles.data()
+    || worldDynamicBrushStaticTriangleCount_ != triangles.size()
+    || worldDynamicBrushStaticModels_ != models.data()
+    || worldDynamicBrushStaticModelCount_ != models.size()
+    || !worldDynamicBrushVertexBuffer_;
+  if (geometryChanged) {
+    worldDynamicBrushModelSpans_.assign(models.size(), DynamicBrushGpuSpan{});
+    std::size_t totalVertices = 0;
+    for (const auto& model : models) {
+      const std::size_t first = std::min(model.firstTriangle, triangles.size());
+      const std::size_t last = std::min(first + model.triangleCount, triangles.size());
+      if (last > first) totalVertices += (last - first) * 3u;
     }
-    worldDynamicBrushShadeTriangles_ = triangles.data();
-    worldDynamicBrushShadeCount_ = triangles.size();
-  }
-  std::size_t vertexBudget = 0;
-  for (const auto& draw : draws) {
-    if (!draw.visible || draw.modelRow >= models.size()) continue;
-    const auto& model = models[draw.modelRow];
-    const std::size_t first = std::min(model.firstTriangle, triangles.size());
-    const std::size_t last = std::min(first + model.triangleCount, triangles.size());
-    if (last > first) vertexBudget += (last - first) * 3;
-  }
-  std::vector<WorldVertex> vertices;
-  vertices.reserve(vertexBudget);
-  for (const auto& draw : draws) {
-    if (!draw.visible || draw.modelRow >= models.size()) continue;
-    const auto& model = models[draw.modelRow];
-    // Paused/seek determinism: the pose comes from an interpolated snapshot, and
-    // two reconstructed snapshots of the same paused tick can carry the same
-    // door through different bound entities whose origins differ below the
-    // trace's precision. Snapping the translation to 1/16 map unit (0.2 screen
-    // pixels at the gate's camera, far below the 1.0-unit pose tolerance) makes
-    // the seek-back frame byte-identical while keeping every real door motion.
-    float poseRows[12];
-    for (int row = 0; row < 12; ++row) poseRows[row] = draw.rows[row];
-    for (const int axis : {3, 7, 11}) poseRows[axis] = std::round(draw.rows[axis] * 16.0f) / 16.0f;
-    const std::size_t first = std::min(model.firstTriangle, triangles.size());
-    const std::size_t last = std::min(first + model.triangleCount, triangles.size());
-    for (std::size_t at = first; at < last; ++at) {
-      const auto& triangle = triangles[at];
-      // Model-space face normal, then the pose's rotation -- the same values a
-      // static face would contribute after the same transform.
-      const float abx = triangle.b.x - triangle.a.x, aby = triangle.b.y - triangle.a.y, abz = triangle.b.z - triangle.a.z;
-      const float acx = triangle.c.x - triangle.a.x, acy = triangle.c.y - triangle.a.y, acz = triangle.c.z - triangle.a.z;
-      const float mnx = aby * acz - abz * acy, mny = abz * acx - abx * acz, mnz = abx * acy - aby * acx;
-      float nx = poseRows[0] * mnx + poseRows[1] * mny + poseRows[2] * mnz;
-      float ny = poseRows[4] * mnx + poseRows[5] * mny + poseRows[6] * mnz;
-      float nz = poseRows[8] * mnx + poseRows[9] * mny + poseRows[10] * mnz;
-      const float nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
-      if (nlen > 1.0e-6f) { nx /= nlen; ny /= nlen; nz /= nlen; }
-      else { nx = 0.0f; ny = 0.0f; nz = 1.0f; }
-      const float shade = worldDynamicBrushShade_[at];
-      const auto pose = [&poseRows](const BspVertex& p) {
-        return std::array<float, 3>{
-          poseRows[0] * p.x + poseRows[1] * p.y + poseRows[2] * p.z + poseRows[3],
-          poseRows[4] * p.x + poseRows[5] * p.y + poseRows[6] * p.z + poseRows[7],
-          poseRows[8] * p.x + poseRows[9] * p.y + poseRows[10] * p.z + poseRows[11]};
-      };
-      const auto push = [&](const BspVertex& point, float u, float v, float lu, float lv) {
-        const auto mapPoint = pose(point);
-        const auto boxPoint = convert(mapPoint[0], mapPoint[1], mapPoint[2]);
-        WorldVertex vertex{};
-        vertex.x = boxPoint[0]; vertex.y = boxPoint[1]; vertex.z = boxPoint[2];
-        if (vertices.empty()) {
-          worldDynamicBrushSampleVertex_[0] = vertex.x;
-          worldDynamicBrushSampleVertex_[1] = vertex.y;
-          worldDynamicBrushSampleVertex_[2] = vertex.z;
-        }
-        vertex.r = vertex.g = vertex.b = shade;
-        // Alpha 0 is the shader's flat branch: the dynamic lane has no atlas
-        // tile of its own, so it draws the face's own shade (still lightmapped
-        // through lu/lv). Inventing a tile would paint another material's texel.
-        vertex.a = 0.0f;
-        vertex.u = u; vertex.v = v;
-        vertex.nx = nx; vertex.ny = ny; vertex.nz = nz;
-        vertex.lu = lu; vertex.lv = lv;
-        vertex.featureMask = worldFog_.enabled ? 32.0f : 0.0f;
-        vertices.push_back(vertex);
-      };
-      push(triangle.a, triangle.au, triangle.av,
-        triangle.lightmapped ? triangle.alu : -1.0f, triangle.lightmapped ? triangle.alv : -1.0f);
-      push(triangle.b, triangle.bu, triangle.bv,
-        triangle.lightmapped ? triangle.blu : -1.0f, triangle.lightmapped ? triangle.blv : -1.0f);
-      push(triangle.c, triangle.cu, triangle.cv,
-        triangle.lightmapped ? triangle.clu : -1.0f, triangle.lightmapped ? triangle.clv : -1.0f);
-    }
-  }
-  if (vertices.empty()) {
-    worldDynamicBrushVertexBuffer_.Reset();
-    worldDynamicBrushVertexCapacity_ = 0;
-    worldDynamicBrushPoseSignature_ = poseSignature;
-    worldDynamicBrushPoseValid_ = true;
-    return true;
-  }
-  if (vertices.size() > (std::numeric_limits<UINT>::max)() / sizeof(WorldVertex)) {
-    lastError_ = E_INVALIDARG;
-    return false;
-  }
-  const std::size_t capacity = std::max(vertices.size(), std::size_t{96});
-  if (!worldDynamicBrushVertexBuffer_ || worldDynamicBrushVertexCapacity_ < vertices.size()) {
-    D3D11_BUFFER_DESC description{};
-    description.ByteWidth = static_cast<UINT>(capacity * sizeof(WorldVertex));
-    description.Usage = D3D11_USAGE_DYNAMIC;
-    description.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-    description.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
-    if (FAILED(device_->CreateBuffer(&description, nullptr, buffer.GetAddressOf()))) {
-      worldDynamicBrushVertexBuffer_.Reset();
-      worldDynamicBrushVertexCapacity_ = 0;
-      lastError_ = E_FAIL;
+    if (totalVertices > (std::numeric_limits<UINT>::max)() / sizeof(WorldVertex)) {
+      lastError_ = E_INVALIDARG;
       return false;
     }
-    worldDynamicBrushVertexBuffer_ = std::move(buffer);
-    worldDynamicBrushVertexCapacity_ = static_cast<UINT>(capacity);
+    std::vector<WorldVertex> vertices;
+    vertices.reserve(totalVertices);
+    for (std::size_t m = 0; m < models.size(); ++m) {
+      const auto& model = models[m];
+      const std::size_t first = std::min(model.firstTriangle, triangles.size());
+      const std::size_t last = std::min(first + model.triangleCount, triangles.size());
+      auto& span = worldDynamicBrushModelSpans_[m];
+      span.vertexStart = static_cast<UINT>(vertices.size());
+      if (last <= first) {
+        span.vertexCount = 0;
+        continue;
+      }
+      for (std::size_t at = first; at < last; ++at) {
+        const auto& triangle = triangles[at];
+        const float abx = triangle.b.x - triangle.a.x, aby = triangle.b.y - triangle.a.y, abz = triangle.b.z - triangle.a.z;
+        const float acx = triangle.c.x - triangle.a.x, acy = triangle.c.y - triangle.a.y, acz = triangle.c.z - triangle.a.z;
+        float nx = aby * acz - abz * acy;
+        float ny = abz * acx - abx * acz;
+        float nz = abx * acy - aby * acx;
+        const float nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
+        if (nlen > 1.0e-6f) { nx /= nlen; ny /= nlen; nz /= nlen; }
+        else { nx = 0.0f; ny = 0.0f; nz = 1.0f; }
+        const std::uint32_t hash = static_cast<std::uint32_t>(
+          std::hash<std::string>{}(triangle.material));
+        const float shade = 0.78f + static_cast<float>(hash % 23) / 100.0f;
+        const auto pushRaw = [&](const BspVertex& point, float u, float v, float lu, float lv) {
+          WorldVertex vertex{};
+          vertex.x = point.x; vertex.y = point.y; vertex.z = point.z;
+          vertex.r = vertex.g = vertex.b = shade;
+          vertex.a = 0.0f;
+          vertex.u = u; vertex.v = v;
+          vertex.nx = nx; vertex.ny = ny; vertex.nz = nz;
+          vertex.lu = lu; vertex.lv = lv;
+          vertex.featureMask = 0.0f;
+          vertices.push_back(vertex);
+        };
+        if (!span.hasFirstPoint) {
+          span.firstPoint[0] = triangle.a.x;
+          span.firstPoint[1] = triangle.a.y;
+          span.firstPoint[2] = triangle.a.z;
+          span.hasFirstPoint = true;
+        }
+        pushRaw(triangle.a, triangle.au, triangle.av,
+          triangle.lightmapped ? triangle.alu : -1.0f, triangle.lightmapped ? triangle.alv : -1.0f);
+        pushRaw(triangle.b, triangle.bu, triangle.bv,
+          triangle.lightmapped ? triangle.blu : -1.0f, triangle.lightmapped ? triangle.blv : -1.0f);
+        pushRaw(triangle.c, triangle.cu, triangle.cv,
+          triangle.lightmapped ? triangle.clu : -1.0f, triangle.lightmapped ? triangle.clv : -1.0f);
+      }
+      span.vertexCount = static_cast<UINT>(vertices.size()) - span.vertexStart;
+    }
+    worldDynamicBrushVertexBuffer_.Reset();
+    worldDynamicBrushVertexCapacity_ = 0;
+    if (!vertices.empty()) {
+      D3D11_BUFFER_DESC description{};
+      description.ByteWidth = static_cast<UINT>(vertices.size() * sizeof(WorldVertex));
+      description.Usage = D3D11_USAGE_IMMUTABLE;
+      description.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+      D3D11_SUBRESOURCE_DATA initData{};
+      initData.pSysMem = vertices.data();
+      if (FAILED(device_->CreateBuffer(&description, &initData,
+          worldDynamicBrushVertexBuffer_.GetAddressOf()))) {
+        worldDynamicBrushVertexBuffer_.Reset();
+        lastError_ = E_FAIL;
+        return false;
+      }
+      worldDynamicBrushVertexCapacity_ = static_cast<UINT>(vertices.size());
+    }
+    worldDynamicBrushStaticTriangles_ = triangles.data();
+    worldDynamicBrushStaticTriangleCount_ = triangles.size();
+    worldDynamicBrushStaticModels_ = models.data();
+    worldDynamicBrushStaticModelCount_ = models.size();
   }
-  D3D11_MAPPED_SUBRESOURCE mapped{};
-  if (FAILED(context_->Map(worldDynamicBrushVertexBuffer_.Get(), 0,
-        D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-    worldDynamicBrushVertexCount_ = 0;
-    lastError_ = E_FAIL;
-    return false;
+
+  worldDynamicBrushDrawEntries_.reserve(draws.size());
+  bool sampleCaptured = false;
+  for (const auto& draw : draws) {
+    if (!draw.visible || draw.modelRow >= worldDynamicBrushModelSpans_.size()) continue;
+    const auto& span = worldDynamicBrushModelSpans_[draw.modelRow];
+    if (span.vertexCount == 0) continue;
+    DynamicBrushDrawEntry entry;
+    entry.vertexStart = span.vertexStart;
+    entry.vertexCount = span.vertexCount;
+    for (int row = 0; row < 12; ++row) entry.rows[row] = draw.rows[row];
+    for (const int axis : {3, 7, 11}) entry.rows[axis] = std::round(draw.rows[axis] * 16.0f) / 16.0f;
+    if (!sampleCaptured && span.hasFirstPoint) {
+      const float mx = entry.rows[0] * span.firstPoint[0] + entry.rows[1] * span.firstPoint[1]
+        + entry.rows[2] * span.firstPoint[2] + entry.rows[3];
+      const float my = entry.rows[4] * span.firstPoint[0] + entry.rows[5] * span.firstPoint[1]
+        + entry.rows[6] * span.firstPoint[2] + entry.rows[7];
+      const float mz = entry.rows[8] * span.firstPoint[0] + entry.rows[9] * span.firstPoint[1]
+        + entry.rows[10] * span.firstPoint[2] + entry.rows[11];
+      worldDynamicBrushSampleVertex_[0] = (mx - worldCenterX_) * worldHorizontalScale_;
+      worldDynamicBrushSampleVertex_[1] = (my - worldCenterY_) * worldHorizontalScale_;
+      worldDynamicBrushSampleVertex_[2] = (mz - worldMinZ_) * worldHorizontalScale_ + 0.1f;
+      sampleCaptured = true;
+    }
+    worldDynamicBrushVertexCount_ += span.vertexCount;
+    worldDynamicBrushDrawEntries_.push_back(entry);
   }
-  std::memcpy(mapped.pData, vertices.data(), vertices.size() * sizeof(WorldVertex));
-  context_->Unmap(worldDynamicBrushVertexBuffer_.Get(), 0);
-  worldDynamicBrushVertexCount_ = static_cast<UINT>(vertices.size());
-  worldDynamicBrushPoseSignature_ = poseSignature;
-  worldDynamicBrushPoseValid_ = true;
   return true;
 }
 

@@ -72,6 +72,74 @@ struct Output { float4 position : SV_POSITION; float4 colour : COLOR0; float2 uv
 Output main(Input input) { Output output; output.position = mul(float4(input.position, 1.0), mvp); output.colour = input.colour; output.uv = input.uv; output.normal = input.normal; output.worldPosition = input.position; output.lightUv = input.lightUv; output.blend = input.blend; output.blendModulate = input.blendModulate; output.feature = input.feature; output.tangent = input.tangent; output.tileRect = input.tileRect; output.ambientSlot = 0xFFFFFFFFu; return output; }
 )HLSL";
 
+  // T1.4: GPU-side transform for dynamic brush models (func_door/func_movelinear/etc.)
+  // keeping vertex buffers static per map and sending 80-byte per-brush matrix constants.
+  extern const char worldDynamicBrushVertexSource[] = R"HLSL(
+cbuffer WorldConstants : register(b0) {
+  row_major float4x4 mvp;
+  float4 lightDirectionAndMode;
+  float4 cameraPositionAndSpecular;
+  float4 materialFeatures;
+  float4 lightmapFeatures;
+  float4 envFeatures;
+  float4 fogParams;
+  float4 fogColor;
+  float4 fogScale;
+  float4 sunDirectionAndMode;
+  float4 sunColorAndIntensity;
+  float4 ambientColorAndIntensity;
+  float4 lightCountAndParams;
+  float4 lightPositionRadius[16];
+  float4 lightColorIntensity[16];
+  float4 lightDirectionAndCone[16];
+  float4 lightConeParams[16];
+  float4 bspWorldLightParams;
+  float4 bspWorldLightPosType[4];
+  float4 bspWorldLightDirRadius[4];
+  float4 bspWorldLightColorStop[4];
+  float4 bspWorldLightAttnStop2[4];
+  float4 bspWorldLightCone[4];
+};
+cbuffer DynamicBrushConstants : register(b1) {
+  float4 brushRow0;
+  float4 brushRow1;
+  float4 brushRow2;
+  float4 worldBoxOriginScale;
+  float4 dynamicFeatureFlags;
+};
+struct Input { float3 position : POSITION; float4 colour : COLOR0; float2 uv : TEXCOORD0; float3 normal : NORMAL0; float2 lightUv : TEXCOORD1; float blend : TEXCOORD4; float blendModulate : TEXCOORD5; float4 feature : TEXCOORD6; float4 tangent : TEXCOORD7; float4 tileRect : TEXCOORD8; };
+struct Output { float4 position : SV_POSITION; float4 colour : COLOR0; float2 uv : TEXCOORD0; float3 normal : NORMAL0; float3 worldPosition : TEXCOORD2; float2 lightUv : TEXCOORD3; float blend : TEXCOORD4; float blendModulate : TEXCOORD5; float4 feature : TEXCOORD6; float4 tangent : TEXCOORD7; float4 tileRect : TEXCOORD8; nointerpolation uint ambientSlot : TEXCOORD9; };
+Output main(Input input) {
+  Output output;
+  float3 mapPos = float3(
+    dot(float4(input.position, 1.0), brushRow0),
+    dot(float4(input.position, 1.0), brushRow1),
+    dot(float4(input.position, 1.0), brushRow2));
+  float3 boxPos = float3(
+    (mapPos.x - worldBoxOriginScale.x) * worldBoxOriginScale.w,
+    (mapPos.y - worldBoxOriginScale.y) * worldBoxOriginScale.w,
+    (mapPos.z - worldBoxOriginScale.z) * worldBoxOriginScale.w + 0.1);
+  float3 rotNormal = float3(
+    dot(input.normal, brushRow0.xyz),
+    dot(input.normal, brushRow1.xyz),
+    dot(input.normal, brushRow2.xyz));
+  float nlen = length(rotNormal);
+  output.position = mul(float4(boxPos, 1.0), mvp);
+  output.colour = input.colour;
+  output.uv = input.uv;
+  output.normal = nlen > 1.0e-6 ? (rotNormal / nlen) : float3(0.0, 0.0, 1.0);
+  output.worldPosition = boxPos;
+  output.lightUv = input.lightUv;
+  output.blend = input.blend;
+  output.blendModulate = input.blendModulate;
+  output.feature = float4(input.feature.xyz, dynamicFeatureFlags.x);
+  output.tangent = input.tangent;
+  output.tileRect = input.tileRect;
+  output.ambientSlot = 0xFFFFFFFFu;
+  return output;
+}
+)HLSL";
+
   // N05 step 3: the stream output channel.
   //
   // The world vertex shader above is left byte for byte alone -- it is the one

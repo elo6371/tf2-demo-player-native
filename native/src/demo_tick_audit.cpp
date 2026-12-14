@@ -891,7 +891,14 @@ void DemoTickAuditCapture::notePlayerWrite(std::int32_t entity, std::int32_t tic
 
 void DemoTickAuditCapture::resetMotionEntity(std::int32_t entity) {
   if (motionCensusEnabled_ && entity >= 0 && static_cast<std::size_t>(entity) < motionStates_.size()) {
-    motionStates_[static_cast<std::size_t>(entity)].active = false;
+    auto& state = motionStates_[static_cast<std::size_t>(entity)];
+    state.active = false;
+    state.havePos = false;
+    state.haveAng = false;
+    state.pendPos = false;
+    state.pendAng = false;
+    state.pendPitch = false;
+    if (state.pendingTick >= 0) state.teleTick = state.pendingTick;
   }
 }
 

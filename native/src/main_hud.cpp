@@ -28,11 +28,14 @@
 
 #include "broadcast_hud.h"
 #include "crosshair_overlay.h"
+#include "entity_dormant.h"
 #include "entity_model.h"
 #include "gameplay_effects.h"
 #include "hud_font.h"
 #include "hud_import.h"
 #include "ini_section.h"
+#include "map_basemap.h"
+#include "map_catalog.h"
 #include "hud_state.h"
 #include "hud_panel.h"
 #include "keybinds.h"
@@ -1339,10 +1342,12 @@ std::vector<tf2::native::UiShellControlPoint> hudReadControlPoints(
   } else if (mode == "KOTH") {
     points.resize(1);
   } else if (mode == "Control Points") {
-    const std::string map = tf2::native::minimapNormalizeMapName(mapName);
-    for (const std::string_view base : {"cp_process", "cp_gullywash", "cp_snakewater",
-        "cp_sunshine", "cp_metalworks"}) {
-      if (map == base || (map.size() > base.size() && map.compare(0, base.size(), base) == 0 && map[base.size()] == '_')) {
+    const tf2::native::ParsedMapVersion parsed = tf2::native::parseMapVersion(mapName);
+    for (const std::string_view base : {
+        "cp_process", "cp_gullywash", "cp_snakewater", "cp_sunshine", "cp_metalworks",
+        "cp_granary", "cp_granary_pro", "cp_sultry", "cp_reckoner",
+        "cp_badlands", "cp_prolands", "cp_villa", "cp_steel"}) {
+      if (parsed.baseName == base || parsed.canonicalFamily == base) {
         points.resize(5);
         break;
       }
@@ -1719,9 +1724,23 @@ MinimapDerivedRowCache g_minimapDerivedRow;
 
 const tf2::native::MinimapMapRow* hudMinimapDerivedRow(const std::string& mapName) {
   const std::size_t revision = tf2::native::minimapHudFloorGeometryRevision();
-  if (revision == 0) return nullptr;
   MinimapDerivedRowCache& cache = g_minimapDerivedRow;
   const std::string name = tf2::native::minimapNormalizeMapName(mapName);
+  if (revision == 0) {
+    tf2::native::BasemapBounds fallbackBounds;
+    if (!tf2::native::basemapGetBspFallbackBounds(mapName, fallbackBounds)) return nullptr;
+    cache.built = true;
+    cache.revision = 0;
+    cache.map = name;
+    cache.valid = fallbackBounds.valid;
+    cache.row = tf2::native::MinimapMapRow{};
+    cache.row.map = cache.map.c_str();
+    cache.row.minX = static_cast<float>(fallbackBounds.minX);
+    cache.row.minY = static_cast<float>(fallbackBounds.minY);
+    cache.row.maxX = static_cast<float>(fallbackBounds.maxX);
+    cache.row.maxY = static_cast<float>(fallbackBounds.maxY);
+    return cache.valid ? &cache.row : nullptr;
+  }
   if (!cache.built || cache.revision != revision || cache.map != name) {
     const tf2::native::MinimapDerivedBounds derived =
       tf2::native::minimapBoundsFromFloor(tf2::native::minimapHudFloorGeometryRef());
@@ -1735,14 +1754,27 @@ const tf2::native::MinimapMapRow* hudMinimapDerivedRow(const std::string& mapNam
     cache.row.minY = derived.minY;
     cache.row.maxX = derived.maxX;
     cache.row.maxY = derived.maxY;
+    if (!cache.valid) {
+      tf2::native::BasemapBounds fallbackBounds;
+      if (tf2::native::basemapGetBspFallbackBounds(mapName, fallbackBounds)) {
+        cache.row.minX = static_cast<float>(fallbackBounds.minX);
+        cache.row.minY = static_cast<float>(fallbackBounds.minY);
+        cache.row.maxX = static_cast<float>(fallbackBounds.maxX);
+        cache.row.maxY = static_cast<float>(fallbackBounds.maxY);
+        cache.valid = fallbackBounds.valid;
+      }
+    }
     traceFmt("minimap: bounds source=floor map=%s valid=%d triangles=%zu area=%.0f"
       " min=%.1f,%.1f max=%.1f,%.1f cps=0",
-      name.c_str(), derived.valid ? 1 : 0, derived.triangles, derived.area,
-      static_cast<double>(derived.minX), static_cast<double>(derived.minY),
-      static_cast<double>(derived.maxX), static_cast<double>(derived.maxY));
+      name.c_str(), cache.valid ? 1 : 0, derived.triangles, derived.area,
+      static_cast<double>(cache.row.minX), static_cast<double>(cache.row.minY),
+      static_cast<double>(cache.row.maxX), static_cast<double>(cache.row.maxY));
   }
   return cache.valid ? &cache.row : nullptr;
 }
+
+std::string g_nearbyMapRequested;
+std::string g_nearbyMapResolved;
 
 HudMinimapDraw hudMinimapCompose(HWND window) {
   HudMinimapDraw draw;
@@ -1761,20 +1793,29 @@ HudMinimapDraw hudMinimapCompose(HWND window) {
   draw.signature += frame.valid ? "camera" : "held";
 
   draw.row = tf2::native::minimapFindMapRow(frame.mapName);
-  if (draw.row == nullptr && (tf2::native::minimapHudBoundsFromFloor()
-      || tf2::native::main_internal::uiShellFullscreenActive())) {
-    // Opt-in only. A table row always wins, so a tabulated map draws exactly as
-    // before under either setting.
+  if (draw.row == nullptr) {
+    // T4.4: Also match versioned/aliased families in kMinimapMaps before BSP floor bounds.
+    const tf2::native::ParsedMapVersion reqVer = tf2::native::parseMapVersion(frame.mapName);
+    for (std::size_t idx = 0; idx < tf2::native::kMinimapMapCount; ++idx) {
+      const tf2::native::ParsedMapVersion rowVer =
+        tf2::native::parseMapVersion(tf2::native::kMinimapMaps[idx].map);
+      if ((!reqVer.baseName.empty() && reqVer.baseName == rowVer.baseName)
+          || (!reqVer.canonicalFamily.empty() && reqVer.canonicalFamily == rowVer.canonicalFamily)) {
+        draw.row = &tf2::native::kMinimapMaps[idx];
+        draw.signature += "|family";
+        break;
+      }
+    }
+  }
+  if (draw.row == nullptr) {
     draw.row = hudMinimapDerivedRow(frame.mapName);
     if (draw.row == nullptr) {
-      draw.reason = "bounds-not-derivable";
+      draw.reason = (tf2::native::minimapHudBoundsFromFloor()
+        || tf2::native::main_internal::uiShellFullscreenActive())
+        ? "bounds-not-derivable" : "bounds-not-tabulated";
       return draw;
     }
     draw.signature += "|floor";
-  }
-  if (draw.row == nullptr) {
-    draw.reason = "bounds-not-tabulated";
-    return draw;
   }
   if (!frame.valid) {
     // Without this frame's pose the rings would be a real map drawn at the last
@@ -1964,6 +2005,11 @@ void hudMinimapTrace(const HudMinimapDraw& draw) {
 }  // namespace
 
 }  // namespace
+
+void hudSetNearbyMapVersionNotice(const std::string& requestedMap, const std::string& resolvedMap) {
+  g_nearbyMapRequested = requestedMap;
+  g_nearbyMapResolved = resolvedMap;
+}
 
 // N13 step 1 (2026-11-15): the follow trace line names the player it pinned.
 //
@@ -2367,6 +2413,7 @@ void hudUpdateSceneText(Renderer& renderer, const DemoNetworkSummary& demoNetwor
     (void)readIntSlot(state, "m_lifeState", lifeState);
     (void)readIntSlot(state, "m_iHealth", health);
     if (lifeState != 0 || health <= 0
+        || !tf2::native::isEntityInPvsAtTick(demoNetworkSummary, entity, sceneTick)
         || playerVisibilityAtTick(static_cast<std::uint16_t>(entity))
           == tf2::native::PlayerVisibility::Hidden) continue;
     auto& label = sceneText.emplace_back();

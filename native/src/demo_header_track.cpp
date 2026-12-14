@@ -54,10 +54,18 @@ bool parseDemoCmdInfo(const std::uint8_t* bytes, std::size_t size, DemoViewSampl
     std::memcpy(&value, bytes + offset, sizeof(value));
     return value;
   };
+  const auto readU32 = [&](std::size_t offset) {
+    std::uint32_t value = 0;
+    std::memcpy(&value, bytes + offset, sizeof(value));
+    return value;
+  };
+  sample.flags = readU32(0);
   sample.origin[0] = readFloat(4); sample.origin[1] = readFloat(8); sample.origin[2] = readFloat(12);
   sample.angles[0] = readFloat(16); sample.angles[1] = readFloat(20); sample.angles[2] = readFloat(24);
+  sample.localAngles[0] = readFloat(28); sample.localAngles[1] = readFloat(32); sample.localAngles[2] = readFloat(36);
   sample.hasOrigin = std::isfinite(sample.origin[0]) && std::isfinite(sample.origin[1]) && std::isfinite(sample.origin[2]);
   sample.hasAngles = std::isfinite(sample.angles[0]) && std::isfinite(sample.angles[1]) && std::isfinite(sample.angles[2]);
+  sample.hasLocalAngles = std::isfinite(sample.localAngles[0]) && std::isfinite(sample.localAngles[1]) && std::isfinite(sample.localAngles[2]);
   sample.source = DemoViewSource::CmdInfo;
   return sample.hasOrigin || sample.hasAngles;
 }
@@ -420,14 +428,36 @@ DemoRecordingClassification classifyDemoRecording(const DemoHeader& header, cons
       || namesIndicateSourceTv(header);
   result.serverInfoHltv = summary.serverInfoHltv;
   result.serverInfoReplayBit = summary.serverInfoReplayBit;
-  if (result.headerName || result.serverInfoHltv) {
+  result.playerSlot = summary.serverInfoPlayerSlot;
+  if (result.headerName || result.serverInfoHltv || result.serverInfoReplayBit) {
     result.kind = DemoRecordingKind::SourceTv;
-    result.label = "SourceTV";
+    result.label = result.serverInfoReplayBit && !result.serverInfoHltv ? "Replay" : "SourceTV";
     return result;
   }
-  if (header.recordingType == DemoRecordingType::PovHeuristic || !header.clientName.empty()) {
+  if ((summary.serverInfoCount > 0 && summary.serverInfoPlayerSlot >= 0)
+      || header.recordingType == DemoRecordingType::PovHeuristic
+      || !header.clientName.empty()) {
     result.kind = DemoRecordingKind::Pov;
     result.label = summary.serverInfoCount > 0 ? "POV" : "POV (heuristic)";
+    if (result.playerSlot >= 0) {
+      result.recorderEntityIndex = result.playerSlot + 1;
+      for (const auto& entry : summary.userInfos) {
+        if (static_cast<std::int32_t>(entry.entryIndex) == result.playerSlot && !entry.name.empty()) {
+          result.recorderName = entry.name;
+          break;
+        }
+      }
+    }
+    if (result.recorderName.empty()) result.recorderName = header.clientName;
+    if (result.recorderEntityIndex < 0 && !header.clientName.empty()) {
+      for (const auto& entry : summary.userInfos) {
+        if (!entry.isHltv && entry.name == header.clientName && entry.entityIndex > 0) {
+          result.playerSlot = static_cast<std::int32_t>(entry.entryIndex);
+          result.recorderEntityIndex = static_cast<std::int32_t>(entry.entityIndex);
+          break;
+        }
+      }
+    }
     return result;
   }
   result.kind = DemoRecordingKind::Unknown;

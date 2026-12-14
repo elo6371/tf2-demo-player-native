@@ -5,6 +5,7 @@
 #include "vtf_texture.h"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cctype>
 #include <cmath>
@@ -60,6 +61,256 @@ bool decodeZipLzma(const std::uint8_t* payload, std::size_t payloadSize,
     }
     out.clear();
     return false;
+  }
+  return true;
+}
+
+bool decodeZipDeflate(const std::uint8_t* payload, std::size_t payloadSize,
+    std::size_t outputSize, std::vector<std::uint8_t>& out, std::string* reason) {
+  const auto fail = [&](const char* message) {
+    if (reason) *reason = message;
+    out.clear();
+    return false;
+  };
+  if (outputSize > 128u * 1024u * 1024u) {
+    return fail("Deflate entry declares an implausible uncompressed size");
+  }
+  out.clear();
+  if (outputSize > 0) out.reserve(outputSize);
+
+  struct BitStream {
+    const std::uint8_t* data;
+    std::size_t size;
+    std::size_t bytePos = 0;
+    std::uint32_t bitBuf = 0;
+    int bitCount = 0;
+
+    bool ensure(int count) {
+      while (bitCount < count) {
+        if (bytePos >= size) return false;
+        bitBuf |= static_cast<std::uint32_t>(data[bytePos++]) << bitCount;
+        bitCount += 8;
+      }
+      return true;
+    }
+    bool readBits(int count, std::uint32_t& value) {
+      if (count == 0) { value = 0; return true; }
+      if (!ensure(count)) return false;
+      value = bitBuf & ((1u << count) - 1u);
+      bitBuf >>= count;
+      bitCount -= count;
+      return true;
+    }
+    void alignToByte() {
+      const int drop = bitCount & 7;
+      bitBuf >>= drop;
+      bitCount -= drop;
+    }
+    bool readAlignedU16(std::uint16_t& value) {
+      alignToByte();
+      if (bitCount >= 16) {
+        value = static_cast<std::uint16_t>(bitBuf & 0xffffu);
+        bitBuf >>= 16;
+        bitCount -= 16;
+        return true;
+      }
+      if (bitCount == 8) {
+        if (bytePos >= size) return false;
+        value = static_cast<std::uint16_t>((bitBuf & 0xffu)
+          | (static_cast<std::uint16_t>(data[bytePos++]) << 8));
+        bitBuf = 0;
+        bitCount = 0;
+        return true;
+      }
+      if (bytePos + 2 > size) return false;
+      value = static_cast<std::uint16_t>(data[bytePos]
+        | (static_cast<std::uint16_t>(data[bytePos + 1]) << 8));
+      bytePos += 2;
+      return true;
+    }
+  } bs{payload, payloadSize};
+
+  struct HuffTree {
+    enum { kMaxBits = 15 };
+    std::array<int, kMaxBits + 1> count{};
+    std::array<int, kMaxBits + 1> offsets{};
+    std::vector<std::uint16_t> symbols;
+
+    bool build(const int* lengths, int numSyms) {
+      count.fill(0);
+      for (int i = 0; i < numSyms; ++i) {
+        if (lengths[i] < 0 || lengths[i] > kMaxBits) return false;
+        if (lengths[i] > 0) ++count[lengths[i]];
+      }
+      int total = 0;
+      for (int b = 1; b <= kMaxBits; ++b) {
+        offsets[b] = total;
+        total += count[b];
+      }
+      symbols.assign(static_cast<std::size_t>(total), 0u);
+      auto nextOff = offsets;
+      for (int i = 0; i < numSyms; ++i) {
+        const int len = lengths[i];
+        if (len != 0) {
+          symbols[static_cast<std::size_t>(nextOff[len]++)] = static_cast<std::uint16_t>(i);
+        }
+      }
+      return true;
+    }
+    bool decode(BitStream& stream, int& symbol) const {
+      int code = 0;
+      int first = 0;
+      int index = 0;
+      for (int len = 1; len <= kMaxBits; ++len) {
+        std::uint32_t bit = 0;
+        if (!stream.readBits(1, bit)) return false;
+        code = (code << 1) | static_cast<int>(bit);
+        const int cnt = count[len];
+        if (code - cnt < first) {
+          symbol = symbols[static_cast<std::size_t>(index + (code - first))];
+          return true;
+        }
+        index += cnt;
+        first = (first + cnt) << 1;
+      }
+      return false;
+    }
+  };
+
+  static constexpr int kLenBase[29] = {
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+  };
+  static constexpr int kLenExtra[29] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+  };
+  static constexpr int kDistBase[30] = {
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+  };
+  static constexpr int kDistExtra[30] = {
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+  };
+  static constexpr int kCodeOrder[19] = {
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+  };
+
+  std::uint32_t bfinal = 0;
+  do {
+    std::uint32_t btype = 0;
+    if (!bs.readBits(1, bfinal) || !bs.readBits(2, btype)) {
+      return fail("Deflate header truncated");
+    }
+    if (btype == 0u) {
+      std::uint16_t len = 0, nlen = 0;
+      if (!bs.readAlignedU16(len) || !bs.readAlignedU16(nlen)
+          || static_cast<std::uint16_t>(len ^ 0xffffu) != nlen) {
+        return fail("Deflate stored block header invalid");
+      }
+      if (bs.bytePos + len > bs.size) return fail("Deflate stored block truncated");
+      if (out.size() + len > 128u * 1024u * 1024u) return fail("Deflate output limit exceeded");
+      out.insert(out.end(), bs.data + bs.bytePos, bs.data + bs.bytePos + len);
+      bs.bytePos += len;
+      continue;
+    }
+    if (btype == 3u) return fail("Deflate reserved block type");
+
+    HuffTree litTree, distTree;
+    if (btype == 1u) {
+      std::array<int, 288> litLen{};
+      for (int i = 0; i <= 143; ++i) litLen[i] = 8;
+      for (int i = 144; i <= 255; ++i) litLen[i] = 9;
+      for (int i = 256; i <= 279; ++i) litLen[i] = 7;
+      for (int i = 280; i <= 287; ++i) litLen[i] = 8;
+      std::array<int, 32> distLen{};
+      distLen.fill(5);
+      if (!litTree.build(litLen.data(), 288) || !distTree.build(distLen.data(), 32)) {
+        return fail("Deflate fixed tree build failed");
+      }
+    } else {
+      std::uint32_t hlit = 0, hdist = 0, hclen = 0;
+      if (!bs.readBits(5, hlit) || !bs.readBits(5, hdist) || !bs.readBits(4, hclen)) {
+        return fail("Deflate dynamic header truncated");
+      }
+      const int numLit = static_cast<int>(hlit) + 257;
+      const int numDist = static_cast<int>(hdist) + 1;
+      const int numCode = static_cast<int>(hclen) + 4;
+      if (numLit > 286 || numDist > 30) return fail("Deflate dynamic alphabet out of range");
+      std::array<int, 19> codeLens{};
+      for (int i = 0; i < numCode; ++i) {
+        std::uint32_t bits = 0;
+        if (!bs.readBits(3, bits)) return fail("Deflate code lengths truncated");
+        codeLens[kCodeOrder[i]] = static_cast<int>(bits);
+      }
+      HuffTree codeTree;
+      if (!codeTree.build(codeLens.data(), 19)) return fail("Deflate code tree invalid");
+      std::vector<int> lengths(static_cast<std::size_t>(numLit + numDist), 0);
+      int pos = 0;
+      while (pos < numLit + numDist) {
+        int sym = 0;
+        if (!codeTree.decode(bs, sym)) return fail("Deflate dynamic length symbol failed");
+        if (sym < 16) {
+          lengths[static_cast<std::size_t>(pos++)] = sym;
+        } else {
+          int rep = 0, val = 0;
+          std::uint32_t extra = 0;
+          if (sym == 16) {
+            if (pos == 0 || !bs.readBits(2, extra)) return fail("Deflate repeat code invalid");
+            val = lengths[static_cast<std::size_t>(pos - 1)];
+            rep = 3 + static_cast<int>(extra);
+          } else if (sym == 17) {
+            if (!bs.readBits(3, extra)) return fail("Deflate zero repeat invalid");
+            rep = 3 + static_cast<int>(extra);
+          } else if (sym == 18) {
+            if (!bs.readBits(7, extra)) return fail("Deflate zero repeat invalid");
+            rep = 11 + static_cast<int>(extra);
+          } else {
+            return fail("Deflate invalid length symbol");
+          }
+          if (pos + rep > numLit + numDist) return fail("Deflate repeat overflows alphabet");
+          for (int r = 0; r < rep; ++r) lengths[static_cast<std::size_t>(pos++)] = val;
+        }
+      }
+      if (!litTree.build(lengths.data(), numLit)
+          || !distTree.build(lengths.data() + numLit, numDist)) {
+        return fail("Deflate dynamic Huffman build failed");
+      }
+    }
+
+    while (true) {
+      int sym = 0;
+      if (!litTree.decode(bs, sym)) return fail("Deflate symbol decode failed");
+      if (sym < 256) {
+        if (out.size() >= 128u * 1024u * 1024u) return fail("Deflate output limit exceeded");
+        out.push_back(static_cast<std::uint8_t>(sym));
+      } else if (sym == 256) {
+        break;
+      } else {
+        const int lenIdx = sym - 257;
+        if (lenIdx < 0 || lenIdx >= 29) return fail("Deflate invalid length code");
+        std::uint32_t lextra = 0;
+        if (!bs.readBits(kLenExtra[lenIdx], lextra)) return fail("Deflate length extra bits truncated");
+        const std::size_t matchLen = static_cast<std::size_t>(kLenBase[lenIdx] + static_cast<int>(lextra));
+        int dsym = 0;
+        if (!distTree.decode(bs, dsym) || dsym < 0 || dsym >= 30) {
+          return fail("Deflate invalid distance symbol");
+        }
+        std::uint32_t dextra = 0;
+        if (!bs.readBits(kDistExtra[dsym], dextra)) return fail("Deflate distance extra bits truncated");
+        const std::size_t dist = static_cast<std::size_t>(kDistBase[dsym] + static_cast<int>(dextra));
+        if (dist == 0 || dist > out.size()) return fail("Deflate backreference out of range");
+        if (out.size() + matchLen > 128u * 1024u * 1024u) return fail("Deflate output limit exceeded");
+        for (std::size_t k = 0; k < matchLen; ++k) {
+          out.push_back(out[out.size() - dist]);
+        }
+      }
+    }
+  } while (bfinal == 0u);
+
+  if (outputSize > 0 && out.size() != outputSize) {
+    return fail("Deflate decoded length mismatch");
   }
   return true;
 }
@@ -267,6 +518,9 @@ bool extractPakfileEntry(const std::vector<std::uint8_t>& bspBytes, std::uint32_
     out.assign(bspBytes.begin() + static_cast<std::ptrdiff_t>(dataAt),
       bspBytes.begin() + static_cast<std::ptrdiff_t>(dataAt + compressedSize));
     return true;
+  }
+  if (method == 8) {
+    return decodeZipDeflate(bspBytes.data() + dataAt, compressedSize, uncompressedSize, out, reason);
   }
   if (method == 14) {
     return decodeZipLzma(bspBytes.data() + dataAt, compressedSize, uncompressedSize, out, reason);

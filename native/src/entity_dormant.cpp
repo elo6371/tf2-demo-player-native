@@ -117,4 +117,89 @@ EntityDormantPlacement resolveEntityDormantStatePlacement(
   return placement;
 }
 
+void recordEntityPvsEnter(DemoNetworkSummary& summary, std::int32_t tick,
+                          std::int32_t entityIndex, std::uint32_t generation) {
+  if (!summary.entityDormantEnabled) return;
+  if (entityIndex < 0 || static_cast<std::size_t>(entityIndex) >= kEntityDormantSlots) return;
+  if (summary.entityPvsSpans.size() < kEntityDormantSlots) {
+    summary.entityPvsSpans.resize(kEntityDormantSlots);
+  }
+  summary.entityPvsSpansBuilt = true;
+  auto& spans = summary.entityPvsSpans[static_cast<std::size_t>(entityIndex)];
+  if (!spans.empty()) {
+    auto& last = spans.back();
+    if (last.leaveTick == 0x7fffffff) {
+      if (last.generation == generation) return;
+      last.leaveTick = tick > last.enterTick ? tick : last.enterTick;
+    } else if (tick < last.leaveTick) {
+      return;
+    }
+  }
+  spans.push_back({tick, 0x7fffffff, generation});
+}
+
+void recordEntityPvsLeave(DemoNetworkSummary& summary, std::int32_t tick,
+                          std::int32_t entityIndex) {
+  if (!summary.entityDormantEnabled) return;
+  if (entityIndex < 0 || static_cast<std::size_t>(entityIndex) >= summary.entityPvsSpans.size()) return;
+  auto& spans = summary.entityPvsSpans[static_cast<std::size_t>(entityIndex)];
+  if (spans.empty()) return;
+  auto& last = spans.back();
+  if (last.leaveTick == 0x7fffffff) {
+    last.leaveTick = tick >= last.enterTick ? tick : last.enterTick;
+  }
+}
+
+bool isEntityInPvsAtTick(const DemoNetworkSummary& summary,
+                         std::size_t entityIndex,
+                         std::int32_t tick) {
+  if (!summary.entityPvsSpansBuilt || tick < 0) return true;
+  if (entityIndex >= summary.entityPvsSpans.size()) return true;
+  const auto& spans = summary.entityPvsSpans[entityIndex];
+  if (spans.empty()) return true;
+  std::size_t lo = 0;
+  std::size_t hi = spans.size();
+  while (lo < hi) {
+    const std::size_t mid = lo + (hi - lo) / 2u;
+    if (spans[mid].enterTick <= tick) {
+      lo = mid + 1u;
+    } else {
+      hi = mid;
+    }
+  }
+  if (lo == 0u) return false;
+  const auto& span = spans[lo - 1u];
+  return tick >= span.enterTick && tick < span.leaveTick;
+}
+
+bool isEntityCulledOutOfPvs(const DemoRecordingClassification& recording,
+                            const DemoNetworkSummary& summary,
+                            std::size_t entityIndex,
+                            std::int32_t serverTick,
+                            const std::vector<std::uint8_t>* dormantByIndex,
+                            const std::vector<EntityState>* states) {
+  // T5.3 Recorder invariant: on a POV demo, the recording player stays inPvs
+  // while alive even if client-side prediction or unusual delta timing occurs.
+  if (recording.kind == DemoRecordingKind::Pov
+      && recording.recorderEntityIndex > 0
+      && static_cast<std::size_t>(recording.recorderEntityIndex) == entityIndex) {
+    bool alive = true;
+    if (states && entityIndex < states->size() && (*states)[entityIndex].classId >= 0) {
+      const auto it = (*states)[entityIndex].properties.find("m_lifeState");
+      if (it != (*states)[entityIndex].properties.end() && it->second.type == SendPropType::Int) {
+        alive = it->second.intValue == 0;
+      }
+    }
+    if (alive) return false;
+  }
+  if (dormantByIndex && !entityDormantShouldDraw(*dormantByIndex, entityIndex)) {
+    return true;
+  }
+  if (summary.entityPvsSpansBuilt && serverTick >= 0
+      && !isEntityInPvsAtTick(summary, entityIndex, serverTick)) {
+    return true;
+  }
+  return false;
+}
+
 }  // namespace tf2::native

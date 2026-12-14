@@ -40,6 +40,7 @@ add_executable(tf2_demo_native WIN32
   src/demo_playback_cache.cpp
   src/launcher_surface.cpp
   src/main_launcher_import.cpp
+  src/map_audit.cpp
   # T76: the two translation units split out of main.cpp -- the trace
   # checkpoint channel and the T37 installer lifecycle -- with their shared
   # declarations in src/main_internal.h. Code motion only: the command line,

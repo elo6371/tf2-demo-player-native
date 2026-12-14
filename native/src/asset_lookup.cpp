@@ -45,6 +45,18 @@ std::vector<std::uint8_t> readWholeFile(const std::filesystem::path& path, std::
 AssetStoreChain::AssetStoreChain(std::filesystem::path looseRoot)
   : looseRoot_(std::move(looseRoot)) {}
 
+void AssetStoreChain::addCustomOrDownloadRoot(std::filesystem::path looseRoot) {
+  if (looseRoot.empty()) return;
+  customDownloadRoots_.push_back(std::move(looseRoot));
+}
+
+void AssetStoreChain::addCustomArchive(std::shared_ptr<const VpkArchive> archive,
+    std::filesystem::path directoryFile) {
+  if (!archive) return;
+  customArchives_.push_back(std::move(archive));
+  customArchivePaths_.push_back(std::move(directoryFile));
+}
+
 void AssetStoreChain::addArchive(std::shared_ptr<const VpkArchive> archive,
     std::filesystem::path directoryFile) {
   if (!archive) return;
@@ -63,54 +75,9 @@ AssetLookup AssetStoreChain::lookup(const std::string& path) const {
     return result;
   }
 
-  if (!looseRoot_.empty()) {
-    std::error_code error;
-    const auto candidate = looseRoot_ / std::filesystem::path(path);
-    if (std::filesystem::is_regular_file(candidate, error) && !error) {
-      std::string looseError;
-      auto bytes = readWholeFile(candidate, looseError);
-      if (!looseError.empty()) {
-        result.error = looseError;
-        result.origin = "loose";
-      } else if (!bytes.empty()) {
-        result.bytes = std::move(bytes);
-        result.store = AssetStore::Loose;
-        result.origin = "loose";
-        return result;
-      }
-    }
-  }
-
   std::string emptyOrigin;
-  for (std::size_t i = 0; i < archives_.size(); ++i) {
-    const auto& archive = archives_[i];
-    if (!archive) continue;
-    const auto entry = archive->readEntry(path);
-    if (!entry.found) continue;
-    const auto origin = archivePaths_[i].filename().string();
-    if (!entry.ok()) {
-      // Remember the last refusal, but keep looking: another archive may hold a
-      // readable copy, and a refusal from one store is not a verdict on the
-      // lookup. Only if nothing answers does this become the reported reason.
-      result.error = entry.error;
-      result.origin = origin;
-      continue;
-    }
-    if (entry.bytes.empty()) {
-      emptyOrigin = origin;
-      continue;
-    }
-    result.bytes = entry.bytes;
-    // Preload bytes live in the directory file even when the entry names a
-    // volume, so a preload-only read is a directory read.
-    result.store = entry.store == VpkArchive::Store::NumberedVolume
-      ? AssetStore::VpkVolume : AssetStore::VpkDirectory;
-    result.origin = origin;
-    result.error.clear();
-    return result;
-  }
-
-  if (pakfile_) {
+  const auto tryPakfile = [&]() -> bool {
+    if (!pakfile_) return false;
     std::vector<std::uint8_t> bytes;
     std::string reason;
     if (pakfile_(path, bytes, reason) && !bytes.empty()) {
@@ -118,12 +85,74 @@ AssetLookup AssetStoreChain::lookup(const std::string& path) const {
       result.store = AssetStore::Pakfile;
       result.origin = "pakfile";
       result.error.clear();
-      return result;
+      return true;
     }
     if (result.error.empty() && !reason.empty()) {
       result.error = reason;
       if (result.origin.empty()) result.origin = "pakfile";
     }
+    return false;
+  };
+  const auto tryLooseDir = [&](const std::filesystem::path& dir, const char* originLabel) -> bool {
+    if (dir.empty()) return false;
+    std::error_code error;
+    const auto candidate = dir / std::filesystem::path(path);
+    if (std::filesystem::is_regular_file(candidate, error) && !error) {
+      std::string looseError;
+      auto bytes = readWholeFile(candidate, looseError);
+      if (!looseError.empty()) {
+        result.error = looseError;
+        result.origin = originLabel;
+      } else if (!bytes.empty()) {
+        result.bytes = std::move(bytes);
+        result.store = AssetStore::Loose;
+        result.origin = originLabel;
+        result.error.clear();
+        return true;
+      }
+    }
+    return false;
+  };
+  const auto tryArchives = [&](const std::vector<std::shared_ptr<const VpkArchive>>& list,
+                               const std::vector<std::filesystem::path>& paths) -> bool {
+    for (std::size_t i = 0; i < list.size(); ++i) {
+      const auto& archive = list[i];
+      if (!archive) continue;
+      const auto entry = archive->readEntry(path);
+      if (!entry.found) continue;
+      const auto origin = paths[i].filename().string();
+      if (!entry.ok()) {
+        result.error = entry.error;
+        result.origin = origin;
+        continue;
+      }
+      if (entry.bytes.empty()) {
+        emptyOrigin = origin;
+        continue;
+      }
+      result.bytes = entry.bytes;
+      result.store = entry.store == VpkArchive::Store::NumberedVolume
+        ? AssetStore::VpkVolume : AssetStore::VpkDirectory;
+      result.origin = origin;
+      result.error.clear();
+      return true;
+    }
+    return false;
+  };
+
+  if (lookupOrder_ == AssetLookupOrder::MapPakfileCustomDownloadVpk) {
+    // T4.3 strict priority: BSP Pakfile -> tf/custom -> tf/download -> tf loose -> official VPK.
+    if (tryPakfile()) return result;
+    if (tryArchives(customArchives_, customArchivePaths_)) return result;
+    for (const auto& dir : customDownloadRoots_) {
+      if (tryLooseDir(dir, "custom-download")) return result;
+    }
+    if (tryLooseDir(looseRoot_, "loose")) return result;
+    if (tryArchives(archives_, archivePaths_)) return result;
+  } else {
+    if (tryLooseDir(looseRoot_, "loose")) return result;
+    if (tryArchives(archives_, archivePaths_)) return result;
+    if (tryPakfile()) return result;
   }
 
   if (result.error.empty() && !emptyOrigin.empty()) {

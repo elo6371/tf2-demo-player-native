@@ -6,6 +6,8 @@
 #include <limits>
 #include "asset_root.h"
 #include "map_lookup.h"
+#include "map_catalog.h"
+#include "map_audit.h"
 #include "settings_store.h"
 #include "vpk_archive.h"
 #include "asset_lookup.h"
@@ -32,6 +34,7 @@
 #include "viewmodel.h"
 #include "viewmodel_switch.h"
 #include "entity_model.h"
+#include "entity_dormant.h"
 #include "entity_interp_view.h"
 #include "entity_transform_track.h"
 #include "entity_overlay.h"
@@ -228,6 +231,8 @@ std::string g_demoBroadcaster;
 std::vector<std::filesystem::path> g_d2dTfCandidates;
 std::filesystem::path g_d2dRequestedTfRoot;
 std::filesystem::path g_d2dFallbackTfRoot;
+std::string g_resolvedMapName;
+bool g_mapUsedFallbackVersion = false;
 HWND g_uiStatus = nullptr;
 HWND g_uiOpen = nullptr;
 HWND g_uiCancel = nullptr;
@@ -473,6 +478,14 @@ struct WorkspaceCameraPose {
 };
 WorkspaceCameraPose g_workspaceFreeCamera;
 WorkspaceCameraPose g_workspaceDeathCamera;
+WorkspaceCameraPose g_povHoldCamera;
+bool g_povDemoHasRecorderView = false;
+bool g_povTargetLeftPvs = false;
+std::int32_t g_povDesiredTargetEntity = -1;
+std::string g_povHeldTargetName;
+tf2::native::DemoRecordingClassification g_recordingClassification;
+std::chrono::steady_clock::time_point g_povWorkspaceOpenedAt;
+bool g_povWorkspaceTimerStarted = false;
 enum class WorkspaceDeathView { Killer = 1, Teammate, Hold };
 WorkspaceDeathView g_workspaceDeathView = WorkspaceDeathView::Killer;
 std::vector<tf2::native::D2dPlayerRow> g_workspacePlayerRows;
@@ -986,15 +999,50 @@ struct PovEye {
 // selection rule is asked which slot wins, so this reader cannot drift from the
 // model resolver's idea of which duplicate is freshest.
 bool readIntSlot(const tf2::native::EntityState& state, const char* suffix, std::int32_t& out) {
-  const std::vector<tf2::native::PropertyCandidate> ranked =
-    tf2::native::rankPropertyCandidates(state, suffix);
-  if (ranked.empty()) return false;
-  const auto found = state.properties.find(ranked.front().name);
-  if (found == state.properties.end()) return false;
-  const tf2::native::EntityPropertyValue& value = found->second;
-  out = value.type == tf2::native::SendPropType::Int
-    ? static_cast<std::int32_t>(value.intValue) : static_cast<std::int32_t>(value.x);
+  const auto* value = tf2::native::findPropertyCandidate(state, suffix);
+  if (value == nullptr) return false;
+  out = value->type == tf2::native::SendPropType::Int
+    ? static_cast<std::int32_t>(value->intValue) : static_cast<std::int32_t>(value->x);
   return true;
+}
+
+std::int64_t readMapIntFast(const tf2::native::EntityState& state, const char* suffix, std::int64_t fallback) {
+  const auto* value = tf2::native::findPropertyCandidate(state, suffix);
+  if (value == nullptr) return fallback;
+  if (value->type == tf2::native::SendPropType::Int) return value->intValue;
+  if (value->type == tf2::native::SendPropType::Float && std::isfinite(value->x)) {
+    return static_cast<std::int64_t>(value->x);
+  }
+  return fallback;
+}
+
+bool readClrRenderRgba(const tf2::native::EntityState& state, float outRgba[4], std::uint8_t& outAlpha) {
+  const auto* value = tf2::native::findPropertyCandidate(state, "m_clrRender");
+  if (value == nullptr) return false;
+  if (value->type == tf2::native::SendPropType::Int) {
+    const auto packed = static_cast<std::uint32_t>(value->intValue);
+    const std::uint8_t r = static_cast<std::uint8_t>(packed & 0xffu);
+    const std::uint8_t g = static_cast<std::uint8_t>((packed >> 8u) & 0xffu);
+    const std::uint8_t b = static_cast<std::uint8_t>((packed >> 16u) & 0xffu);
+    const std::uint8_t a = static_cast<std::uint8_t>((packed >> 24u) & 0xffu);
+    outAlpha = a;
+    outRgba[0] = static_cast<float>(r) / 255.0f;
+    outRgba[1] = static_cast<float>(g) / 255.0f;
+    outRgba[2] = static_cast<float>(b) / 255.0f;
+    outRgba[3] = static_cast<float>(a) / 255.0f;
+    return true;
+  }
+  if ((value->type == tf2::native::SendPropType::Vector
+      || value->type == tf2::native::SendPropType::VectorXY)
+      && std::isfinite(value->x) && std::isfinite(value->y) && std::isfinite(value->z)) {
+    outRgba[0] = std::clamp(value->x / 255.0f, 0.0f, 1.0f);
+    outRgba[1] = std::clamp(value->y / 255.0f, 0.0f, 1.0f);
+    outRgba[2] = std::clamp(value->z / 255.0f, 0.0f, 1.0f);
+    outRgba[3] = 1.0f;
+    outAlpha = 255u;
+    return true;
+  }
+  return false;
 }
 
 // DB-4a (2026-12-02): the per-tick dynamic-brush pose. Brush vertices are
@@ -1004,19 +1052,36 @@ bool readIntSlot(const tf2::native::EntityState& state, const char* suffix, std:
 // -0.1/centre normalisation (DB-2 sections 2.2 and 4.5). m_angEyeAngles is
 // deliberately never read: it belongs to players, not brushes.
 bool readDynamicBrushAngles(const tf2::native::EntityState& state, float out[3]) {
-  const std::vector<tf2::native::PropertyCandidate> ranked =
-      tf2::native::rankPropertyCandidates(state, "m_angRotation");
-  if (ranked.empty()) return false;
-  const auto found = state.properties.find(ranked.front().name);
-  if (found == state.properties.end()) return false;
-  const tf2::native::EntityPropertyValue& value = found->second;
-  if (value.type == tf2::native::SendPropType::Vector) {
-    out[0] = value.x; out[1] = value.y; out[2] = value.z;
-    return true;
+  const auto* value = tf2::native::findPropertyCandidate(state, "m_angRotation");
+  if (value != nullptr) {
+    if (value->type == tf2::native::SendPropType::Vector
+        && std::isfinite(value->x) && std::isfinite(value->y) && std::isfinite(value->z)) {
+      out[0] = value->x; out[1] = value->y; out[2] = value->z;
+      return true;
+    }
+    if (value->type == tf2::native::SendPropType::VectorXY
+        && std::isfinite(value->x) && std::isfinite(value->y)) {
+      out[0] = value->x; out[1] = value->y; out[2] = 0.0f;
+      return true;
+    }
   }
-  if (value.type == tf2::native::SendPropType::VectorXY) {
-    out[0] = value.x; out[1] = value.y; out[2] = 0.0f;
-    return true;
+  const auto* r0 = tf2::native::findPropertyCandidate(state, "m_angRotation[0]");
+  const auto* r1 = tf2::native::findPropertyCandidate(state, "m_angRotation[1]");
+  const auto* r2 = tf2::native::findPropertyCandidate(state, "m_angRotation[2]");
+  if (r0 != nullptr || r1 != nullptr || r2 != nullptr) {
+    const auto scalar = [](const tf2::native::EntityPropertyValue* prop, float& dest) {
+      if (!prop) { dest = 0.0f; return true; }
+      const float v = prop->type == tf2::native::SendPropType::Int
+        ? static_cast<float>(prop->intValue) : prop->x;
+      if (!std::isfinite(v)) return false;
+      dest = v;
+      return true;
+    };
+    float rx = 0.0f, ry = 0.0f, rz = 0.0f;
+    if (scalar(r0, rx) && scalar(r1, ry) && scalar(r2, rz)) {
+      out[0] = rx; out[1] = ry; out[2] = rz;
+      return true;
+    }
   }
   return false;
 }
@@ -1120,16 +1185,22 @@ bool composeDynamicBrushPose(const std::vector<tf2::native::EntityState>& states
   rows[0] = 1.0f; rows[1] = 0.0f; rows[2] = 0.0f; rows[3] = 0.0f;
   rows[4] = 0.0f; rows[5] = 1.0f; rows[6] = 0.0f; rows[7] = 0.0f;
   rows[8] = 0.0f; rows[9] = 0.0f; rows[10] = 1.0f; rows[11] = 0.0f;
-  std::vector<std::size_t> chain;
+  std::size_t chain[32]{};
+  std::size_t chainLen = 0;
   std::size_t current = entityIndex;
   for (std::size_t depth = 0; ; ++depth) {
     if (current >= states.size() || states[current].classId < 0) {
       refusal = "no-entity"; return false;
     }
-    if (depth >= 32 || std::find(chain.begin(), chain.end(), current) != chain.end()) {
+    if (depth >= 32) {
       refusal = "parent-cycle"; return false;
     }
-    chain.push_back(current);
+    for (std::size_t c = 0; c < chainLen; ++c) {
+      if (chain[c] == current) {
+        refusal = "parent-cycle"; return false;
+      }
+    }
+    chain[chainLen++] = current;
     std::int32_t parent = 0;
     bool hasParent = readIntSlot(states[current], "moveparent", parent);
     if (!hasParent) hasParent = readIntSlot(states[current], "m_hMoveParent", parent);
@@ -1140,13 +1211,19 @@ bool composeDynamicBrushPose(const std::vector<tf2::native::EntityState>& states
     if (hasAttachment && attachment > 0) { refusal = "parent-attachment"; return false; }
     current = static_cast<std::size_t>(parentBits & 0x7ffu);
   }
-  for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+  bool anyOrigin = false;
+  for (std::size_t rev = chainLen; rev > 0; --rev) {
+    const std::size_t idx = chain[rev - 1];
     float origin[3] = {0.0f, 0.0f, 0.0f};
-    if (!tf2::native::readEntityTransformOrigin(states[*it], origin)) {
+    const bool hasOrigin = tf2::native::readEntityTransformOrigin(states[idx], origin);
+    if (hasOrigin) {
+      anyOrigin = true;
+    } else if (idx == entityIndex && !anyOrigin) {
       refusal = "no-origin"; return false;
     }
     float angles[3] = {0.0f, 0.0f, 0.0f};
-    const bool hasAngles = readDynamicBrushAngles(states[*it], angles);
+    const bool hasAngles = readDynamicBrushAngles(states[idx], angles);
+    if (!hasOrigin && !hasAngles) continue;
     float local[12] = {1.0f, 0.0f, 0.0f, 0.0f,
                        0.0f, 1.0f, 0.0f, 0.0f,
                        0.0f, 0.0f, 1.0f, 0.0f};
@@ -1345,6 +1422,41 @@ PovEye resolvePovEye(const std::vector<tf2::native::EntityState>& states,
   out.eye[2] = view.origin[2] + offset.z;
   out.reason = "applied";
   return out;
+}
+
+void filterGameplayFxOutOfPvs(tf2::native::GameplayFxReading& reading,
+    const tf2::native::DemoRecordingClassification& recording,
+    const tf2::native::DemoNetworkSummary& summary,
+    std::int32_t sceneTick,
+    const std::vector<std::uint8_t>& dormantByIndex,
+    const std::vector<tf2::native::EntityState>& states) {
+  auto& fxPlayers = reading.players;
+  fxPlayers.erase(std::remove_if(fxPlayers.begin(), fxPlayers.end(), [&](const auto& p) {
+    return p.entity >= 0 && tf2::native::isEntityCulledOutOfPvs(
+      recording, summary, static_cast<std::size_t>(p.entity),
+      sceneTick, &dormantByIndex, &states);
+  }), fxPlayers.end());
+  auto& fxGuns = reading.mediguns;
+  fxGuns.erase(std::remove_if(fxGuns.begin(), fxGuns.end(), [&](auto& g) {
+    if (g.owner > 0 && tf2::native::isEntityCulledOutOfPvs(
+          recording, summary, static_cast<std::size_t>(g.owner),
+          sceneTick, &dormantByIndex, &states)) {
+      return true;
+    }
+    if (g.target > 0 && tf2::native::isEntityCulledOutOfPvs(
+          recording, summary, static_cast<std::size_t>(g.target),
+          sceneTick, &dormantByIndex, &states)) {
+      g.healing = false;
+      g.target = -1;
+    }
+    return false;
+  }), fxGuns.end());
+  auto& fxFlames = reading.flamethrowers;
+  fxFlames.erase(std::remove_if(fxFlames.begin(), fxFlames.end(), [&](const auto& f) {
+    return f.owner > 0 && tf2::native::isEntityCulledOutOfPvs(
+      recording, summary, static_cast<std::size_t>(f.owner),
+      sceneTick, &dormantByIndex, &states);
+  }), fxFlames.end());
 }
 
 // The eye the current scene tick resolved, published for the trace line printed
@@ -2347,11 +2459,18 @@ bool handleFollowAction(tf2::native::FollowAction action, std::int32_t entity,
     return true;
   }
   if (action == FollowAction::BackToPov) {
-    if (!g_cameraDemoViewUsable) {
+    if (!g_cameraDemoViewUsable && !g_povDemoHasRecorderView
+        && g_recordingClassification.kind != tf2::native::DemoRecordingKind::Pov) {
       // No demo eye means there is no POV to go back to. Refusing is the only
       // answer that does not quietly pick a different camera instead.
       return followRefuse(FollowReason::NoPovEye, entity, reason);
     }
+    g_workspaceFollowOverride = false;
+    g_povTargetLeftPvs = false;
+    g_povHoldCamera.valid = false;
+    g_povDesiredTargetEntity = -1;
+    g_povHeldTargetName.clear();
+    if (g_povDemoHasRecorderView) g_cameraDemoViewUsable = true;
     g_followTarget = tf2::native::FollowTarget();
     g_followState = FollowState::Unset;
     g_followDirectorRefused = false;
@@ -3125,6 +3244,10 @@ tf2::native::UiSnapshot d2dSnapshotCallback(void*) {
     snapshot.playing = !g_playback.paused;
     snapshot.reverse = g_playback.reverse;
   }
+  if (!g_resolvedMapName.empty()) {
+    snapshot.resolvedMapName = g_resolvedMapName;
+    snapshot.mapUsedFallbackVersion = g_mapUsedFallbackVersion;
+  }
   return snapshot;
 }
 
@@ -3372,6 +3495,20 @@ void d2dWorkspaceDataCallback(void*, tf2::native::D2dWorkspaceInput& input) {
   if (input.cameraMode == tf2::native::CameraMode::FreeLook) input.followedEntity = -1;
   input.followOnlyKills = g_renderer && g_renderer->settings().workspaceFollowOnlyKills;
   input.players = g_workspacePlayerRows;
+  input.isPovDemo = g_recordingClassification.kind == tf2::native::DemoRecordingKind::Pov;
+  input.povRecorderEntity = g_recordingClassification.recorderEntityIndex;
+  input.povRecorderName = g_recordingClassification.recorderName;
+  input.povTargetLeftPvs = g_povTargetLeftPvs;
+  input.povHeldTargetName = g_povHeldTargetName;
+  if (input.isPovDemo) {
+    if (!g_povWorkspaceTimerStarted) {
+      g_povWorkspaceOpenedAt = std::chrono::steady_clock::now();
+      g_povWorkspaceTimerStarted = true;
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - g_povWorkspaceOpenedAt).count();
+    input.povBannerElapsedMs = elapsed > 0x7fffffff ? 0x7fffffff : static_cast<std::int32_t>(elapsed);
+  }
 }
 
 struct AttachDecodedTexture {
@@ -3684,10 +3821,19 @@ void d2dActivateWorkspaceAnomaly(void*, int index) {
 
 void d2dFollowEntityCallback(void*, std::int32_t entity) {
   if (entity < 0) return;
+  if (g_recordingClassification.kind == tf2::native::DemoRecordingKind::Pov
+      && g_recordingClassification.recorderEntityIndex > 0
+      && entity == g_recordingClassification.recorderEntityIndex
+      && !(g_paneSplit && g_activePane == 1u)) {
+    followQueuePush(tf2::native::FollowAction::BackToPov, -1, 0);
+    traceFmt("workspace: d2d follow recorder -> BackToPov entity=%d", static_cast<int>(entity));
+    return;
+  }
   // The frame loop consumes this and calls pickManual() on the director, which is
   // the same path a result-row click takes.
   if (g_paneSplit && g_activePane == 1u) g_pane1PendingPick = entity;
   else {
+    g_povDesiredTargetEntity = entity;
     g_spectateManualTarget = entity;
     g_perfMilestones.armWatch("d2d-follow", entity);
   }
@@ -5196,6 +5342,12 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             muteKey ? "key-ctrl-m" : (wParam == VK_OEM_6 ? "key-volume-up" : "key-volume-down"));
       }
     } else if (wParam == 'R' && g_playback.enabled) {
+      if (g_recordingClassification.kind == tf2::native::DemoRecordingKind::Pov
+          && (g_workspaceFollowOverride || g_povTargetLeftPvs)) {
+        followQueuePush(tf2::native::FollowAction::BackToPov, -1, g_activePane);
+        traceFmt("camera: hotkey R -> BackToPov");
+        return 0;
+      }
       if (!g_playback.reverse && g_playback.tick == 0) {
         tf2::native::PlaybackRequest jump;
         jump.kind = tf2::native::PlaybackRequestKind::JumpTicks;
@@ -5837,6 +5989,9 @@ int WINAPI wWinMain(HINSTANCE processInstance, HINSTANCE, PWSTR, int showCommand
     callbacks.activateAnomaly = &d2dActivateWorkspaceAnomaly;
     callbacks.getEnglish = [](void*) {
       return tf2::native::uiEnglish();
+    };
+    callbacks.backToPov = [](void*) {
+      followQueuePush(tf2::native::FollowAction::BackToPov, -1, g_activePane);
     };
     callbacks.setEnglish = [](void*, bool english) {
       tf2::native::saveUiEnglish(english);
@@ -8024,6 +8179,14 @@ bool outlineVertexExtent = false;
       L" through the default path and read as a measurement)\n").c_str());
     return 13;
   }
+  if (tf2::native::main_internal::g_cliAuditMapsDirRejected) {
+    traceFmt("args: refused --audit-maps-dir missing or empty value");
+    return 13;
+  }
+  if (!tf2::native::main_internal::g_cliAuditMapsDir.empty()) {
+    return tf2::native::main_internal::runAuditMapsDirectory(
+      tf2::native::main_internal::g_cliAuditMapsDir, commandTfRoot);
+  }
   // Owner 2026-11-26 19:45: the two texture knobs land here -- after every arm that
   // can replace RenderSettings wholesale (--quality) and before anything reads the
   // settings -- so the value is the one the command line asked for regardless of the
@@ -8740,6 +8903,9 @@ bool outlineVertexExtent = false;
     std::filesystem::path path;
     std::string store = "none";
     bool missing = false;
+    bool usedFallbackVersion = false;
+    std::string requestedMapName;
+    std::string resolvedMapName;
     std::string selected;
     std::string reason;
     std::shared_ptr<std::vector<std::uint8_t>> bytesHolder;
@@ -8769,33 +8935,32 @@ bool outlineVertexExtent = false;
     result.chain = tf2::native::AssetStoreChain(root.tfDirectory);
     result.archives = mountReplayArchives(root, result.chain, result.refused);
     result.path = std::filesystem::path(L"maps") / (name + ".bsp");
-    const auto plan = tf2::native::planMapLookup(name);
-    result.missing = plan.nameUsable;
-    result.reason = plan.nameUsable ? "not found in maps, download/maps or a vpk" : plan.reason;
+    result.requestedMapName = name;
+    tf2::native::MapCatalog catalog;
+    catalog.build(root.tfDirectory, result.archives);
+    const auto match = catalog.resolve(name);
     std::vector<std::uint8_t> loadedBytes;
-    for (const auto& candidate : plan.candidates) {
-      if (candidate.packed) {
-        for (const auto& archive : result.archives) {
-          if (!archive->contains(candidate.relativePath)) continue;
-          result.missing = false;
-          loadedBytes = archive->read(candidate.relativePath);
-          if (!loadedBytes.empty()) break;
-        }
+    if (match.found) {
+      result.missing = false;
+      result.usedFallbackVersion = match.usedFallbackVersion;
+      result.resolvedMapName = match.resolvedName;
+      result.store = match.entry.store;
+      result.selected = match.entry.packed
+        ? match.entry.relativePath
+        : match.entry.filePath.string();
+      result.path = match.entry.packed
+        ? std::filesystem::path(match.entry.relativePath)
+        : match.entry.filePath;
+      if (tf2::native::MapCatalog::readMapBytes(match, result.archives, loadedBytes, result.reason)) {
+        result.reason = match.usedFallbackVersion ? "fallback-version" : "found";
       } else {
-        const auto path = root.tfDirectory / std::filesystem::path(candidate.relativePath);
-        std::error_code error;
-        if (std::filesystem::exists(path, error) || error) result.missing = false;
-        loadedBytes = readFile(path);
+        result.selected.clear();
       }
-      if (loadedBytes.empty()) continue;
-      result.path = std::filesystem::path(candidate.relativePath);
-      result.store = candidate.store;
-      result.selected = candidate.relativePath;
-      result.reason = "found";
-      break;
-    }
-    if (plan.nameUsable && result.selected.empty() && !result.missing) {
-      result.reason = "map candidate could not be read";
+    } else {
+      const auto plan = tf2::native::planMapLookup(name);
+      result.missing = plan.nameUsable;
+      result.reason = !match.reason.empty() ? match.reason
+        : (plan.nameUsable ? "not found in maps, download/maps, custom, workshop or a vpk" : plan.reason);
     }
     result.bytesHolder = std::make_shared<std::vector<std::uint8_t>>(std::move(loadedBytes));
     if (!result.bytesHolder->empty()) {
@@ -10706,6 +10871,18 @@ bool outlineVertexExtent = false;
     traceFmt("map: lookup map=%s store=%s selected=%s bytes=%zu reason=%s",
       requestedMap.c_str(), preparedMap.store.c_str(), preparedMap.selected.empty() ? "-" : preparedMap.selected.c_str(),
       preparedMap.bytesHolder ? preparedMap.bytesHolder->size() : std::size_t{0}, preparedMap.reason.c_str());
+    if (preparedMap.usedFallbackVersion) {
+      g_mapUsedFallbackVersion = true;
+      g_resolvedMapName = preparedMap.resolvedMapName;
+      traceFmt("map: version-fallback requested=%s resolved=%s store=%s",
+        requestedMap.c_str(), preparedMap.resolvedMapName.c_str(), preparedMap.store.c_str());
+      tf2::native::main_internal::hudSetNearbyMapVersionNotice(
+        requestedMap, preparedMap.resolvedMapName);
+    } else {
+      g_mapUsedFallbackVersion = false;
+      g_resolvedMapName = preparedMap.resolvedMapName.empty() ? requestedMap : preparedMap.resolvedMapName;
+      tf2::native::main_internal::hudSetNearbyMapVersionNotice("", "");
+    }
     if (demoHeader.valid && preparedMap.missing) {
       traceFmt("map: playback blocked map=%s reason=missing-bsp", requestedMap.c_str());
       if (interactivePlayback) {
@@ -10936,6 +11113,18 @@ bool outlineVertexExtent = false;
         " skyRaw=%zu skyLower=%zu",
         censusTriangles, censusToolRaw, censusToolLower, censusSkyRaw, censusSkyLower);
       tf2::native::minimapHudSetFloorGeometry(std::move(floorTriangles));
+    }
+    {
+      tf2::native::BasemapBounds autoBounds;
+      int autoW = 0;
+      int autoH = 0;
+      std::vector<std::uint8_t> autoRgba;
+      if (tf2::native::main_internal::buildBspAutoBasemapRaster(
+            displayMap, &tf2::native::minimapHudFloorGeometryRef(),
+            autoBounds, autoW, autoH, autoRgba)) {
+        tf2::native::basemapSetBspFallback(
+          requestedMap, autoBounds, autoW, autoH, std::move(autoRgba));
+      }
     }
     // T24: the bytes now live in an owner that survives this block, because the
     // pakfile reader below is called from outside it. `mapBytesView` is the
@@ -12801,6 +12990,7 @@ bool outlineVertexExtent = false;
   if (!commandDemo.empty()) {
     if (demoHeader.valid) {
       const auto recording = tf2::native::classifyDemoRecording(demoHeader, demoNetworkSummary);
+      g_recordingClassification = recording;
       const char* typeName = recording.label;
       demoSuffix = L" | Demo: " + std::wstring(demoHeader.mapName.begin(), demoHeader.mapName.end())
         + L" " + std::wstring(typeName, typeName + std::strlen(typeName))
@@ -18505,12 +18695,13 @@ bool outlineVertexExtent = false;
       // claimed a resolved tick for a snapshot that was never resolved. Start
       // unknown and let the status decide.
       std::int32_t resolvedSceneTick = -1;
+      std::vector<std::uint8_t> sceneDormantByIndex;
       tf2::native::EntityReplayChanges replayChanges;
       replayChanges.prefetchedFields = &entityFieldCache;
       if (sceneTickKnown) {
         const double snapStartMs = g_perfScene.active ? tf2::native::main_internal::traceNowMs() : 0.0;
         entitySnapshotStatus = sceneSnapshot.read(demoNetworkSummary, sceneTick, &resolvedSceneTick,
-          nullptr, interactivePacing ? &replayChanges : nullptr);
+          &sceneDormantByIndex, interactivePacing ? &replayChanges : nullptr);
         if (g_perfScene.active) {
           g_perfScene.snapshotMs += tf2::native::main_internal::traceNowMs() - snapStartMs;
           if (sceneSnapshot.usedPrefetchedArchive()) {
@@ -18663,20 +18854,21 @@ bool outlineVertexExtent = false;
           std::size_t entityIndex = 0u;
           bool haveEntity = false;
           const auto binding = brushEntityByModel.find(dynamic.modelIndex);
+          std::int32_t renderMode = 0;
+          std::uint8_t clrAlpha = 255u;
+          bool hasClrRender = false;
           if (binding != brushEntityByModel.end()) {
             entityIndex = static_cast<std::size_t>(binding->second);
             reportEntity = binding->second;
             haveEntity = true;
-          } else if (dynamic.entityIndex >= 0
-                     && static_cast<std::size_t>(dynamic.entityIndex) < currentEntityStates.size()) {
-            entityIndex = static_cast<std::size_t>(dynamic.entityIndex);
-            haveEntity = true;
           }
+          const std::string* serverName = nullptr;
           if (!haveEntity) {
-            refused = "no-entity";
+            refused = "no-model-binding";
+          } else if (!tf2::native::entityDormantShouldDraw(sceneDormantByIndex, entityIndex)) {
+            refused = "dormant";
           } else {
             const auto& state = currentEntityStates[entityIndex];
-            const std::string* serverName = nullptr;
             if (state.classId >= 0) {
               for (const auto& schema : demoNetworkSummary.serverClassSchemas) {
                 if (schema.id == static_cast<std::uint32_t>(state.classId)) {
@@ -18694,15 +18886,21 @@ bool outlineVertexExtent = false;
             } else {
               (void)readDynamicBrushAngles(state, angleValues);
               effectsPresent = readIntSlot(state, "m_fEffects", effects);
+              renderMode = static_cast<std::int32_t>(readMapIntFast(state, "m_nRenderMode", 0));
+              float clrRgba[4]{1.0f, 1.0f, 1.0f, 1.0f};
+              hasClrRender = readClrRenderRgba(state, clrRgba, clrAlpha);
             }
           }
           if (refused != nullptr) {
-            traceFmt("brush: dyn bind-refused model=*%d ent=%d class=%s reason=%s",
+            traceFmt("brush: dyn bind-refused model=*%d ent=%d class=%s server=%s reason=%s",
               dynamic.modelIndex, reportEntity,
-              dynamic.className.empty() ? "(none)" : dynamic.className.c_str(), refused);
+              dynamic.className.empty() ? "(none)" : dynamic.className.c_str(),
+              serverName ? serverName->c_str() : "(none)", refused);
             continue;
           }
-          const bool hidden = effectsPresent && (effects & 0x20) != 0;
+          const bool hidden = (effectsPresent && (effects & 0x20) != 0)
+            || renderMode == 10
+            || (renderMode != 0 && hasClrRender && clrAlpha == 0);
           {
             tf2::native::DynamicBrushDraw drawPose;
             drawPose.modelRow = static_cast<std::size_t>(
@@ -18754,6 +18952,8 @@ bool outlineVertexExtent = false;
         if (sceneTickResolved) {
           g_gameplayFxReading = tf2::native::readGameplayFx(currentEntityStates, demoNetworkSummary, sceneTick,
             static_cast<tf2::native::FxUberSource>(tf2::native::main_internal::g_cliGameplayFxUberSource));
+          filterGameplayFxOutOfPvs(g_gameplayFxReading, g_recordingClassification,
+            demoNetworkSummary, sceneTick, sceneDormantByIndex, currentEntityStates);
           g_gameplayFxReadingValid = true;
         } else {
           g_gameplayFxReading = tf2::native::GameplayFxReading{};
@@ -18781,6 +18981,7 @@ bool outlineVertexExtent = false;
         && observerView.hasOrigin && observerView.hasAngles
         && tf2::native::observerEyeUsable(observerView.origin[0], observerView.origin[1],
                                           observerView.origin[2]);
+      g_povDemoHasRecorderView = haveObserverView;
       g_cameraDemoViewUsable = haveObserverView && !g_workspaceFollowOverride;
       // T70: report the landing for the pending seek/step, mapping the entity
       // query status onto the frame status the ledger publishes. This is the
@@ -18814,8 +19015,17 @@ bool outlineVertexExtent = false;
       // N12-C step 2: the eye is read from the per-tick camera row track when it
       // has a row for exactly this scene tick, and only falls back to the
       // snapshot derivation below when it does not (see applyCameraPovEye).
-      g_scenePovEye = resolvePovEye(currentEntityStates, demoNetworkSummary.lastViewEntity,
-        demoNetworkSummary.setViewCount > 0, observerView, demoNetworkSummary,
+      const std::uint32_t povResolveEntity = demoNetworkSummary.setViewCount > 0
+        ? demoNetworkSummary.lastViewEntity
+        : (g_recordingClassification.kind == tf2::native::DemoRecordingKind::Pov
+           && g_recordingClassification.recorderEntityIndex > 0
+             ? static_cast<std::uint32_t>(g_recordingClassification.recorderEntityIndex)
+             : demoNetworkSummary.lastViewEntity);
+      const bool povResolveEntityKnown = demoNetworkSummary.setViewCount > 0
+        || (g_recordingClassification.kind == tf2::native::DemoRecordingKind::Pov
+            && g_recordingClassification.recorderEntityIndex > 0);
+      g_scenePovEye = resolvePovEye(currentEntityStates, povResolveEntity,
+        povResolveEntityKnown, observerView, demoNetworkSummary,
         sceneTickKnown ? sceneTick : -1);
       // The snapshot path's offset age is measured against the snapshot's tick,
       // which is what the line below has always printed; the camera path already
@@ -19391,12 +19601,8 @@ bool outlineVertexExtent = false;
             sceneTick, currentEntityStates[slot].classId);
         };
         const auto readMapInt = [](const tf2::native::EntityState& state,
-            const std::string& suffix, std::int64_t fallback) {
-          const auto ranked = tf2::native::rankPropertyCandidates(state, suffix.c_str());
-          if (ranked.empty()) return fallback;
-          const auto found = state.properties.find(ranked.front().name);
-          return found != state.properties.end() && found->second.type == tf2::native::SendPropType::Int
-            ? found->second.intValue : fallback;
+            const char* suffix, std::int64_t fallback) {
+          return readMapIntFast(state, suffix, fallback);
         };
         for (std::size_t entity = 0; entity < currentEntityStates.size(); ++entity) {
           const auto& state = currentEntityStates[entity];
@@ -19425,9 +19631,21 @@ bool outlineVertexExtent = false;
                 && name != "CObjectTeleporter" && name != "CObjectSapper") continue;
           }
           mapNetworkEntities.insert(entity);
+          if (tf2::native::isEntityCulledOutOfPvs(g_recordingClassification, demoNetworkSummary,
+                entity, sceneTick, &sceneDormantByIndex, &currentEntityStates)) {
+            ++mapNetworkHidden;
+            continue;
+          }
+          const auto renderMode = readMapInt(state, "m_nRenderMode", 0);
+          float clrRgba[4]{1.0f, 1.0f, 1.0f, 1.0f};
+          std::uint8_t clrAlpha = 255u;
+          const bool hasClrRender = readClrRenderRgba(state, clrRgba, clrAlpha);
+          if (renderMode == 10 || (renderMode != 0 && hasClrRender && clrAlpha == 0)) {
+            ++mapNetworkHidden;
+            continue;
+          }
           if (building && (readMapInt(state, "m_bCarried", 0) != 0
-              || readMapInt(state, "m_bPlacing", 0) != 0
-              || readMapInt(state, "m_nRenderMode", 0) == 10)) {
+              || readMapInt(state, "m_bPlacing", 0) != 0)) {
             ++mapNetworkHidden;
             continue;
           }
@@ -19486,10 +19704,19 @@ bool outlineVertexExtent = false;
           draw.skinFamily = tf2::native::effectiveSkinFamily(
             std::max(1u, mesh.skinFamilies.skinFamilyCount),
             skin >= 0 && static_cast<std::uint64_t>(skin) <= UINT32_MAX ? static_cast<std::uint32_t>(skin) : 0u);
-          draw.color[0] = draw.color[1] = draw.color[2] = draw.color[3] = 1.0f;
-          traceFmt("map: model entity=%zu path=%s skin=%u body=%u origin=%.2f,%.2f,%.2f parent=%lld",
-            entity, path.c_str(), draw.skinFamily, draw.body, matrix[3], matrix[7], matrix[11],
-            static_cast<long long>(readMapInt(state, "moveparent", -1)));
+          if (hasClrRender && (clrAlpha < 255u || (clrRgba[0] + clrRgba[1] + clrRgba[2]) > 0.0f)) {
+            draw.color[0] = clrRgba[0];
+            draw.color[1] = clrRgba[1];
+            draw.color[2] = clrRgba[2];
+            draw.color[3] = renderMode != 0 ? clrRgba[3] : 1.0f;
+          } else {
+            draw.color[0] = draw.color[1] = draw.color[2] = draw.color[3] = 1.0f;
+          }
+          if (tf2::native::main_internal::traceActive()) {
+            traceFmt("map: model entity=%zu path=%s skin=%u body=%u origin=%.2f,%.2f,%.2f parent=%lld",
+              entity, path.c_str(), draw.skinFamily, draw.body, matrix[3], matrix[7], matrix[11],
+              static_cast<long long>(readMapInt(state, "moveparent", -1)));
+          }
           // The leaf lookup takes the matrix's translation, not draw.origin: this
           // draw keeps origin at zero on purpose (the local matrix already
           // carries the map-space position) and asking the BSP about [0,0,0]
@@ -19718,7 +19945,11 @@ bool outlineVertexExtent = false;
               .name.find("Player") != std::string::npos;
           }
           if (!slot.isPlayer && g_workspaceCameraEnabled) {
-            spectateSlots.push_back(slot);
+            if (slot.isPlayer && tf2::native::isEntityCulledOutOfPvs(g_recordingClassification,
+                demoNetworkSummary, slotIndex, sceneTick, &sceneDormantByIndex, &currentEntityStates)) {
+            slot.hasOrigin = false;
+          }
+          spectateSlots.push_back(slot);
             continue;
           }
           // A7: read spectate scalars and transform from the shared packed cache.
@@ -19745,6 +19976,10 @@ bool outlineVertexExtent = false;
             slot.origin[0] = slotTransform.origin[0];
             slot.origin[1] = slotTransform.origin[1];
             slot.origin[2] = slotTransform.origin[2];
+          }
+          if (slot.isPlayer && tf2::native::isEntityCulledOutOfPvs(g_recordingClassification,
+                demoNetworkSummary, slotIndex, sceneTick, &sceneDormantByIndex, &currentEntityStates)) {
+            slot.hasOrigin = false;
           }
           spectateSlots.push_back(slot);
         }
@@ -19789,6 +20024,9 @@ bool outlineVertexExtent = false;
               row.health = player.health;
               row.maxHealth = player.maxHealth;
               row.alive = player.alive && !g_spectateDirector.hidesModel(player.entity);
+              row.inPvs = player.inPvs && !tf2::native::isEntityCulledOutOfPvs(
+                g_recordingClassification, demoNetworkSummary, static_cast<std::size_t>(player.entity),
+                sceneTick, &sceneDormantByIndex, &currentEntityStates);
               row.name = player.nameKnown ? player.name : "#" + std::to_string(player.entity);
               tf2::native::DemoUserInfoEntry identity;
               if (player.entity > 0 && tf2::native::findUserInfoAtTick(demoNetworkSummary, sceneTick,
@@ -19910,6 +20148,11 @@ bool outlineVertexExtent = false;
             ++g_spectateHiddenInstances;
             if (!corpseSignature.empty()) corpseSignature += ',';
             corpseSignature += std::to_string(candidate.entityIndex);
+            continue;
+          }
+          if (tf2::native::isEntityCulledOutOfPvs(g_recordingClassification, demoNetworkSummary,
+                static_cast<std::size_t>(candidate.entityIndex), sceneTick,
+                &sceneDormantByIndex, &currentEntityStates)) {
             continue;
           }
           drawCandidates.push_back(candidate);
@@ -24300,7 +24543,10 @@ bool outlineVertexExtent = false;
                     && entityIndex == g_pane1CameraHiddenEntity);
               const bool corpseHides =
                 !g_spectateShowCorpses && g_spectateDirector.hidesModel(entityIndex);
-              if (cameraHides || corpseHides) {
+              const bool pvsHides = entityIndex >= 0 && tf2::native::isEntityCulledOutOfPvs(
+                g_recordingClassification, demoNetworkSummary, static_cast<std::size_t>(entityIndex),
+                sceneTick, &sceneDormantByIndex, &currentEntityStates);
+              if (cameraHides || corpseHides || pvsHides) {
                 samples.erase(samples.begin() + static_cast<std::ptrdiff_t>(i));
               } else {
                 ++i;
@@ -24402,14 +24648,20 @@ bool outlineVertexExtent = false;
       // snapshot said, and a failure in any of them leaves the bind pose in place
       // rather than a half-applied pose. viewmodel.h carries the order.
       if (viewModelRequested) {
-        const bool useObservedViewModel = interactivePlayback
+        const bool isPovDemo = g_recordingClassification.kind == tf2::native::DemoRecordingKind::Pov
+          && g_recordingClassification.recorderEntityIndex > 0;
+        const bool useObservedViewModel = (interactivePlayback || isPovDemo)
           && tf2::native::main_internal::g_cliFirstPerson && observedPlayer > 0;
+        const bool vmViewKnown = useObservedViewModel || demoNetworkSummary.setViewCount > 0 || isPovDemo;
+        const std::uint32_t vmViewEntity = useObservedViewModel
+          ? static_cast<std::uint32_t>(observedPlayer)
+          : (demoNetworkSummary.setViewCount > 0
+              ? demoNetworkSummary.lastViewEntity
+              : (isPovDemo ? static_cast<std::uint32_t>(g_recordingClassification.recorderEntityIndex)
+                           : demoNetworkSummary.lastViewEntity));
         const auto lookup = tf2::native::findViewModelAnimationInput(
           currentEntityStates, demoNetworkSummary.serverClassSchemas,
-          useObservedViewModel || demoNetworkSummary.setViewCount > 0,
-          useObservedViewModel ? static_cast<std::uint32_t>(observedPlayer)
-                               : demoNetworkSummary.lastViewEntity,
-          demoNetworkSummary.modelPrecache);
+          vmViewKnown, vmViewEntity, demoNetworkSummary.modelPrecache);
         // The proof's own inputs, read here rather than taken on trust from the
         // lookup's selection. `rankPropertyCandidates` returns the selection
         // rule's own ordering (entity_model.h), so the value read is the value
@@ -25349,6 +25601,8 @@ bool outlineVertexExtent = false;
                 demoNetworkSummary, sceneTick - trailTicks, sceneTick)) {
             if (row.classId < 0 || (row.tick % 3) != 0
                 || static_cast<std::size_t>(row.classId) >= demoNetworkSummary.serverClassSchemas.size()) continue;
+            if (tf2::native::isEntityCulledOutOfPvs(g_recordingClassification, demoNetworkSummary,
+                  row.entityIndex, sceneTick, &sceneDormantByIndex, &currentEntityStates)) continue;
             const auto& projectileClass = demoNetworkSummary.serverClassSchemas[row.classId].name;
             if (projectileClass != "CTFProjectile_Rocket"
                 && projectileClass != "CTFProjectile_SentryRocket") continue;
@@ -25410,8 +25664,12 @@ bool outlineVertexExtent = false;
         trackRequest.lowQuality =
           persistent.render.trajectoryQuality == tf2::native::RenderSettings::TrajectoryQuality::Low;
         trackRequest.tickRate = g_playback.tickRate;
-        const auto track = tf2::native::buildProjectileTrajectoryPoints(
+        auto track = tf2::native::buildProjectileTrajectoryPoints(
           demoNetworkSummary, sceneTick, trackRequest, &hudTrajectoryStats);
+        track.erase(std::remove_if(track.begin(), track.end(), [&](const auto& pt) {
+          return tf2::native::isEntityCulledOutOfPvs(g_recordingClassification, demoNetworkSummary,
+            pt.entityIndex, sceneTick, &sceneDormantByIndex, &currentEntityStates);
+        }), track.end());
         // Counted before the upload, so "how many rows the quality tier sampled"
         // is a reading even when the pass then draws nothing.
         hudTrajectoryPoints = track.size();
@@ -25613,6 +25871,27 @@ bool outlineVertexExtent = false;
     if (g_spectateManualTarget >= 0 && (!g_workspaceCameraEnabled || g_followSnapshotReady)) {
       g_spectateDirector.pickManual(g_spectateManualTarget);
       g_spectateManualTarget = -1;
+    }
+    if (g_recordingClassification.kind == tf2::native::DemoRecordingKind::Pov
+        && g_workspaceFollowOverride && g_povDesiredTargetEntity > 0 && spectateSnapshotDrawable) {
+      const bool desiredCulled = tf2::native::isEntityCulledOutOfPvs(
+        g_recordingClassification, demoNetworkSummary,
+        static_cast<std::size_t>(g_povDesiredTargetEntity), spectateSceneTick,
+        nullptr, &currentEntityStates);
+      if (desiredCulled) {
+        if (!g_povHoldCamera.valid && g_renderer) {
+          g_povHoldCamera.valid = g_renderer->cameraPoseMapWorld(
+            g_povHoldCamera.eye, g_povHoldCamera.pitch, g_povHoldCamera.yaw);
+        }
+        g_povTargetLeftPvs = true;
+      } else if (g_povTargetLeftPvs) {
+        g_povTargetLeftPvs = false;
+        g_povHoldCamera.valid = false;
+        g_spectateDirector.pickManual(g_povDesiredTargetEntity);
+      }
+    } else if (!g_workspaceFollowOverride) {
+      g_povTargetLeftPvs = false;
+      g_povHoldCamera.valid = false;
     }
     // Only a resolved snapshot may move the camera: a missing or stale one is not
     // evidence that anybody died.
@@ -26137,6 +26416,11 @@ bool outlineVertexExtent = false;
       if (g_workspaceDeathCamera.valid && g_cameraMode.mode() != tf2::native::CameraMode::FreeLook) {
         const auto& hold = g_workspaceDeathCamera;
         renderer.setObserverDemoViewWorld(hold.eye[0], hold.eye[1], hold.eye[2], hold.pitch, hold.yaw);
+        g_spectateCameraHiddenEntity = -1;
+      } else if (g_povTargetLeftPvs && g_povHoldCamera.valid
+                 && g_cameraMode.mode() != tf2::native::CameraMode::FreeLook) {
+        renderer.setObserverDemoViewWorld(g_povHoldCamera.eye[0], g_povHoldCamera.eye[1],
+          g_povHoldCamera.eye[2], g_povHoldCamera.pitch, g_povHoldCamera.yaw);
         g_spectateCameraHiddenEntity = -1;
       }
       // Read visibility from the final camera, including the death hold pose.

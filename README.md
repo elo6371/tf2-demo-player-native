@@ -1,8 +1,8 @@
-# TF2 Demo Player Native (v0.1.1)
+# TF2 Demo Player Native (v0.1.2)
 
 A standalone, Windows-native Team Fortress 2 demo (`.dem`) player, analyser, and Direct3D 11 renderer written in **C++17, Win32, Direct2D, and Direct3D 11** — with **zero Source engine runtime dependency**.
 
-> **Release:** `v0.1.1` (`versionCode=101`) · GPL-3.0-only · No Valve code or TF2 game assets included.
+> **Release:** `v0.1.2` (`versionCode=102`) · GPL-3.0-only · No Valve code or TF2 game assets included.
 
 ## Why This Project Exists (Design Purpose)
 
@@ -14,6 +14,11 @@ Replaying and reviewing TF2 demos inside the game client is slow when scrubbing 
 - **Supports multi-perspective & competitive/cheat inspection**: Offers dual-pane viewing, mode-aware broadcast HUDs, player outlines, and heuristic anomaly detection in one workspace.
 
 ## Features in v0.1.1
+
+### What's New in v0.1.2
+- **POV Demo & PVS Out-of-View Culling**: Authoritative POV recorder identification from `SVC_ServerInfo` `playerSlot` + `userinfo`, full `CmdInfo` first-person view & `m_hViewModel[0]` playback, `BackToPov` hotkey/button (`R`), per-entity `[enterTick, leaveTick)` PVS spans unified across 3D models/weapons/buildings/trajectories/FX/X-Ray/minimap, D2D top-center POV/out-of-PVS HUD pill banner, `[OOV]` roster badges, and motion-audit PVS re-entry reset.
+- **ETF2L & AFC 6s/HL Map Support (`MapCatalog`)**: Multi-directory `.bsp` indexing (`tf/maps`, `tf/download/maps`, `tf/custom/*/maps`, Steam Workshop 440, VPK), version-family parsing & closest-version fallback with HUD notice, BSP Pakfile priority asset loading with Deflate + LZMA support, `StaticPropLump` v4–v11 compatibility, automatic BSP top-down minimap fallback (zero `NO BASEMAP`), and `--audit-maps-dir` batch verification.
+- **Dynamic Brush & Timeline Fixes**: Added `m_angRotation[0..2]` scalar rotation decoding, originless `moveparent` ancestor matrix preservation, GPU constant-buffer dynamic brush rendering, `m_nRenderMode`/`m_clrRender`/`entityDormant`/`m_nBody` culling, and linear timeline click scrubbing (double-click / `Alt+click` to jump to round start).
 
 ### What's New in v0.1.1
 - **Static Prop & Fence Geometry Fix (`model_loader`)**: Added VTX `StripHeader_t` (`TRILIST` / `TRISTRIP` unrolling), `mstudiomesh_t::vertexoffset` decoding, and VVD fixup pool reconstruction, eliminating criss-crossing torn triangles on multi-mesh props (such as `cp_snakewater_final1` chainlink fences).
@@ -79,7 +84,7 @@ Third-party components: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). No Val
 
 ---
 
-## 中文说明（v0.1.1 发布版）
+## 中文说明（v0.1.2 发布版）
 
 **TF2 Demo Player Native** 是一个不依赖 Source 引擎（无需启动 `tf2.exe`）的 Windows 原生《军团要塞 2》录像（`.dem`）播放器、复盘工作台与 Direct3D 11 渲染器，基于 **C++17 + Win32 + Direct2D + Direct3D 11** 从零开发。
 
@@ -88,7 +93,11 @@ Third-party components: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). No Val
 - **高效拖动与问题定位**：将常见对局从打开到首帧的加载压缩至 10 秒内，配合可视化时间轴、回合分段、击杀回放与异常检测标记，快速定位卡顿、瞬移或可疑视角（急转等）时刻。
 - **还原对局视觉与空间信息**：直接读取本机 TF2 安装目录中的地图、模型、动作、饰品与音效，准确呈现第一/第三人称动作、武器挂接、步哨朝向与多视角对比。
 
-### v0.1.1 已有功能与本次更新
+### v0.1.2 已有功能与本次更新
+- **v0.1.2 新增功能与修复**：
+  - **POV Demo 完整播放与 PVS 视野外剔除系统**：解析 `SVC_ServerInfo` `playerSlot` 结合 `userinfo` 精确锁定 POV 录制者实体，默认第一人称跟随录制者 `CmdInfo` 视角与 `m_hViewModel[0]` 手臂武器动画；构建全周期 `inPvs` 区间状态机并在 3D 模型/饰品/特效/透视轮廓/2D 小地图同步剔除 PVS 外实体；新增 D2D 视口顶部胶囊提示条、玩家列表 `[视野外]` 灰显徽标、离视野目标视角暂停与 `返回录制者视角 (R)` 快捷操作，并修复跨 PVS 重进导致的伪瞬移异常检测。
+  - **多版本竞技地图与小地图全兼容（ETF2L & AFC 6s/HL）**：新增 `MapCatalog` 统一扫描 `tf/maps`、`tf/download/maps`、`tf/custom/*/maps`、`workshop/content/440` 与官方 VPK，支持版本号解析与同家族相近版本自动回退提示；确立 `BSP Pakfile → custom → download → VPK` 资产优先级并补齐 Pakfile Deflate 解压与 `StaticPropLump v4–v11` 解析；通用化 2D 小地图版本匹配并支持 BSP 自动俯视底图兜底，彻底消除 `NO BASEMAP`。
+  - **动态笔刷渲染与时间轴交互修复**：补齐 `m_angRotation[0..2]` 分量读取与无 origin 父实体矩阵链，改用 GPU 常量缓冲绘制动态门/电梯，补齐 `entityDormant` / `RenderMode` / `clrRender` 剔除；修复时间轴点击强制吸附回合起点问题（单击线性跳转，双击/`Alt+单击` 回合条跳至回合起点）。
 - **v0.1.1 新增修复与优化**：
   - **地图静态道具乱块修复**：`model_loader` 补全 VTX `StripHeader_t`（支持 `TRISTRIP` 条带展开）、MDL `mesh.vertexoffset` 与 VVD fixup 池重建，彻底消除 `cp_snakewater_final1` 铁丝网栅栏等多子网格静态道具的交叉撕裂三角片。
   - **播放流畅度与视角平滑**：POV 与 STV 统一启用小数 tick 动画/手势插值；新增基于最短弧展开的 4-tick Catmull-Rom 视角平滑、自由视角 `WM_INPUT` 原始鼠标输入与指数阻尼、DXGI `WaitableObject` 1 帧低延迟呈现、3 ms 每帧纹理上传预算、热路径零堆分配及 `TF2_FRAME_PACING_LOG=1` 指标监控。
@@ -99,7 +108,7 @@ Third-party components: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). No Val
 - **空间音频与命令行支持**：支持基于 Source 声级衰减曲线的 WinMM 空间音频混音，以及离屏抓帧、严格参数检查等 CLI 选项。
 
 ### 构建与运行
-- **直接运行**：前往 GitHub [Releases](https://github.com/elo6371/tf2-demo-player-native/releases) 下载 `v0.1.1` 便携压缩包，解压后双击 `tf2_demo_native.exe` 即可自动配置并运行（本仓库及发布包**不含任何 TF2 游戏文件**，需本机已安装 TF2）。
+- **直接运行**：前往 GitHub [Releases](https://github.com/elo6371/tf2-demo-player-native/releases) 下载 `v0.1.2` 便携压缩包，解压后双击 `tf2_demo_native.exe` 即可自动配置并运行（本仓库及发布包**不含任何 TF2 游戏文件**，需本机已安装 TF2）。
 - **源码编译**（需 VS2022 C++ 桌面组件、Windows SDK、CMake 3.24+、Git Bash）：运行 `bash build-cmake.sh`（或 `bash build-target.sh tf2_demo_native`），产物位于 `native/build-nmake/tf2_demo_native.exe`。
 - **开源协议**：GPL-3.0-only（见 [LICENSE](LICENSE)）；第三方声明见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 不含任何 Valve 源码，与 Valve 无关联。

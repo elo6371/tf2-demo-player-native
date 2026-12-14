@@ -65,7 +65,7 @@ struct PrecompiledStartupShaders {
     HRESULT hr = S_OK;
     bool ok = false;
   };
-  std::array<Slot, 18> slots{};
+  std::array<Slot, 19> slots{};
 };
 
 PrecompiledStartupShaders compileAllStartupShaders() {
@@ -74,7 +74,7 @@ PrecompiledStartupShaders compileAllStartupShaders() {
     const char* source;
     const char* target;
   };
-  const std::array<ShaderSpec, 18> specs{{
+  const std::array<ShaderSpec, 19> specs{{
     {vertexSource, "vs_5_0"},
     {pixelSource, "ps_5_0"},
     {worldVertexSource, "vs_5_0"},
@@ -93,6 +93,7 @@ PrecompiledStartupShaders compileAllStartupShaders() {
     {viewModelPixelSource, "ps_5_0"},
     {hudVertexSource, "vs_5_0"},
     {hudPixelSource, "ps_5_0"},
+    {worldDynamicBrushVertexSource, "vs_5_0"},
   }};
   PrecompiledStartupShaders result;
   const unsigned hw = std::thread::hardware_concurrency();
@@ -476,7 +477,9 @@ bool Renderer::createPipeline() {
   {
     const bool shadersCreated = SUCCEEDED(device_->CreateVertexShader(worldVertexBytecode->GetBufferPointer(), worldVertexBytecode->GetBufferSize(), nullptr, worldVertexShader_.GetAddressOf()))
       && SUCCEEDED(device_->CreatePixelShader(worldPixelBytecode->GetBufferPointer(), worldPixelBytecode->GetBufferSize(), nullptr, worldPixelShader_.GetAddressOf()))
-      && SUCCEEDED(device_->CreatePixelShader(skyPixelBytecode->GetBufferPointer(), skyPixelBytecode->GetBufferSize(), nullptr, skyPixelShader_.GetAddressOf()));
+      && SUCCEEDED(device_->CreatePixelShader(skyPixelBytecode->GetBufferPointer(), skyPixelBytecode->GetBufferSize(), nullptr, skyPixelShader_.GetAddressOf()))
+      && shaderJobs[18].ok
+      && SUCCEEDED(device_->CreateVertexShader(shaderJobs[18].blob->GetBufferPointer(), shaderJobs[18].blob->GetBufferSize(), nullptr, worldDynamicBrushVertexShader_.GetAddressOf()));
     if (!shadersCreated) { lastError_ = E_FAIL; return false; }
     // N05 step 3: the stream output object. pSignature is NULL because the GS's
     // input signature is already in its own bytecode; the stream output
@@ -957,6 +960,12 @@ bool Renderer::createPipeline() {
   proxyConstantsDescription.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
   if (FAILED(device_->CreateBuffer(&proxyConstantsDescription, nullptr,
       worldMaterialProxyConstants_.GetAddressOf()))) return false;
+  D3D11_BUFFER_DESC dynBrushConstantsDescription{};
+  dynBrushConstantsDescription.ByteWidth = 80;
+  dynBrushConstantsDescription.Usage = D3D11_USAGE_DEFAULT;
+  dynBrushConstantsDescription.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+  if (FAILED(device_->CreateBuffer(&dynBrushConstantsDescription, nullptr,
+      worldDynamicBrushConstants_.GetAddressOf()))) return false;
   // The sky's own copy of the same layout, because the sky draw needs a
   // different mvp (translation removed) from the one the world draw is using in
   // the same frame, and two UpdateSubresource calls into one buffer would make
@@ -1408,9 +1417,15 @@ void Renderer::shutdown() {
   worldWaterTriangleCount_ = 0;
   worldVertexBuffer_.Reset();
   worldDynamicBrushVertexBuffer_.Reset();
+  worldDynamicBrushConstants_.Reset();
   worldDynamicBrushVertexCount_ = 0;
   worldDynamicBrushVertexCapacity_ = 0;
-  worldDynamicBrushPoseValid_ = false;
+  worldDynamicBrushStaticTriangles_ = nullptr;
+  worldDynamicBrushStaticTriangleCount_ = 0;
+  worldDynamicBrushStaticModels_ = nullptr;
+  worldDynamicBrushStaticModelCount_ = 0;
+  worldDynamicBrushModelSpans_.clear();
+  worldDynamicBrushDrawEntries_.clear();
   worldDynamicBrushDrawCalls_ = 0;
   worldDynamicBrushSampleVertex_[0] = worldDynamicBrushSampleVertex_[1] = worldDynamicBrushSampleVertex_[2] = 0.0f;
   // N05 step 3: the clip-capture channel. The cached reading describes a device
@@ -1505,6 +1520,16 @@ void Renderer::shutdown() {
   worldLightmapIntensity_ = 1.0f;
   worldConstants_.Reset();
   worldMaterialProxyConstants_.Reset();
+  worldDynamicBrushConstants_.Reset();
+  worldDynamicBrushVertexBuffer_.Reset();
+  worldDynamicBrushVertexCount_ = 0;
+  worldDynamicBrushVertexCapacity_ = 0;
+  worldDynamicBrushStaticTriangles_ = nullptr;
+  worldDynamicBrushStaticTriangleCount_ = 0;
+  worldDynamicBrushStaticModels_ = nullptr;
+  worldDynamicBrushStaticModelCount_ = 0;
+  worldDynamicBrushModelSpans_.clear();
+  worldDynamicBrushDrawEntries_.clear();
   modelSkinningConstants_.Reset();
   modelLightingConstants_.Reset();
   worldInputLayout_.Reset();
@@ -1513,6 +1538,7 @@ void Renderer::shutdown() {
   worldPixelShader_.Reset();
   skyPixelShader_.Reset();
   worldVertexShader_.Reset();
+  worldDynamicBrushVertexShader_.Reset();
   modelVertexShader_.Reset();
   entityModelVertexShader_.Reset();
   modelPixelShader_.Reset();

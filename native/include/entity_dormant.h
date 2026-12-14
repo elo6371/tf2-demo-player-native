@@ -105,4 +105,23 @@ struct EntityDormantPlacement {
 EntityDormantPlacement resolveEntityDormantStatePlacement(
     const std::vector<EntityState>& states, std::size_t entityIndex);
 
+// T5.3 / T5.6: Exact PVS [enterTick, leaveTick) interval recording & seek query.
+void recordEntityPvsEnter(DemoNetworkSummary& summary, std::int32_t tick,
+                          std::int32_t entityIndex, std::uint32_t generation = 0u);
+void recordEntityPvsLeave(DemoNetworkSummary& summary, std::int32_t tick,
+                          std::int32_t entityIndex);
+bool isEntityInPvsAtTick(const DemoNetworkSummary& summary,
+                         std::size_t entityIndex,
+                         std::int32_t tick);
+
+// T5.3 / T5.4: Unified PVS out-of-view culling test shared across all 5
+// pipelines (players/models, held weapons/medigun, X-Ray/labels, 2D minimap,
+// and non-player entities). Never culls the POV recorder when alive.
+bool isEntityCulledOutOfPvs(const DemoRecordingClassification& recording,
+                            const DemoNetworkSummary& summary,
+                            std::size_t entityIndex,
+                            std::int32_t serverTick,
+                            const std::vector<std::uint8_t>* dormantByIndex = nullptr,
+                            const std::vector<EntityState>* states = nullptr);
+
 }  // namespace tf2::native

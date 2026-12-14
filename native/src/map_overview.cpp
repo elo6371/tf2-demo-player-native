@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "asset_lookup.h"
+#include "entity_dormant.h"
 #include "hud_font.h"
 #include "main_internal.h"
 #include "map_basemap.h"
@@ -369,23 +370,23 @@ void updateDeathTable(const DemoNetworkSummary& summary, std::int32_t serverNow)
 }
 
 // ------------------------------------------------------------- entity reads
-const EntityPropertyValue* findNamed(const EntityState& state, const char* key) {
-  const std::string token = key;
+const EntityPropertyValue* findNamed(const EntityState& state, std::string_view token) {
   const EntityPropertyValue* exact = nullptr;
   const EntityPropertyValue* dotted = nullptr;
   for (const auto& entry : state.properties) {
-    if (entry.first == token) {
+    const std::string& key = entry.first;
+    if (key == token) {
       exact = &entry.second;
-    } else if (entry.first.size() > token.size()
-        && entry.first[entry.first.size() - token.size() - 1] == '.'
-        && entry.first.compare(entry.first.size() - token.size(), token.size(), token) == 0) {
+    } else if (key.size() > token.size()
+        && key[key.size() - token.size() - 1] == '.'
+        && key.compare(key.size() - token.size(), token.size(), token.data(), token.size()) == 0) {
       dotted = &entry.second;
     }
   }
   return exact ? exact : dotted;
 }
 
-bool readInt(const EntityState& state, const char* key, std::int32_t& out) {
+bool readInt(const EntityState& state, std::string_view key, std::int32_t& out) {
   const EntityPropertyValue* value = findNamed(state, key);
   if (!value || value->type != SendPropType::Int) return false;
   if (value->intValue < std::numeric_limits<std::int32_t>::min()
@@ -398,18 +399,14 @@ bool readInt(const EntityState& state, const char* key, std::int32_t& out) {
 // equally fresh (demo_header.h:92-108 explains the stamp). The freshest slot
 // wins, which is the same ranking entity_model.cpp's preferCandidate applies.
 bool readPosition(const EntityState& state, float& x, float& y) {
+  static constexpr std::string_view kSuffix = ".m_vecOrigin";
   const EntityPropertyValue* best = nullptr;
   for (const auto& entry : state.properties) {
-    // ".m_vecOrigin" is ELEVEN characters (dot + 10). Comparing only the last ten
-    // matched nothing for the dotted keys the snapshot actually carries
-    // ("DT_BasePlayer.m_vecOrigin"), so every marker lost its origin while the
-    // roster beside it kept drawing -- exactly the 0-icons / 12-skipped reading
-    // this line used to produce. Same suffix rule as findNamed.
     const std::string& key = entry.first;
-    const std::string suffix = ".m_vecOrigin";
     const bool matches = key == "m_vecOrigin"
-        || (key.size() > suffix.size()
-            && key.compare(key.size() - suffix.size(), suffix.size(), suffix) == 0);
+        || (key.size() > kSuffix.size()
+            && key.compare(key.size() - kSuffix.size(), kSuffix.size(),
+                           kSuffix.data(), kSuffix.size()) == 0);
     if (!matches) continue;
     const EntityPropertyValue& value = entry.second;
     if (value.type != SendPropType::Vector && value.type != SendPropType::VectorXY) continue;
@@ -439,6 +436,11 @@ bool readYaw(const EntityState& state, float& yawDegrees) {
       && std::isfinite(rotation->y)) {
     yawDegrees = rotation->y;
     return true;
+  }
+  const EntityPropertyValue* rotYaw = findNamed(state, "m_angRotation[1]");
+  if (rotYaw && (rotYaw->type == SendPropType::Float || rotYaw->type == SendPropType::Int)) {
+    yawDegrees = rotYaw->type == SendPropType::Int ? static_cast<float>(rotYaw->intValue) : rotYaw->x;
+    return std::isfinite(yawDegrees);
   }
   return false;
 }
@@ -580,6 +582,7 @@ OverviewInput mapOverviewBuildInput(const std::vector<EntityState>& states,
   for (const DemoUserInfoEntry& entry : summary.userInfos) {
     byEntity[entry.entityIndex] = &entry;
   }
+  const DemoRecordingClassification recording = classifyDemoRecording({}, summary);
   updateDeathTable(summary, input.serverTick);
   for (std::size_t index = 1; index < states.size(); ++index) {
     const EntityState& state = states[index];
@@ -603,6 +606,7 @@ OverviewInput mapOverviewBuildInput(const std::vector<EntityState>& states,
     player.alive = (!player.healthKnown || player.health > 0) && (!lifeKnown || lifeState != 2);
     player.positionKnown = readPosition(state, player.x, player.y);
     player.yawKnown = readYaw(state, player.yawDegrees);
+    player.inPvs = !isEntityCulledOutOfPvs(recording, summary, index, input.serverTick, nullptr, &states);
     const auto nameFound = byEntity.find(static_cast<std::uint32_t>(index));
     if (nameFound != byEntity.end() && nameFound->second && !nameFound->second->name.empty()) {
       player.name = asciiProject(nameFound->second->name, 18);
@@ -854,6 +858,7 @@ OverviewDraw mapOverviewCompose(HWND window, const OverviewInput& input,
         }
         // ------------------------------------------------------- player icons
         for (const OverviewPlayer* player : visible) {
+          if (!player->inPvs) { ++draw.iconsSkipped; continue; }
           if (!player->alive) { ++draw.iconsSkipped; ++draw.iconsDead; continue; }
           if (!player->positionKnown) { ++draw.iconsSkipped; ++draw.iconsNoPosition; continue; }
           const double px = static_cast<double>(player->x) * fit + draw.offsetX;

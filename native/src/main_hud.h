@@ -178,6 +178,7 @@ void hudApplyWorkspaceOverlays(HWND window, const PlaybackHudState* vitals,
     const DemoNetworkSummary& summary, std::int32_t observedEntity, std::int32_t playbackTick);
 bool hudBroadcastEnabled();
 void hudSetBroadcastFx(const tf2::native::GameplayFxReading* reading);
+void hudSetNearbyMapVersionNotice(const std::string& requestedMap, const std::string& resolvedMap);
 void hudUpdateStatus(HWND window);
 void hudImportInteractive(HWND window);
 void hudTogglePreview(HWND window);

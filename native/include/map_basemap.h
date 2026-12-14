@@ -37,6 +37,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace tf2::native {
 
@@ -95,5 +96,13 @@ std::string basemapResolveKey(const std::string& mapName, bool* exact, std::stri
 // image slot (re-uploading after a device reset). `renderer` may be null, in
 // which case the pixels are decoded and only the texture step is skipped.
 BasemapView basemapLoad(const std::string& mapName, Renderer* renderer);
+
+// T4.4: Register a BSP-derived orthographic floor basemap & world bounds so maps
+// absent from boundaries.json / images/ still render a tactical overview cleanly
+// instead of "NO BASEMAP".
+void basemapSetBspFallback(const std::string& mapName, const BasemapBounds& bounds,
+                           int width, int height, std::vector<std::uint8_t> rgba);
+void basemapClearBspFallback();
+bool basemapGetBspFallbackBounds(const std::string& mapName, BasemapBounds& outBounds);
 
 }  // namespace tf2::native

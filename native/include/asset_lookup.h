@@ -17,6 +17,8 @@ namespace tf2::native {
 // custom build moves or replaces them, and only the store name says which.
 enum class AssetStore { None, Loose, VpkDirectory, VpkVolume, Pakfile };
 
+enum class AssetLookupOrder { LegacyLooseArchivesPakfile, MapPakfileCustomDownloadVpk };
+
 const char* assetStoreName(AssetStore store);
 
 struct AssetLookup {
@@ -53,6 +55,9 @@ public:
 
   // Archives are shared with the caller so the product keeps its existing
   // sound/archive objects instead of opening every *_dir.vpk twice.
+  void setLookupOrder(AssetLookupOrder order) { lookupOrder_ = order; }
+  void addCustomOrDownloadRoot(std::filesystem::path looseRoot);
+  void addCustomArchive(std::shared_ptr<const VpkArchive> archive, std::filesystem::path directoryFile);
   void addArchive(std::shared_ptr<const VpkArchive> archive, std::filesystem::path directoryFile);
   void setPakfileReader(PakfileReader reader);
 
@@ -62,7 +67,11 @@ public:
   const std::vector<std::filesystem::path>& archivePaths() const { return archivePaths_; }
 
 private:
+  AssetLookupOrder lookupOrder_ = AssetLookupOrder::LegacyLooseArchivesPakfile;
   std::filesystem::path looseRoot_;
+  std::vector<std::filesystem::path> customDownloadRoots_;
+  std::vector<std::shared_ptr<const VpkArchive>> customArchives_;
+  std::vector<std::filesystem::path> customArchivePaths_;
   std::vector<std::shared_ptr<const VpkArchive>> archives_;
   std::vector<std::filesystem::path> archivePaths_;
   PakfileReader pakfile_;

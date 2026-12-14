@@ -970,6 +970,12 @@ void composeWorkspace(const D2dWorkspaceInput& input, const WorkspaceLayout& lay
   model.outlineEnabled = input.outlineEnabled;
   model.stackDamageNumbers = input.stackDamageNumbers;
   model.playbackSpeed = input.playbackSpeed;
+  model.isPovDemo = input.isPovDemo;
+  model.povRecorderEntity = input.povRecorderEntity;
+  model.povRecorderName = input.povRecorderName;
+  model.povTargetLeftPvs = input.povTargetLeftPvs;
+  model.povHeldTargetName = input.povHeldTargetName;
+  model.povBannerElapsedMs = input.povBannerElapsedMs;
   model.serverToEntryOffset = 0;
   if (layout.anomalyList.valid()) {
     const auto fit = static_cast<std::size_t>(layout.anomalyList.h
@@ -1310,10 +1316,51 @@ std::vector<UiRectF> workspacePlayerRows(const WorkspaceLayout& layout,
   return rows;
 }
 
+static bool computePovBannerRects(const WorkspaceLayout& layout,
+    const D2dWorkspaceModel& model, UiRectF& outPill, UiRectF& outReturnBtn, bool& outShowBtn) {
+  outPill = {};
+  outReturnBtn = {};
+  outShowBtn = false;
+  if (!model.isPovDemo || !layout.viewport.valid()) return false;
+  const bool viewingOther = model.povRecorderEntity > 0 && model.followedEntity != model.povRecorderEntity;
+  const bool showImportant = model.povTargetLeftPvs || viewingOther;
+  if (!showImportant && model.povBannerElapsedMs >= 7000) return false;
+  const float scale = layout.scale > 0.0f ? layout.scale : 1.0f;
+  outShowBtn = showImportant && model.povRecorderEntity > 0;
+  const float btnW = outShowBtn ? 148.0f * scale : 0.0f;
+  const float maxW = (std::max)(260.0f * scale, layout.viewport.w - 32.0f * scale);
+  const float pillW = (std::min)(maxW, (outShowBtn ? 520.0f : 380.0f) * scale);
+  const float pillH = 28.0f * scale;
+  outPill = UiRectF{
+    layout.viewport.x + (layout.viewport.w - pillW) * 0.5f,
+    layout.viewport.y + 10.0f * scale,
+    pillW,
+    pillH,
+  };
+  if (outShowBtn) {
+    outReturnBtn = UiRectF{
+      outPill.right() - btnW - 6.0f * scale,
+      outPill.y + 4.0f * scale,
+      btnW,
+      pillH - 8.0f * scale,
+    };
+  }
+  return true;
+}
+
 D2dWorkspaceHit hitTestWorkspace(const WorkspaceLayout& layout,
     const D2dWorkspaceModel& model, float x, float y) {
   D2dWorkspaceHit hit;
   if (!layout.valid) return hit;
+  {
+    UiRectF povPill, povBtn;
+    bool showPovBtn = false;
+    if (computePovBannerRects(layout, model, povPill, povBtn, showPovBtn)
+        && showPovBtn && povBtn.contains(x, y)) {
+      hit.kind = D2dWorkspaceHitKind::PovReturnButton;
+      return hit;
+    }
+  }
   if (layout.launcherButton.contains(x, y)) {
     hit.kind = D2dWorkspaceHitKind::LauncherButton;
     return hit;
@@ -1511,6 +1558,7 @@ struct D2dShellRuntime::Impl {
   bool pressWorkspaceButton = false;
   bool pressWorkspaceReturn = false;
   bool pressWorkspaceStrip = false;
+  bool ignoreNextWorkspaceStripUp = false;
   bool pressWorkspacePlay = false;
   bool pressWorkspaceVolumeSlider = false;
   int pressWorkspaceTick = -1;
@@ -1522,6 +1570,7 @@ struct D2dShellRuntime::Impl {
   D2dWorkspaceHitKind pressWorkspaceViewControl = D2dWorkspaceHitKind::None;
   bool pressWorkspaceDamageMode = false;
   bool pressWorkspaceReviewStart = false;
+  bool pressWorkspacePovReturn = false;
   int pressWorkspaceAnomaly = -1;
   int workspaceAnomalyScroll = 0;
   HWND matchStatsWindow = nullptr;
@@ -2391,6 +2440,11 @@ struct D2dShellRuntime::Impl {
       }
       const UiRectF mark{row.x + 2.0f * scale, row.y + 4.0f * scale,
         3.0f * scale, row.h - 8.0f * scale};
+      const bool outOfPvs = player.alive && !player.inPvs;
+      if (outOfPvs) {
+        const float dimRow[4]{0.08f, 0.09f, 0.11f, 0.35f};
+        fillRgb({row.x, row.y, row.w, row.h}, dimRow);
+      }
       fillRgb(mark, team);
       const wchar_t* classes[] = {L"", L"SCT", L"SNI", L"SOL", L"DEM", L"MED",
         L"HVY", L"PYR", L"SPY", L"ENG"};
@@ -2400,11 +2454,18 @@ struct D2dShellRuntime::Impl {
       stroke(classRect, UiPalette::Line, 1.0f, false);
       text(FontSlot::Small, classes[classIndex], classRect, UiPalette::Muted,
         DWRITE_TEXT_ALIGNMENT_CENTER);
-      const float nameWidth = (std::max)(0.0f, row.w - 86.0f * scale);
+      const float badgeReserve = outOfPvs ? 132.0f * scale : 86.0f * scale;
+      const float nameWidth = (std::max)(0.0f, row.w - badgeReserve);
       const UiRectF nameRect{row.x + 40.0f * scale, row.y, nameWidth, row.h - 2.0f * scale};
       text(FontSlot::Small, widenUtf8(player.name), nameRect,
-        player.alive ? UiPalette::Text : UiPalette::Muted,
+        (player.alive && !outOfPvs) ? UiPalette::Text : UiPalette::Muted,
         DWRITE_TEXT_ALIGNMENT_LEADING);
+      if (outOfPvs) {
+        const UiRectF badgeRect{row.x + row.w - 94.0f * scale, row.y, 48.0f * scale, row.h};
+        const float amber[4]{0.96f, 0.62f, 0.04f, 0.90f};
+        textRgb(FontSlot::Small, uiEnglish() ? L"[OOV]" : L"[\u89c6\u91ce\u5916]",
+          badgeRect, amber, DWRITE_TEXT_ALIGNMENT_TRAILING);
+      }
       const UiRectF healthRect{row.x + row.w - 44.0f * scale, row.y,
         38.0f * scale, row.h};
       const std::wstring health = player.alive
@@ -2688,7 +2749,13 @@ struct D2dShellRuntime::Impl {
       + L" / " + formatDuration(static_cast<float>(snapshot.durationSeconds));
     const std::wstring clock = time + L"  ·  tick " + std::to_wstring(snapshot.tick)
       + (snapshot.playing ? uiText(UiTextId::PlayingSuffix) : uiText(UiTextId::PausedSuffix));
-    text(FontSlot::Label, widenUtf8(snapshot.mapName), layout.title,
+    std::wstring titleText = widenUtf8(snapshot.mapName);
+    if (snapshot.mapUsedFallbackVersion && !snapshot.resolvedMapName.empty()) {
+      titleText += uiEnglish()
+        ? (L"  (nearby: " + widenUtf8(snapshot.resolvedMapName) + L")")
+        : (L"  (\x5df2\x4f7f\x7528\x76f8\x8fd1\x7248\x672c: " + widenUtf8(snapshot.resolvedMapName) + L")");
+    }
+    text(FontSlot::Label, titleText, layout.title,
       UiPalette::Text, DWRITE_TEXT_ALIGNMENT_LEADING);
     if (!layout.transportTime.valid()) {
       text(FontSlot::Small, clock, layout.status, UiPalette::Muted, DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -2709,6 +2776,63 @@ struct D2dShellRuntime::Impl {
     if (model.splitEnabled && layout.viewport.valid()) {
       const float x = std::floor(layout.viewport.x + layout.viewport.w * model.splitFraction);
       line(x, layout.viewport.y, x, layout.viewport.bottom(), UiPalette::Line, 2.0f * layout.scale);
+    }
+    if (model.isPovDemo && layout.viewport.valid()) {
+      if (model.povTargetLeftPvs) {
+        const float edge = 18.0f * layout.scale;
+        const float vig[4]{0.04f, 0.05f, 0.07f, 0.48f};
+        fillRgb({layout.viewport.x, layout.viewport.y, layout.viewport.w, edge}, vig);
+        fillRgb({layout.viewport.x, layout.viewport.bottom() - edge, layout.viewport.w, edge}, vig);
+        fillRgb({layout.viewport.x, layout.viewport.y + edge, edge, (std::max)(0.0f, layout.viewport.h - 2.0f * edge)}, vig);
+        fillRgb({layout.viewport.right() - edge, layout.viewport.y + edge, edge, (std::max)(0.0f, layout.viewport.h - 2.0f * edge)}, vig);
+      }
+      UiRectF povPill, povBtn;
+      bool showPovBtn = false;
+      if (computePovBannerRects(layout, model, povPill, povBtn, showPovBtn)) {
+        const bool viewingOther = model.povRecorderEntity > 0 && model.followedEntity != model.povRecorderEntity;
+        float fadeAlpha = 1.0f;
+        if (!model.povTargetLeftPvs && !viewingOther && model.povBannerElapsedMs > 6000) {
+          fadeAlpha = std::clamp(1.0f - static_cast<float>(model.povBannerElapsedMs - 6000) / 1000.0f, 0.0f, 1.0f);
+        }
+        if (fadeAlpha > 0.02f) {
+          const float pillBg[4]{20.0f / 255.0f, 22.0f / 255.0f, 28.0f / 255.0f, 0.86f * fadeAlpha};
+          const float pillBorder[4]{1.0f, 1.0f, 1.0f, 0.14f * fadeAlpha};
+          const float dotColor[4]{0.96f, 0.62f, 0.04f, fadeAlpha};
+          const float labelColor[4]{235.0f / 255.0f, 226.0f / 255.0f, 202.0f / 255.0f, fadeAlpha};
+          const float btnBg[4]{207.0f / 255.0f, 106.0f / 255.0f, 50.0f / 255.0f, 0.90f * fadeAlpha};
+          const float btnText[4]{1.0f, 1.0f, 1.0f, fadeAlpha};
+          fillRgb(povPill, pillBg);
+          strokeRgb(povPill, pillBorder, 1.0f);
+          const float dotSize = 6.0f * layout.scale;
+          fillRgb({povPill.x + 10.0f * layout.scale, povPill.y + (povPill.h - dotSize) * 0.5f, dotSize, dotSize},
+            dotColor);
+          const std::wstring recName = widenUtf8(model.povRecorderName.empty()
+            ? ("#" + std::to_string(model.povRecorderEntity)) : model.povRecorderName);
+          std::wstring bannerText;
+          if (model.povTargetLeftPvs) {
+            bannerText = uiEnglish()
+              ? L"Target left recorder PVS, view held"
+              : L"\u76ee\u6807\u5df2\u79bb\u5f00\u5f55\u5236\u89c6\u91ce\uff0c\u89c6\u89d2\u5df2\u6682\u505c";
+          } else if (viewingOther) {
+            bannerText = uiEnglish()
+              ? (L"Viewing via " + recName + L" POV \u00b7 Out-of-PVS hidden")
+              : (L"\u901a\u8fc7 " + recName + L" POV \u89c2\u770b \u00b7 \u4ec5\u663e\u793a\u5f55\u5236\u89c6\u91ce\u5185\u5b9e\u4f53");
+          } else {
+            bannerText = uiEnglish()
+              ? (L"POV Recorder: " + recName + L" \u00b7 PVS culling active")
+              : (L"POV \u5f55\u5236\u89c6\u89d2: " + recName + L" \u00b7 \u89c6\u91ce\u5916\u5b9e\u4f53\u5df2\u6309 PVS \u5254\u9664");
+          }
+          const float textLeft = povPill.x + 22.0f * layout.scale;
+          const float textRight = showPovBtn ? (povBtn.x - 8.0f * layout.scale) : (povPill.right() - 10.0f * layout.scale);
+          const UiRectF labelRect{textLeft, povPill.y, (std::max)(20.0f, textRight - textLeft), povPill.h};
+          textRgb(FontSlot::Small, bannerText, labelRect, labelColor, DWRITE_TEXT_ALIGNMENT_LEADING);
+          if (showPovBtn) {
+            fillRgb(povBtn, btnBg);
+            textRgb(FontSlot::Small, uiEnglish() ? L"Back to POV (R)" : L"\u8fd4\u56de\u5f55\u5236\u8005\u89c6\u89d2 (R)",
+              povBtn, btnText, DWRITE_TEXT_ALIGNMENT_CENTER);
+          }
+        }
+      }
     }
     drawReturnButton(layout);
     if (layout.launcherButton.valid()) {
@@ -3193,6 +3317,7 @@ struct D2dShellRuntime::Impl {
       pressWorkspaceSpeed = -1;
       pressWorkspaceButton = false;
       pressWorkspaceReturn = false;
+      pressWorkspacePovReturn = false;
       pressWorkspaceStrip = false;
       workspaceModel = D2dWorkspaceModel{};
       resultsOpen = false;
@@ -3477,6 +3602,7 @@ bool D2dShellRuntime::handleMessage(HWND window, UINT message, WPARAM wParam,
       return false;
     }
     if (message != WM_LBUTTONDOWN && message != WM_LBUTTONUP
+        && message != WM_LBUTTONDBLCLK
         && message != WM_MOUSEMOVE && message != WM_MOUSEWHEEL
         && message != WM_MOUSELEAVE) return false;
     RECT workspaceClient{};
@@ -3592,6 +3718,35 @@ bool D2dShellRuntime::handleMessage(HWND window, UINT message, WPARAM wParam,
       InvalidateRect(window, nullptr, FALSE);
       return true;
     }
+    if (message == WM_LBUTTONDBLCLK) {
+      const D2dWorkspaceHit dblHit = hitTestWorkspace(workspaceLayout, timeline, matchX, matchY);
+      const float lane0Bottom = workspaceLayout.strip.y + workspaceLayout.strip.h * 0.25f;
+      if (dblHit.kind == D2dWorkspaceHitKind::StripTick
+          && matchY >= workspaceLayout.strip.y && matchY < lane0Bottom) {
+        for (const auto& bar : timeline.roundBars) {
+          if (matchX >= bar.x && matchX <= bar.x + bar.w) {
+            impl_->ignoreNextWorkspaceStripUp = true;
+            impl_->pressWorkspaceStrip = false;
+            impl_->timelineDragging = false;
+            if (GetCapture() == window) ReleaseCapture();
+            if (impl_->callbacks.seekTick) {
+              const auto playbackTick = (std::max)(0, bar.startTick - timeline.serverToEntryOffset);
+              impl_->callbacks.seekTick(impl_->callbacks.user, playbackTick);
+            }
+            InvalidateRect(window, nullptr, FALSE);
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+    if (message == WM_LBUTTONUP && impl_->ignoreNextWorkspaceStripUp) {
+      impl_->ignoreNextWorkspaceStripUp = false;
+      impl_->pressWorkspaceStrip = false;
+      impl_->timelineDragging = false;
+      if (GetCapture() == window) ReleaseCapture();
+      return true;
+    }
     if (message == WM_LBUTTONUP && impl_->pressWorkspaceStrip) {
       impl_->pressWorkspaceStrip = false;
       if (GetCapture() == window) ReleaseCapture();
@@ -3604,8 +3759,12 @@ bool D2dShellRuntime::handleMessage(HWND window, UINT message, WPARAM wParam,
       }
       const auto& model = impl_->workspaceModel;
       const auto& strip = model.strip;
+      // T1.1: Left-click on timeline always maps linearly X -> tick unless
+      // Alt is held on a Lane 0 round bar (or double-clicked on a round bar).
+      const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
       const float lane0Bottom = workspaceLayout.strip.y + workspaceLayout.strip.h * 0.25f;
-      if (impl_->callbacks.seekTick && matchY >= workspaceLayout.strip.y && matchY < lane0Bottom) {
+      if (altHeld && impl_->callbacks.seekTick
+          && matchY >= workspaceLayout.strip.y && matchY < lane0Bottom) {
         for (const auto& bar : model.roundBars) {
           if (matchX >= bar.x && matchX <= bar.x + bar.w) {
             const auto playbackTick = (std::max)(0, bar.startTick - model.serverToEntryOffset);
@@ -3762,6 +3921,10 @@ bool D2dShellRuntime::handleMessage(HWND window, UINT message, WPARAM wParam,
         impl_->pressWorkspaceRow = hit.index;
         return true;
       }
+      if (hit.kind == D2dWorkspaceHitKind::PovReturnButton) {
+        impl_->pressWorkspacePovReturn = true;
+        return true;
+      }
       if (hit.kind == D2dWorkspaceHitKind::ReviewButton) {
         impl_->pressWorkspaceButton = true;
         return true;
@@ -3771,6 +3934,7 @@ bool D2dShellRuntime::handleMessage(HWND window, UINT message, WPARAM wParam,
         return true;
       }
       if (hit.kind == D2dWorkspaceHitKind::StripTick) {
+        impl_->ignoreNextWorkspaceStripUp = false;
         impl_->pressWorkspaceStrip = true;
         impl_->timelineDragX = matchX;
         impl_->timelineDragFrom = timeline.viewFrom;
@@ -3825,9 +3989,11 @@ bool D2dShellRuntime::handleMessage(HWND window, UINT message, WPARAM wParam,
     const bool pressedDamageMode = impl_->pressWorkspaceDamageMode;
     impl_->pressWorkspaceDamageMode = false;
     const bool pressedReviewStart = impl_->pressWorkspaceReviewStart;
+    const bool pressedPovReturn = impl_->pressWorkspacePovReturn;
     const int pressedAnomaly = impl_->pressWorkspaceAnomaly;
     impl_->pressWorkspacePlay = false;
     impl_->pressWorkspaceReviewStart = false;
+    impl_->pressWorkspacePovReturn = false;
     impl_->pressWorkspaceAnomaly = -1;
     impl_->pressWorkspaceRow = -1;
     impl_->pressWorkspaceButton = false;
@@ -3902,6 +4068,13 @@ bool D2dShellRuntime::handleMessage(HWND window, UINT message, WPARAM wParam,
         impl_->workspaceAnomalyScroll = 0;
       }
       InvalidateRect(window, nullptr, FALSE);
+      return true;
+    }
+    if (pressedPovReturn) {
+      if (hit.kind == D2dWorkspaceHitKind::PovReturnButton && impl_->callbacks.backToPov) {
+        impl_->callbacks.backToPov(impl_->callbacks.user);
+        InvalidateRect(window, nullptr, FALSE);
+      }
       return true;
     }
     if (hit.kind == D2dWorkspaceHitKind::ReturnButton && pressedReturn) {

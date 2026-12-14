@@ -1,6 +1,7 @@
 #include "native_ui.h"
 
 #include "asset_root.h"
+#include "map_catalog.h"
 #include "map_lookup.h"
 #include "vpk_archive.h"
 #include "viewmodel.h"
@@ -449,19 +450,26 @@ void NativeUiController::refreshResourceState() {
   const auto plan = planMapLookup(header_.mapName);
   if (plan.nameUsable) {
     const auto root = AssetRoot::fromPath(settings_.tfRoot);
-    for (const auto& candidate : plan.candidates) {
-      if (!candidate.packed) {
-        if (pathExists(settings_.tfRoot / std::filesystem::path(candidate.relativePath))) {
+    MapCatalog catalog;
+    catalog.build(settings_.tfRoot, root.archives().archives());
+    const auto match = catalog.resolve(header_.mapName);
+    if (match.found) {
+      bspAvailable_ = true;
+    } else {
+      for (const auto& candidate : plan.candidates) {
+        if (!candidate.packed) {
+          if (pathExists(settings_.tfRoot / std::filesystem::path(candidate.relativePath))) {
+            bspAvailable_ = true;
+            break;
+          }
+          continue;
+        }
+        std::vector<std::filesystem::path> archives;
+        root.archives().collectContaining(candidate.relativePath, archives);
+        if (!archives.empty()) {
           bspAvailable_ = true;
           break;
         }
-        continue;
-      }
-      std::vector<std::filesystem::path> archives;
-      root.archives().collectContaining(candidate.relativePath, archives);
-      if (!archives.empty()) {
-        bspAvailable_ = true;
-        break;
       }
     }
   }

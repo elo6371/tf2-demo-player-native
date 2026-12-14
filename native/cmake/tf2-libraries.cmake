@@ -63,6 +63,7 @@ add_library(tf2_core STATIC
   # Map and asset access.
   src/asset_root.cpp
   src/asset_lookup.cpp
+  src/map_catalog.cpp
   src/bsp_map.cpp
   # R1-b (2026-11-29): the collision world the R1-b parity gate traces against.
   # Only collision_world_probe references its symbols, so the product link does

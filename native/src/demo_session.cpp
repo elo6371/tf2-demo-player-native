@@ -315,15 +315,15 @@ DemoSessionStatus openDemoSession(DemoSession& session, const DemoSessionRequest
       }
       if (!cacheDirectoryForDemo.empty()) traceFmt("analysis: cache %s", cacheHit ? "hit" : "miss");
       demoNetworkSummary.networkProtocol = demoHeader.networkProtocol;
-      // CA-02c: retention and dormancy must be armed BEFORE the scan, because
-      // the row bits are written as the packets are read.
+      // CA-02c & PVS: retention and dormancy must be armed BEFORE the scan,
+      // because the row bits are written as the packets are read.
+      tf2::native::setEntityDormantEnabled(demoNetworkSummary, true);
       if (entityInterp) {
         demoNetworkSummary.entityTransformLimits.enabled = true;
         auto& transformLimits = demoNetworkSummary.entityTransformLimits;
         transformLimits.interactiveClasses = request.entityInterpInteractive;
         // Four ticks cover roughly 60 ms at TF2's normal tick rate.
         if (transformLimits.interactiveClasses) transformLimits.minTickStride = 4;
-        tf2::native::setEntityDormantEnabled(demoNetworkSummary, true);
       }
       demoNetworkSummary.entityHistoryLimits.archiveOnDisk = request.archiveEntityStatesOnDisk;
       demoNetworkSummary.entityHistoryLimits.retainArchivedDeltas = request.retainArchivedEntityDeltas;

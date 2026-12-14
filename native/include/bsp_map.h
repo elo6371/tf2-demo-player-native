@@ -230,6 +230,9 @@ struct BspDynamicBrushModel {
   std::size_t triangleCount = 0; // triangles emitted for this model
   float boundsMin[3] = {0.0f, 0.0f, 0.0f};  // MODEL-space AABB of those triangles
   float boundsMax[3] = {0.0f, 0.0f, 0.0f};
+  float dmodelOrigin[3] = {0.0f, 0.0f, 0.0f}; // dmodel_t::origin (lump 14 +24..+35)
+  float entityOrigin[3] = {0.0f, 0.0f, 0.0f}; // lump 0 entity origin keyvalue
+  bool hasEntityOrigin = false;
 };
 
 
@@ -407,6 +410,9 @@ struct BspMap {
   // never built. brushFaceCount is the share this change adds.
   std::size_t worldFaceCount = 0;
   std::size_t brushFaceCount = 0;
+  float worldBoundsMin[3] = {0.0f, 0.0f, 0.0f};
+  float worldBoundsMax[3] = {0.0f, 0.0f, 0.0f};
+  bool worldBoundsValid = false;
   // Which brush models are drawn, and how many were refused. A brush entity is
   // drawn only when the entity lump says it cannot move on its own
   // (func_brush/func_wall/func_lod): a door, a train or a breakable is stored at

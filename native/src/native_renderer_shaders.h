@@ -24,6 +24,7 @@ namespace tf2::native::shaders {
 extern const char vertexSource[];
 extern const char pixelSource[];
 extern const char worldVertexSource[];
+extern const char worldDynamicBrushVertexSource[];
 extern const char worldPixelSource[];
 extern const char skyPixelSource[];
 // N05 step 3: a passthrough geometry shader whose only job is to stream the

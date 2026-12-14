@@ -82,6 +82,7 @@ struct OverviewPlayer {
   float yawDegrees = 0.0f;
   bool deathKnown = false;         // authoritative player_death tick exists
   std::int32_t deathServerTick = -1;
+  bool inPvs = true;
 };
 
 struct OverviewInput {

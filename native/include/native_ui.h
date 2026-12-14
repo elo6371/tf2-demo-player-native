@@ -343,6 +343,8 @@ struct UiSnapshot {
   UiScreen screen = UiScreen::Opening;
   std::filesystem::path demoPath;
   std::string mapName;
+  std::string resolvedMapName;
+  bool mapUsedFallbackVersion = false;
   std::string recordingType;
   std::int32_t ticks = 0;
   float durationSeconds = 0.0f;

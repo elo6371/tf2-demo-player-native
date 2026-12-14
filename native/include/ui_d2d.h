@@ -428,6 +428,7 @@ struct D2dPlayerRow {
   bool alive = true;
   std::string name;
   std::int32_t userId = 0;
+  bool inPvs = true;
 };
 
 struct D2dWorkspaceInput {
@@ -465,6 +466,13 @@ struct D2dWorkspaceInput {
   // product to change it; it never owns the value, which is why the buttons send
   // a factor and not a number.
   double playbackSpeed = 1.0;
+  // T5.5: POV recording HUD banner & out-of-PVS target notice
+  bool isPovDemo = false;
+  std::int32_t povRecorderEntity = -1;
+  std::string povRecorderName;
+  bool povTargetLeftPvs = false;
+  std::string povHeldTargetName;
+  std::int32_t povBannerElapsedMs = 0;
 };
 
 struct D2dTimelineKillMark {
@@ -531,6 +539,12 @@ struct D2dWorkspaceModel {
   float overviewPlayheadX = -1.0f;
   float overviewWindowX = 0.0f;
   float overviewWindowW = 0.0f;
+  bool isPovDemo = false;
+  std::int32_t povRecorderEntity = -1;
+  std::string povRecorderName;
+  bool povTargetLeftPvs = false;
+  std::string povHeldTargetName;
+  std::int32_t povBannerElapsedMs = 0;
 };
 
 // Pure: no device, no window. The probe asserts it at 96/144/192 DPI.
@@ -569,6 +583,7 @@ enum class D2dWorkspaceHitKind {
   ReviewStart,
   AnomalyRow,
   PanelSplitter,  // the draggable edge between the viewport and the player column
+  PovReturnButton,
 };
 
 struct D2dWorkspaceHit {
@@ -679,6 +694,7 @@ struct D2dRuntimeCallbacks {
   void (*activateAnomaly)(void* user, int index) = nullptr;
   bool (*getEnglish)(void* user) = nullptr;
   void (*setEnglish)(void* user, bool english) = nullptr;
+  void (*backToPov)(void* user) = nullptr;
 };
 
 class D2dShellRuntime {

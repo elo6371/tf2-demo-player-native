@@ -82,6 +82,7 @@ public:
   std::shared_ptr<const VpkArchive> findShared(const std::filesystem::path& archivePath) const;
   bool empty() const { return archives_.empty(); }
   std::size_t size() const { return archives_.size(); }
+  const std::vector<std::shared_ptr<const VpkArchive>>& archives() const { return archives_; }
   std::size_t totalEntryCount() const;
 
 private:

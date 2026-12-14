@@ -138,6 +138,8 @@ inline bool g_cliSwitchAnimation = true;
 // the old circular parameters and the four-corner bilinear blend, so every pin
 // stays byte-identical. Only has an effect with --animation-blend posegrid.
 inline bool g_cliMoveBlendSource = false;
+inline std::filesystem::path g_cliAuditMapsDir;
+inline bool g_cliAuditMapsDirRejected = false;
 inline bool g_cliMoveBlendGiven = false;
 // A15: hitscan bullet tracer toggle (default on). Recorded here as well as on
 // env.persistent.render so a `--quality` preset earlier or later on argv can
@@ -1030,6 +1032,20 @@ inline const FlagSpec kFeatureFlagTable[] = {
   }},
   {L"--viewmodel-offhand", FlagArity::One, [](CliParseEnv&, LPWSTR* arguments, int argumentCount, int& i) {
     return parseOnOffCliFlag("--viewmodel-offhand", g_cliViewModelOffhand, arguments, argumentCount, i);
+  }},
+  {L"--audit-maps-dir", FlagArity::One, [](CliParseEnv&, LPWSTR* arguments, int argumentCount, int& i) {
+    if (i + 1 >= argumentCount) {
+      g_cliAuditMapsDirRejected = true;
+      return false;
+    }
+    const std::wstring value = arguments[i + 1];
+    if (value.empty()) {
+      g_cliAuditMapsDirRejected = true;
+      return false;
+    }
+    g_cliAuditMapsDir = std::filesystem::path(value);
+    ++i;
+    return true;
   }},
 };
 

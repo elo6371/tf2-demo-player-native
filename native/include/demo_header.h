@@ -811,10 +811,13 @@ enum class DemoViewSource : std::uint8_t { None = 0, CmdInfo = 1, FixAngle = 2 }
 
 struct DemoViewSample {
   std::int32_t tick = 0;
+  std::uint32_t flags = 0;
   float origin[3] = {};
   float angles[3] = {};
+  float localAngles[3] = {};
   bool hasOrigin = false;
   bool hasAngles = false;
+  bool hasLocalAngles = false;
   DemoViewSource source = DemoViewSource::None;
   // T63-F1: true when this sample came from a command 1 (signon) block. The
   // signon block's entry tick is a server-connect tick (10252 on snakewater),
@@ -830,6 +833,9 @@ struct DemoRecordingClassification {
   bool headerName = false;
   bool serverInfoHltv = false;
   bool serverInfoReplayBit = false;
+  std::int32_t playerSlot = -1;
+  std::int32_t recorderEntityIndex = -1;
+  std::string recorderName;
   const char* label = "unknown";
 };
 
@@ -1248,9 +1254,16 @@ struct DemoNetworkSummary {
   // late safety net for callers that forgot; this flag says "off was chosen, not
   // forgotten", so the red control can observe an empty dormant set.
   bool entityDormantSuppressed = false;
-  // CA-01: per-slot PVS residency bitmap (2048 slots; 1 = Leave without Delete)
-  // and transition counters, written only when entityDormantEnabled is true.
+  // CA-01 / T5.3: per-slot PVS residency bitmap (2048 slots; 1 = Leave without Delete),
+  // transition counters, and exact per-entity [enterTick, leaveTick) spans for seek.
+  struct EntityPvsSpan {
+    std::int32_t enterTick = 0;
+    std::int32_t leaveTick = 0x7fffffff;
+    std::uint32_t generation = 0;
+  };
   std::vector<std::uint8_t> entityDormant;
+  std::vector<std::vector<EntityPvsSpan>> entityPvsSpans;
+  bool entityPvsSpansBuilt = false;
   std::size_t entityDormantDepartures = 0;
   std::size_t entityDormantReturns = 0;
   std::vector<EntityHistoryEvent> entityHistoryEvents;
@@ -1465,6 +1478,8 @@ struct DemoNetworkSummary {
   bool serverInfoHltv = false;
   bool serverInfoDedicated = false;
   bool serverInfoReplayBit = false;
+  std::int32_t serverInfoPlayerSlot = -1;
+  std::uint32_t serverInfoMaxClients = 0;
   std::size_t entityOriginStateCount = 0;
   std::size_t entityHealthStateCount = 0;
   std::size_t entityTeamStateCount = 0;

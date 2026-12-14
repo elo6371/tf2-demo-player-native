@@ -1722,17 +1722,20 @@ bool Renderer::drawPaneInternal(float clearRed, float clearGreen, float clearBlu
   // off frame byte-identical.
   const auto drawDynamicBrushPass = [this]() {
     if (worldDiagnosticIsolation_) return;
-    if (!worldDynamicBrushVertexBuffer_ || worldDynamicBrushVertexCount_ == 0) return;
-    if (!worldVertexShader_ || !worldPixelShader_ || !worldInputLayout_ || !worldConstants_) return;
+    if (!worldDynamicBrushVertexBuffer_ || worldDynamicBrushDrawEntries_.empty()) return;
+    if (!worldDynamicBrushVertexShader_ || !worldPixelShader_
+        || !worldInputLayout_ || !worldConstants_ || !worldDynamicBrushConstants_) return;
     const UINT stride = sizeof(WorldVertex), offset = 0;
     auto* buffer = worldDynamicBrushVertexBuffer_.Get();
     auto* constants = worldConstants_.Get();
+    auto* brushConstants = worldDynamicBrushConstants_.Get();
     ID3D11Buffer* noIndex = nullptr;
     context_->IASetIndexBuffer(noIndex, DXGI_FORMAT_R32_UINT, 0);
     context_->IASetInputLayout(worldInputLayout_.Get());
     context_->IASetVertexBuffers(0, 1, &buffer, &stride, &offset);
-    context_->VSSetShader(worldVertexShader_.Get(), nullptr, 0);
+    context_->VSSetShader(worldDynamicBrushVertexShader_.Get(), nullptr, 0);
     context_->VSSetConstantBuffers(0, 1, &constants);
+    context_->VSSetConstantBuffers(1, 1, &brushConstants);
     context_->PSSetShader(worldPixelShader_.Get(), nullptr, 0);
     context_->PSSetConstantBuffers(0, 1, &constants);
     context_->PSSetSamplers(0, 1, sampler_.GetAddressOf());
@@ -1741,8 +1744,28 @@ bool Renderer::drawPaneInternal(float clearRed, float clearGreen, float clearBlu
     context_->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
     context_->OMSetDepthStencilState(depthStencilState_.Get(), 0);
     noteDepthState("world:dynamic-brush");
-    context_->Draw(worldDynamicBrushVertexCount_, 0);
-    ++worldDynamicBrushDrawCalls_;
+    struct DynamicBrushCbData {
+      DirectX::XMFLOAT4 row0;
+      DirectX::XMFLOAT4 row1;
+      DirectX::XMFLOAT4 row2;
+      DirectX::XMFLOAT4 worldBoxOriginScale;
+      DirectX::XMFLOAT4 dynamicFeatureFlags;
+    };
+    static_assert(sizeof(DynamicBrushCbData) == 80, "DynamicBrushCbData must match b1 CB ByteWidth");
+    DynamicBrushCbData cb{};
+    cb.worldBoxOriginScale = DirectX::XMFLOAT4(
+      worldCenterX_, worldCenterY_, worldMinZ_, worldHorizontalScale_);
+    cb.dynamicFeatureFlags = DirectX::XMFLOAT4(worldFog_.enabled ? 32.0f : 0.0f, 0.0f, 0.0f, 0.0f);
+    for (const auto& entry : worldDynamicBrushDrawEntries_) {
+      cb.row0 = DirectX::XMFLOAT4(entry.rows[0], entry.rows[1], entry.rows[2], entry.rows[3]);
+      cb.row1 = DirectX::XMFLOAT4(entry.rows[4], entry.rows[5], entry.rows[6], entry.rows[7]);
+      cb.row2 = DirectX::XMFLOAT4(entry.rows[8], entry.rows[9], entry.rows[10], entry.rows[11]);
+      context_->UpdateSubresource(brushConstants, 0, nullptr, &cb, 0, 0);
+      context_->Draw(entry.vertexCount, entry.vertexStart);
+      ++worldDynamicBrushDrawCalls_;
+    }
+    ID3D11Buffer* nullCb = nullptr;
+    context_->VSSetConstantBuffers(1, 1, &nullCb);
   };
   const bool hasWorldGeometry = worldVertexBuffer_ && worldVertexCount_ > 0;
   if (worldVertexShader_ && worldPixelShader_ && worldInputLayout_ && hasWorldGeometry) {

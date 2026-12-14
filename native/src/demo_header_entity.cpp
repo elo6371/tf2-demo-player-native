@@ -2,6 +2,7 @@
 
 #include "animation_phase_for_tick.h"
 #include "demo_tick_audit.h"
+#include "entity_dormant.h"
 #include "entity_model.h"
 #include "entity_snapshot_replay.h"
 // task-40: the slot-lifetime capture is defined here, and the two sites below are
@@ -1996,7 +1997,13 @@ bool readPacketEntities(MessageBits& bits, DemoNetworkSummary& summary, std::int
                                false, {}, std::move(changes), false, eventWatchMask});
       // CA-01: dormancy bookkeeping is off unless the scan opted in (see
       // DemoNetworkSummary::entityDormantEnabled); disabled keeps 054fb628.
-      if (summary.entityDormantEnabled) markEntityDormantResident(summary, lastEntity);
+      if (summary.entityDormantEnabled) {
+        markEntityDormantResident(summary, lastEntity);
+        const std::uint32_t gen = static_cast<std::size_t>(lastEntity) < summary.projectileTrackSlotGeneration.size()
+            ? summary.projectileTrackSlotGeneration[static_cast<std::size_t>(lastEntity)]
+            : 0u;
+        recordEntityPvsEnter(summary, packetTick, lastEntity, gen);
+      }
       markEntityTransformResident(summary, lastEntity);
       if (profEnt) g_entProf.preserveMs += elapsedMs(updStart);
     } else if (updateType == 1) {
@@ -2011,6 +2018,7 @@ bool readPacketEntities(MessageBits& bits, DemoNetworkSummary& summary, std::int
       // is base bookkeeping and still runs.
       if (summary.entityDormantEnabled) {
         markEntityDormantDeparted(summary, lastEntity);
+        recordEntityPvsLeave(summary, packetTick, lastEntity);
         markCowSlotDirty(summary, lastEntity);
         if (lastEntity >= 0 && lastEntity < 2048) {
           const std::int32_t leaveClassId =
@@ -2033,7 +2041,10 @@ bool readPacketEntities(MessageBits& bits, DemoNetworkSummary& summary, std::int
       if (profEnt) g_entProf.leaveDelMs += elapsedMs(updStart);
     } else if (updateType == 3) {
       ++summary.packetEntityDeleteCount;
-      if (summary.entityDormantEnabled) clearEntityDormantSlot(summary, lastEntity);
+      if (summary.entityDormantEnabled) {
+        clearEntityDormantSlot(summary, lastEntity);
+        recordEntityPvsLeave(summary, packetTick, lastEntity);
+      }
       clearEntityTransformSlot(summary, lastEntity);
       if (summary.tickAuditCapture) summary.tickAuditCapture->resetMotionEntity(lastEntity);
       if (lastEntity >= 0 && static_cast<std::size_t>(lastEntity) < summary.entityClassByIndex.size() && summary.entityClassByIndex[static_cast<std::size_t>(lastEntity)] >= 0) { summary.entityClassByIndex[static_cast<std::size_t>(lastEntity)] = -1; if (static_cast<std::size_t>(lastEntity) < summary.entityStates.size()) summary.entityStates[static_cast<std::size_t>(lastEntity)] = {}; if (summary.activeEntityCount > 0) --summary.activeEntityCount; syncActiveSlotMasks(summary, static_cast<std::uint16_t>(lastEntity), -1); invalidateSlotPropCache(summary, lastEntity); markCowSlotDirty(summary, lastEntity); recordPlayerTeamClassSample(summary, packetTick, static_cast<std::uint16_t>(lastEntity), -1, nullptr); }
@@ -2199,6 +2210,10 @@ bool readPacketEntities(MessageBits& bits, DemoNetworkSummary& summary, std::int
         recordWearableSlotGeneration(summary.wearableSlotCapture, packetTick,
                                      static_cast<std::uint32_t>(lastEntity),
                                      summary.projectileTrackSlotGeneration[static_cast<std::size_t>(lastEntity)]);
+        if (summary.entityDormantEnabled) {
+          recordEntityPvsEnter(summary, packetTick, lastEntity,
+              summary.projectileTrackSlotGeneration[static_cast<std::size_t>(lastEntity)]);
+        }
       }
       summary.maxActiveEntityCount = std::max(summary.maxActiveEntityCount, summary.activeEntityCount);
       summary.entityStates[static_cast<std::size_t>(lastEntity)] = std::move(candidate);
@@ -2253,7 +2268,10 @@ bool readPacketEntities(MessageBits& bits, DemoNetworkSummary& summary, std::int
         }
         clearEntityTransformSlot(summary, static_cast<std::int32_t>(removedEntity));
         if (summary.tickAuditCapture) summary.tickAuditCapture->resetMotionEntity(removedEntity);
-        if (summary.entityDormantEnabled) clearEntityDormantSlot(summary, static_cast<std::int32_t>(removedEntity));
+        if (summary.entityDormantEnabled) {
+          clearEntityDormantSlot(summary, static_cast<std::int32_t>(removedEntity));
+          recordEntityPvsLeave(summary, packetTick, static_cast<std::int32_t>(removedEntity));
+        }
         if (summary.activeEntityCount > 0) --summary.activeEntityCount;
         if (removedEntity < 2048) historyEvents.push_back({packetTick, 0, static_cast<std::uint16_t>(removedEntity), -1, true, false, {}, {}});
       }
@@ -2973,7 +2991,18 @@ EntitySnapshotQueryStatus queryEntitySnapshotAtOrBeforeTick(
       if (resolvedTick) *resolvedTick = summary.entityBaselineSlotTick[slot];
       // The slots do not carry PVS residency, so an all-resident bitmap is the
       // honest reading here: "this snapshot does not know about dormancy".
-      if (dormantByIndex) dormantByIndex->assign(states.size(), 0u);
+      if (dormantByIndex) {
+        if (summary.entityPvsSpansBuilt) {
+          dormantByIndex->assign(states.size(), 0u);
+          for (std::size_t s = 0; s < states.size(); ++s) {
+            if (!isEntityInPvsAtTick(summary, s, summary.entityBaselineSlotTick[slot])) {
+              (*dormantByIndex)[s] = 1u;
+            }
+          }
+        } else {
+          dormantByIndex->assign(states.size(), 0u);
+        }
+      }
       return EntitySnapshotQueryStatus::Checkpoint;
     }
     return EntitySnapshotQueryStatus::Gap;

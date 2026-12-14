@@ -351,6 +351,7 @@ EntityPackedFields EntityFieldCache::pack(const EntityState& state,
     }
   };
   Ranked originVector, originZ, eyeAngles, eyePitch, eyeYaw, rotation, team, skin, playerClass;
+  Ranked rotationAxes[3];
   Ranked viewOffsetZ;
 
   const auto asInt32 = [](const EntityPropertyValue& value) {
@@ -388,6 +389,12 @@ EntityPackedFields EntityFieldCache::pack(const EntityState& state,
           eyePitch.consider(name, value);
         } else if (suffixEndsWith(name, "m_angEyeAngles[1]", 17)) {
           eyeYaw.consider(name, value);
+        } else if (suffixEndsWith(name, "m_angRotation[0]", 16)) {
+          rotationAxes[0].consider(name, value);
+        } else if (suffixEndsWith(name, "m_angRotation[1]", 16)) {
+          rotationAxes[1].consider(name, value);
+        } else if (suffixEndsWith(name, "m_angRotation[2]", 16)) {
+          rotationAxes[2].consider(name, value);
         } else if (eyeOffsetZ && suffixEndsWith(name, "m_vecViewOffset[2]",
                                                 sizeof("m_vecViewOffset[2]") - 1)) {
           viewOffsetZ.consider(name, value);
@@ -486,6 +493,12 @@ EntityPackedFields EntityFieldCache::pack(const EntityState& state,
     out.hasRotation = true;
     out.rotation = packedProperty(*rotation.value);
   }
+  for (int axis = 0; axis < 3; ++axis) {
+    if (rotationAxes[axis].value != nullptr) {
+      out.hasRotationAxes[axis] = true;
+      out.rotationAxes[axis] = packedProperty(*rotationAxes[axis].value);
+    }
+  }
   if (team.value != nullptr) {
     out.hasTeam = true;
     out.team = packedProperty(*team.value);
@@ -547,6 +560,24 @@ ModelInstanceTransform EntityFieldCache::transformFromFields(const EntityPackedF
     transform.angles[0] = fields.rotation.x;
     transform.angles[1] = fields.rotation.y;
     transform.angles[2] = fields.rotation.z;
+  } else if (fields.hasRotationAxes[0] || fields.hasRotationAxes[1] || fields.hasRotationAxes[2]) {
+    const auto scalar = [](const EntityPackedProperty& value) {
+      return value.type == SendPropType::Int ? static_cast<float>(value.intValue) : value.x;
+    };
+    float rot[3] = {0.0f, 0.0f, 0.0f};
+    bool ok = true;
+    for (int axis = 0; axis < 3; ++axis) {
+      if (!fields.hasRotationAxes[axis]) continue;
+      const float v = scalar(fields.rotationAxes[axis]);
+      if (!std::isfinite(v)) { ok = false; break; }
+      rot[axis] = v;
+    }
+    if (ok) {
+      transform.hasAngles = true;
+      transform.angles[0] = rot[0];
+      transform.angles[1] = rot[1];
+      transform.angles[2] = rot[2];
+    }
   }
   if (fields.hasTeam && fields.team.type == SendPropType::Int) {
     transform.hasTeam = true;
@@ -661,6 +692,17 @@ void applyInterpolatedPose(EntityState& state, const float origin[3], bool hasOr
         && (rotation->type == SendPropType::Vector || rotation->type == SendPropType::VectorXY)
         && std::isfinite(rotation->x) && std::isfinite(rotation->y) && std::isfinite(rotation->z)) {
       writeVector(rotationName, rotation->type, angles);
+      return;
+    }
+    const char* const kRotAxisNames[3] = {
+      "m_angRotation[0]", "m_angRotation[1]", "m_angRotation[2]"
+    };
+    for (int axis = 0; axis < 3; ++axis) {
+      std::string axisName;
+      const EntityPropertyValue* axisSlot = findProperty(state, kRotAxisNames[axis], &axisName);
+      if (axisSlot != nullptr && std::isfinite(axisSlot->x)) {
+        writeScalar(axisName, axisSlot->type, angles[axis]);
+      }
     }
   }
 }
@@ -726,6 +768,10 @@ ViewModelEntityLookup findViewModelAnimationInput(
   // is the fallback slot the same value arrives in on some recordings.
   std::int64_t viewWeapon = -1;
   bool viewHasWeapon = false;
+  std::int64_t vmHandle0 = -1;
+  std::int64_t vmHandle1 = -1;
+  bool hasVmHandle0 = false;
+  bool hasVmHandle1 = false;
   if (viewEntity < statesByIndex.size()) {
     bool hasActive = false;
     viewWeapon = readIntSlot(statesByIndex[viewEntity], "m_hActiveWeapon", hasActive);
@@ -735,9 +781,12 @@ ViewModelEntityLookup findViewModelAnimationInput(
       viewWeapon = readIntSlot(statesByIndex[viewEntity], "m_hWeapon", hasWeapon);
       viewHasWeapon = hasWeapon;
     }
+    vmHandle0 = readIntSlot(statesByIndex[viewEntity], "m_hViewModel[0]", hasVmHandle0);
+    vmHandle1 = readIntSlot(statesByIndex[viewEntity], "m_hViewModel[1]", hasVmHandle1);
   }
   int bestIndex = -1;
   std::int64_t bestViewModelIndex = 0;
+  bool bestHandleMatches = false;
   bool bestWeaponMatches = false;
   bool bestHasModel = false;
   std::string bestModelPath;
@@ -749,14 +798,20 @@ ViewModelEntityLookup findViewModelAnimationInput(
       continue;
     }
     ++lookup.viewModelEntitiesSeen;
+    const bool handleMatches =
+      (hasVmHandle0 && vmHandle0 > 0
+       && static_cast<std::uint32_t>(index) == (static_cast<std::uint32_t>(vmHandle0) & kEntityHandleIndexMask))
+      || (hasVmHandle1 && vmHandle1 > 0
+       && static_cast<std::uint32_t>(index) == (static_cast<std::uint32_t>(vmHandle1) & kEntityHandleIndexMask));
     bool hasOwner = false;
     const std::int64_t owner = readIntSlot(state, "m_hOwner", hasOwner);
     // The same handle layout resolveObserverFocus uses: the entity index is the
     // low 11 bits. The serial above it is not validated, because EntityState
     // carries no serial -- a handle whose slot was reused still resolves to that
     // slot, and that limit is stated rather than worked around.
-    if (!hasOwner || owner <= 0) continue;
-    if ((static_cast<std::uint32_t>(owner) & kEntityHandleIndexMask) != viewEntity) continue;
+    const bool ownerMatches = hasOwner && owner > 0
+      && (static_cast<std::uint32_t>(owner) & kEntityHandleIndexMask) == viewEntity;
+    if (!ownerMatches && !handleMatches) continue;
     ++lookup.candidatesOwnedByViewEntity;
     bool hasWeapon = false;
     const std::int64_t weapon = readIntSlot(state, "m_hWeapon", hasWeapon);
@@ -784,12 +839,15 @@ ViewModelEntityLookup findViewModelAnimationInput(
     // records which rule decided.
     const bool better = bestIndex < 0
       || (hasModel && !bestHasModel)
-      || (hasModel == bestHasModel && weaponMatches && !bestWeaponMatches)
-      || (hasModel == bestHasModel && weaponMatches == bestWeaponMatches
-          && viewModelIndex < bestViewModelIndex);
+      || (hasModel == bestHasModel && handleMatches && !bestHandleMatches)
+      || (hasModel == bestHasModel && handleMatches == bestHandleMatches
+          && weaponMatches && !bestWeaponMatches)
+      || (hasModel == bestHasModel && handleMatches == bestHandleMatches
+          && weaponMatches == bestWeaponMatches && viewModelIndex < bestViewModelIndex);
     if (!better) continue;
     bestIndex = static_cast<int>(index);
     bestViewModelIndex = viewModelIndex;
+    bestHandleMatches = handleMatches;
     bestWeaponMatches = weaponMatches;
     bestHasModel = hasModel;
     bestModelPath = entityModelPath;
@@ -1401,15 +1459,21 @@ bool buildEntityModelInstanceRows(
 bool resolveEntityWorldMatrix(const std::vector<EntityState>& statesByIndex,
     std::size_t entityIndex, std::array<float, 12>& matrix, std::string& error) {
   matrix = {};
-  std::vector<std::size_t> chain;
+  std::size_t chain[32]{};
+  std::size_t chainLen = 0;
   for (std::size_t depth = 0; ; ++depth) {
     if (entityIndex >= statesByIndex.size() || statesByIndex[entityIndex].classId < 0) {
       error = "map model parent is absent from snapshot"; return false;
     }
-    if (depth >= 32 || std::find(chain.begin(), chain.end(), entityIndex) != chain.end()) {
+    if (depth >= 32) {
       error = "map model parent chain is cyclic or too deep"; return false;
     }
-    chain.push_back(entityIndex);
+    for (std::size_t c = 0; c < chainLen; ++c) {
+      if (chain[c] == entityIndex) {
+        error = "map model parent chain is cyclic or too deep"; return false;
+      }
+    }
+    chain[chainLen++] = entityIndex;
     bool hasParent = false;
     auto parent = readIntSlot(statesByIndex[entityIndex], "moveparent", hasParent);
     if (!hasParent) parent = readIntSlot(statesByIndex[entityIndex], "m_hMoveParent", hasParent);
@@ -1426,53 +1490,30 @@ bool resolveEntityWorldMatrix(const std::vector<EntityState>& statesByIndex,
   world.horizontalScale = 1.0f;
   world.zScale = 1.0f;
   matrix = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
-  // chain.front() is the requested entity: the chain is built child->root and
-  // the composition below walks it root->child. Kept so the two kinds of
-  // missing origin can be told apart (see the branch below).
-  const std::size_t requestedIndex = chain.front();
-  for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
-    const auto pose = EntityModelResolver::extractTransform(statesByIndex[*it]);
+  // chain[0] is the requested entity; composition walks root -> child.
+  const std::size_t requestedIndex = chain[0];
+  for (std::size_t rev = chainLen; rev > 0; --rev) {
+    const std::size_t currentIndex = chain[rev - 1];
+    auto pose = EntityModelResolver::extractTransform(statesByIndex[currentIndex]);
     if (!pose.hasOrigin) {
-      // TWO DIFFERENT ABSENCES, deliberately not the same refusal:
-      //
-      //   * The REQUESTED entity has no origin. Its own world position is
-      //     simply not in the snapshot, so there is no local transform to
-      //     report; that is a genuine unresolved case and stays a refusal.
-      //
-      //   * An ANCESTOR link has no origin. This is the CTFViewModel case: the
-      //     networked viewmodel is deliberately not placed in the moveparent
-      //     hierarchy -- CBaseViewModel::SetOwner() has its SetParent() call
-      //     commented out ([S] game/shared/baseviewmodel_shared.cpp:254-262),
-      //     so the entity has no transmitted m_vecOrigin at all. There is no
-      //     parent transform to compose, and inventing one would fabricate a
-      //     placement. Source's own parent-less branch copies the local origin
-      //     unchanged ([S] CBaseEntity::CalcAbsolutePosition,
-      //     game/server/baseentity.cpp:5747-5754: AngleMatrix() of the local
-      //     origin/angles, and "if (!pMoveParent) { m_vecAbsOrigin =
-      //     m_vecOrigin; }"), i.e. composing with the identity is the neutral
-      //     default. The DB-1 reference does exactly this: world_of() returns
-      //     None for an entity with no origin, and the caller then falls
-      //     through to Some((e.origin, rotation)) -- the child's own local
-      //     origin ([DA] /d/tmp-analyser/db1-harness/src/main.rs:114-134).
-      //     Adopt that same unit transform. Reset the accumulated ancestor
-      //     matrix too: world_of() stops at the origin-less link, so nothing
-      //     above it may leak into the child.
-      if (*it == requestedIndex) {
+      if (currentIndex == requestedIndex) {
         error = "map model has no finite live transform"; return false;
       }
-      matrix = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
-      continue;
+      // T1.3: An ancestor link without m_vecOrigin (implied zero local offset
+      // or a pure-rotation parent) must NOT wipe the accumulated parent matrix
+      // above it; if it has no angles either, keep the matrix as-is.
+      if (!pose.hasAngles) {
+        continue;
+      }
+      pose.origin[0] = 0.0f;
+      pose.origin[1] = 0.0f;
+      pose.origin[2] = 0.0f;
     }
     EntityModelInstanceRows rows;
     if (!buildEntityModelInstanceRows(pose.origin, pose.angles,
           pose.hasAngles, world, rows, true)) {
-      // Origin present but degenerate (a non-finite angle/origin component):
-      // not the transform-less-parent case above; refuse it.
       error = "map model has no finite live transform"; return false;
     }
-    // Cancel the +0.1 render-space z bias buildEntityModelInstanceRows() adds at :871,
-    // once per chain member: a moveparent chain must not stack one bias per level.
-    // Changing :871 means changing this line with it.
     rows.positionRows[11] -= 0.1f;
     std::array<float, 12> composed{};
     for (int row = 0; row < 3; ++row) {

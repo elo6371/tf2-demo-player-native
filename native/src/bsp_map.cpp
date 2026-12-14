@@ -127,7 +127,7 @@ void parseStaticProps(const Bytes& file, Lump gameLump, BspMap& map) {
     map.staticPropsReason = "static-prop game-lump entry is absent";
     return;
   }
-  if (staticPropVersion != 10) {
+  if (staticPropVersion < 4u || staticPropVersion > 11u) {
     map.staticPropsReason = "unsupported static-prop version " + std::to_string(staticPropVersion);
     return;
   }
@@ -194,16 +194,34 @@ void parseStaticProps(const Bytes& file, Lump gameLump, BspMap& map) {
   }
   const auto propCount = read<std::int32_t>(props, cursor);
   cursor += 4;
-  constexpr std::size_t kStaticPropV10Bytes = 72;
+  const std::size_t remainingBytes = props.size() - cursor;
+  std::size_t recordBytes = 72u;
+  switch (staticPropVersion) {
+    case 4u: recordBytes = 56u; break;
+    case 5u: recordBytes = 60u; break;
+    case 6u: recordBytes = 64u; break;
+    case 7u:
+      recordBytes = (propCount > 0 && remainingBytes == static_cast<std::size_t>(propCount) * 68u)
+        ? 68u : 72u;
+      break;
+    case 8u:
+    case 9u:
+    case 10u: recordBytes = 72u; break;
+    case 11u:
+      recordBytes = (propCount > 0 && remainingBytes == static_cast<std::size_t>(propCount) * 72u)
+        ? 72u : 76u;
+      break;
+    default: recordBytes = 72u; break;
+  }
   if (propCount < 0 || propCount > 100000
-      || static_cast<std::size_t>(propCount) != (props.size() - cursor) / kStaticPropV10Bytes
-      || (props.size() - cursor) % kStaticPropV10Bytes != 0) {
-    map.staticPropsReason = "static-prop v10 records do not match the lump length";
+      || (propCount > 0 && remainingBytes != static_cast<std::size_t>(propCount) * recordBytes)) {
+    map.staticPropsReason = "static-prop v" + std::to_string(staticPropVersion)
+      + " records do not match the lump length";
     return;
   }
   map.staticProps.reserve(static_cast<std::size_t>(propCount));
   for (int index = 0; index < propCount; ++index) {
-    const auto at = cursor + static_cast<std::size_t>(index) * kStaticPropV10Bytes;
+    const auto at = cursor + static_cast<std::size_t>(index) * recordBytes;
     const auto modelIndex = read<std::uint16_t>(props, at + 24u);
     BspStaticProp prop;
     if (modelIndex >= modelNames.size() || modelNames[modelIndex].empty()) {
@@ -238,7 +256,7 @@ void parseStaticProps(const Bytes& file, Lump gameLump, BspMap& map) {
   }
   map.staticPropModelCount = modelNames.size();
   map.staticPropsAvailable = true;
-  map.staticPropsReason = "decoded static-prop v10 records";
+  map.staticPropsReason = "decoded static-prop v" + std::to_string(staticPropVersion) + " records";
 }
 
 std::string quotedValue(const std::string& text, const char* key) {
@@ -964,6 +982,24 @@ bool BspParser::parse(const std::vector<std::uint8_t>& bytes, BspMap& map,
   for (std::size_t index = 0; index < modelCount; ++index) {
     const auto modelFirst = read<std::int32_t>(models, index * 48 + 40);
     const auto modelFaces = read<std::int32_t>(models, index * 48 + 44);
+    if (index == 0u) {
+      const float minX = read<float>(models, 0);
+      const float minY = read<float>(models, 4);
+      const float minZ = read<float>(models, 8);
+      const float maxX = read<float>(models, 12);
+      const float maxY = read<float>(models, 16);
+      const float maxZ = read<float>(models, 20);
+      if (std::isfinite(minX) && std::isfinite(minY) && std::isfinite(minZ)
+          && std::isfinite(maxX) && std::isfinite(maxY) && std::isfinite(maxZ)
+          && maxX > minX && maxY > minY) {
+        map.worldBoundsMin[0] = minX; map.worldBoundsMin[1] = minY; map.worldBoundsMin[2] = minZ;
+        map.worldBoundsMax[0] = maxX; map.worldBoundsMax[1] = maxY; map.worldBoundsMax[2] = maxZ;
+        map.worldBoundsValid = true;
+      }
+    }
+    const float dmodelOrigX = read<float>(models, index * 48 + 24);
+    const float dmodelOrigY = read<float>(models, index * 48 + 28);
+    const float dmodelOrigZ = read<float>(models, index * 48 + 32);
     if (modelFirst < 0 || modelFaces <= 0) continue;
     const auto end = static_cast<std::size_t>(modelFirst) + static_cast<std::size_t>(modelFaces);
     for (auto face = static_cast<std::size_t>(modelFirst); face < end && face < faceModel.size(); ++face) {
@@ -1012,6 +1048,15 @@ bool BspParser::parse(const std::vector<std::uint8_t>& bytes, BspMap& map,
       dynamic.modelIndex = static_cast<std::int32_t>(index);
       dynamic.firstFace = modelFirst;
       dynamic.faceCount = modelFaces;
+      dynamic.dmodelOrigin[0] = std::isfinite(dmodelOrigX) ? dmodelOrigX : 0.0f;
+      dynamic.dmodelOrigin[1] = std::isfinite(dmodelOrigY) ? dmodelOrigY : 0.0f;
+      dynamic.dmodelOrigin[2] = std::isfinite(dmodelOrigZ) ? dmodelOrigZ : 0.0f;
+      if (modelHasOrigin[index] != 0) {
+        dynamic.hasEntityOrigin = true;
+        dynamic.entityOrigin[0] = modelOrigin[index][0];
+        dynamic.entityOrigin[1] = modelOrigin[index][1];
+        dynamic.entityOrigin[2] = modelOrigin[index][2];
+      }
       map.dynamicBrushModels.push_back(dynamic);
     } else {
       // D-14 + DB-3 S2/S3: classify the refusal into Dynamic (off arm),
