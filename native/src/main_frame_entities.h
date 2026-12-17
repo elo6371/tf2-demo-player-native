@@ -658,6 +658,7 @@
                 if (medicHud.uberKnown) {
                   row.uberKnown = true;
                   row.uberPercent = std::clamp(static_cast<int>(std::lround(medicHud.uberCharge * 100.0f)), 0, 100);
+                  row.uberActive = medicHud.uberActive;
                 }
               }
               tf2::native::DemoUserInfoEntry identity;
@@ -4312,9 +4313,10 @@
                         tf2::native::buildWearableBoneMatrices(
                           wearableBindings->second, ownerBoneNames->second,
                           sampled.boneModelMatrices);
-                      if (!merge.ownerPoseAvailable || merge.matrices.empty() || merge.mergedBones == 0) {
-                        // The owner has no usable pose this frame or zero bones merged
-                        // (which would strand the wearable at (0,0,0) between the player's feet).
+                      if (!merge.ownerPoseAvailable || merge.matrices.empty() || merge.mergedBones == 0
+                          || (merge.bindPoseBones > 0 && merge.bindPoseBones >= merge.mergedBones)) {
+                        // The owner has no usable pose this frame, or orphan/unmatched root bones
+                        // would strand the wearable at (0,0,0) between the player's feet.
                         ++cosmeticPoseUnavailable;
                         continue;
                       }
@@ -4723,6 +4725,9 @@
                   extraDraw.skinningEnabled = false;
                   extraDraw.boneOffset = 0;
                   extraDraw.boneCount = 0;
+                  // Restore rigid hand holdMatrix when attachDraw was bonemerged (which
+                  // cleared hasLocalMatrix), otherwise extraDraw would sit at (0,0,0) at the player's feet.
+                  extraDraw.hasLocalMatrix = true;
                   std::uint32_t extraFamilyCount = 0;
                   const auto ef = entitySkinFamilyCountByKey.find(heldExtra->second.extraCacheKey);
                   if (ef != entitySkinFamilyCountByKey.end()) extraFamilyCount = ef->second;

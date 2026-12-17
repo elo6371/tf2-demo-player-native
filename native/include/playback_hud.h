@@ -21,6 +21,7 @@ struct PlaybackHudState {
   bool reserveAmmoKnown = false;
   std::int32_t reserveAmmo = 0;
   bool uberKnown = false;
+  bool uberActive = false;
   float uberCharge = 0.0f;
 };
 

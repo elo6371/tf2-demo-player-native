@@ -75,6 +75,33 @@ PlaybackHudState readPlaybackHud(const std::vector<EntityState>& states, std::in
     if (charge->type == SendPropType::Float && std::isfinite(charge->x)) {
       hud.uberKnown = true;
       hud.uberCharge = charge->x;
+      std::int32_t rel = 0;
+      if (readIntProperty(state, "m_bChargeRelease", rel)) hud.uberActive = rel != 0;
+    }
+  }
+  if (!hud.uberKnown) {
+    constexpr std::uint32_t kEntityHandleIndexMask = 0x7ffu;
+    const auto ownerTarget = static_cast<std::uint32_t>(viewEntity);
+    for (std::size_t idx = 1; idx < states.size(); ++idx) {
+      const auto& ent = states[idx];
+      if (ent.classId < 0) continue;
+      const EntityPropertyValue* charge = findNamed(ent, "m_flChargeLevel");
+      if (!charge || charge->type != SendPropType::Float || !std::isfinite(charge->x)) continue;
+      std::int32_t ownerHandle = -1;
+      bool owned = false;
+      if (readIntProperty(ent, "m_hOwnerEntity", ownerHandle) && ownerHandle >= 0
+          && (static_cast<std::uint32_t>(ownerHandle) & kEntityHandleIndexMask) == ownerTarget) {
+        owned = true;
+      } else if (readIntProperty(ent, "m_hOwner", ownerHandle) && ownerHandle >= 0
+          && (static_cast<std::uint32_t>(ownerHandle) & kEntityHandleIndexMask) == ownerTarget) {
+        owned = true;
+      }
+      if (!owned) continue;
+      hud.uberKnown = true;
+      hud.uberCharge = charge->x;
+      std::int32_t rel = 0;
+      if (readIntProperty(ent, "m_bChargeRelease", rel)) hud.uberActive = rel != 0;
+      break;
     }
   }
   return hud;
