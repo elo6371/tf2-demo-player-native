@@ -37,7 +37,7 @@ Place downloaded `.bsp` files into your local `Team Fortress 2/tf/download/maps/
 | **Review** | `[` / `]` (`Shift+[` / `Shift+]`) | Previous / next anomaly (or round jump) |
 | **Review** | `I` / `O` / `L` / `Shift+L` | Set A-B loop start / end / toggle loop / clear loop |
 | **Review** | `K` / `Shift+K` | Toggle tick bookmark / jump to next bookmark |
-| **Spectate** | `1`–`6` / `Shift+1`–`6` | Spectate RED / BLU player 1–6 (or click right roster) |
+| **Spectate** | `1`–`9` / `Shift+1`–`9` | Spectate RED / BLU player 1–9 (6s & HL; empty slots do nothing, or click right roster) |
 | **Camera** | `F9` / `F10` / `Home` | Toggle Free Fly / Reset to player / Reset view |
 | **Camera** | `W A S D` + Mouse (Free Cam) | Fly and look around (`Alt` temporarily unlocks cursor) |
 | **Camera** | `F1`–`F8` / `Ctrl+F1`–`F8` | Jump to / save camera bookmark slots 1–8 |
@@ -101,7 +101,7 @@ Copyright (C) 2026 elo6371 and contributors. Licensed under **GPL-3.0-only** —
 | **复盘跳转** | `[` / `]`（`Shift+[` / `Shift+]`） | 上一条 / 下一条异常（或切换回合） |
 | **复盘跳转** | `I` / `O` / `L` / `Shift+L` | 设 A-B 循环起点 / 终点 / 开关循环 / 清除循环 |
 | **复盘跳转** | `K` / `Shift+K` | 添加或移除时间书签 / 跳到下一个书签 |
-| **视角与观战** | `1`–`6` / `Shift+1`–`6` | 观战 RED / BLU 1–6 号位玩家（也可直接点右侧名单） |
+| **视角与观战** | `1`–`9` / `Shift+1`–`9` | 观战 RED / BLU 1–9 号位玩家（适配 6s 与 HL，6s 中空位无反应；也可直接点右侧名单） |
 | **视角与观战** | `F9` / `F10` / `Home` | 切换自由飞行 / 回到跟随玩家 / 重置视角 |
 | **视角与观战** | `W A S D` + 鼠标拖动（自由视角） | 自由飞行与转向（按住 `Alt` 临时释放鼠标锁定） |
 | **视角与观战** | `F1`–`F8` / `Ctrl+F1`–`F8` | 跳转 / 保存 1–8 号镜头机位书签 |

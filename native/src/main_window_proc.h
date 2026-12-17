@@ -1393,8 +1393,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
       return 0;
     }
     // 6s / HL review hotkeys:
-    //   1-6          : spectate RED player 1..6
-    //   Shift+1-6    : spectate BLU player 1..6
+    //   1-9          : spectate RED player 1..9 (6s & HL; empty slots no-op)
+    //   Shift+1-9    : spectate BLU player 1..9 (6s & HL; empty slots no-op)
     //   U / Shift+U  : jump to next / previous Uber deployment (2s run-up)
     if (g_playback.enabled && !isTextFieldFocused()
         && (lParam & (1u << 30)) == 0u
@@ -1402,7 +1402,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         && (GetKeyState(VK_MENU) & 0x8000) == 0
         && (windowFullscreen() || g_d2dRuntime.stage() == tf2::native::ShellStage::Workspace)) {
       const bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-      if (wParam >= '1' && wParam <= '6') {
+      if (wParam >= '1' && wParam <= '9') {
         const int targetTeam = shiftHeld ? 3 : 2;
         const int slotIndex = static_cast<int>(wParam - '1');
         int seen = 0;
@@ -1414,6 +1414,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
           }
           ++seen;
         }
+        return 0;
       } else if (wParam == 'U' && g_launcherImport.matchStats.valid
           && !g_launcherImport.matchStats.uberEvents.empty()) {
         const auto& events = g_launcherImport.matchStats.uberEvents;
