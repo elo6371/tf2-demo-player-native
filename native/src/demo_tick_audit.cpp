@@ -1035,14 +1035,19 @@ void DemoTickAuditCapture::settleMotion() {
     const std::int32_t tick = state.pendingTick;
     if (state.pendPitch) {
       state.pendPitch = false;
+      constexpr std::uint32_t taunting = 1u << 7;
+      constexpr std::uint32_t dazed = 1u << 15;
       constexpr std::uint32_t kart = 1u << (82 - 64);
       constexpr std::uint32_t grappling = 1u << (98 - 96);
       const auto safeSince = (std::max)({state.firstSeenTick, state.lifeTick, state.teleTick});
       const double pitch = wrapDegrees(state.ppitch);
-      if (command_ == 2 && state.haveLife && state.life == 0
+      // Source 8-bit m_angEyeAngles[0] quantization (360/256 = 1.40625 deg) maps legitimate
+      // +/-89 deg vertical looks (e.g. Soldier rocket jumps) to +/-90.0 deg; require > 90.5 deg.
+      if (command_ == 2 && state.haveLife && state.life == 0 && state.observerMode == 0
           && static_cast<std::int64_t>(tick) - safeSince > motionCensus_.guardTicks
+          && !(state.cond & (taunting | dazed))
           && !(state.condEx2 & kart) && !(state.condEx3 & grappling)
-          && std::fabs(pitch) > 89.01 && motionCensus_.outOfBoundsPitch.size() < kMaxLifeEdges) {
+          && std::fabs(pitch) > 90.5 && motionCensus_.outOfBoundsPitch.size() < kMaxLifeEdges) {
         motionCensus_.outOfBoundsPitch.push_back({static_cast<float>(pitch), entity, tick});
       }
     }

@@ -74,7 +74,7 @@ void writeCacheRows(std::ostream& output, const std::vector<T>& rows) {
 }
 
 constexpr std::uint32_t kAnalysisCacheVersion = 0x37414d44; // DMA7 (LZMS compressed analysis cache)
-constexpr std::uint32_t kQuickAnalysisCacheVersion = 0x38414d44; // DMA8 (compact anomalies + match stats only)
+constexpr std::uint32_t kQuickAnalysisCacheVersion = 0x39414d44; // DMA9 (quantized pitch & triggerbot/silentAim FP fix)
 
 struct QuickAnalysisCache {
   tf2::native::UiMotionAnalysis motionAnalysis;

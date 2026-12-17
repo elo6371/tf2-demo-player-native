@@ -48,10 +48,10 @@ struct MotionDetectThresholds {
   double aimLockMaxErrorDeg = 1.0;
   std::int32_t aimLockMinTicks = 12;
   double aimLockMinCorrelation = 0.96;
-  double oobPitchLimitDeg = 89.01;
+  double oobPitchLimitDeg = 90.5;
   double oobRollLimitDeg = 1.0;
-  std::int32_t triggerbotMaxDelayTicks = 4;
-  std::size_t triggerbotMinInstances = 3;
+  std::int32_t triggerbotMaxDelayTicks = 2;
+  std::size_t triggerbotMinInstances = 4;
   std::size_t bhopMinConsecutive = 6;
   std::int32_t wallPreAimMinTicks = 100;       // ~1.5s at 66.67 Hz
   std::int32_t wallPreAimPeekHitMaxTicks = 7;  // ~100ms

@@ -533,6 +533,14 @@ int runPlayerAuditReviewSelfTest() {
     s.flags = flags;
     posCensus.playerSamples.push_back(s);
   };
+  // Negative control: 8-bit quantized +/-90.0 deg pitch must NOT trigger OutOfBoundsPitch
+  posCensus.outOfBoundsPitch.push_back({90.0f, 1, 450});
+  posCensus.outOfBoundsPitch.push_back({-90.0f, 1, 451});
+  // Negative control: uncorroborated 1-tick 85 deg flick (no fire/hit) must NOT trigger SilentAim
+  addSample(460, 1, 0.0f, 0.0f, 0.0f, 0.0f, 85.0f, 2, 1u);
+  addSample(461, 1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2, 1u);
+  addSample(462, 1, 0.0f, 0.0f, 0.0f, 0.0f, 85.0f, 2, 1u);
+  for (int t = 460; t <= 462; ++t) addSample(t, 2, 500.0f, 0.0f, 0.0f, 0.0f, 180.0f, 3, 1u);
   // Silent aim at tick 502 (snap 118 deg to enemy at (500,0,0), snap back at 503) + hit
   addSample(500, 1, 0.0f, 0.0f, 0.0f, 0.0f, 118.0f, 2, 1u);
   addSample(501, 1, 0.0f, 0.0f, 0.0f, 0.0f, 118.0f, 2, 1u);
@@ -550,8 +558,8 @@ int runPlayerAuditReviewSelfTest() {
   }
   posSummary.gameEvents.push_back({610, 2, "player_hurt", {{"attacker", "201"}, {"userid", "202"}}});
 
-  // Triggerbot: 3 instances (ticks 702, 722, 742) where enemy enters crosshair 2 ticks before fire
-  for (int base : {700, 720, 740}) {
+  // Triggerbot: 4 corroborated instances (ticks 702, 722, 742, 762) at 500 HU with player_hurt
+  for (int base : {700, 720, 740, 760}) {
     addSample(base, 1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2, 1u);
     addSample(base, 2, 500.0f, 60.0f, 0.0f, 0.0f, 180.0f, 3, 1u);
     addSample(base + 1, 1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2, 1u);
@@ -559,6 +567,7 @@ int runPlayerAuditReviewSelfTest() {
     addSample(base + 2, 1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2, 1u);
     addSample(base + 2, 2, 500.0f, 0.0f, 0.0f, 0.0f, 180.0f, 3, 1u);
     posCensus.fireBullets.push_back({base + 2, 1, 0.0f, 0.0f, 64.0f, 0.0f, 0.0f});
+    posSummary.gameEvents.push_back({base + 2, 10, "player_hurt", {{"attacker", "201"}, {"userid", "202"}}});
   }
 
   // WallPreAim: ticks 900..1000 (101 ticks > 1.5s) aiming at enemy behind solid wall [200..264], then peek at 1001
@@ -598,7 +607,11 @@ int runPlayerAuditReviewSelfTest() {
   const bool sawTrigger = hasKind(MotionAnomalyKind::Triggerbot, AnomalySeverity::Medium);
   const bool sawBhop = hasKind(MotionAnomalyKind::BhopWarp, AnomalySeverity::Medium);
   const bool sawWall = hasKind(MotionAnomalyKind::WallPreAim, AnomalySeverity::Low);
-  if (!sawSilent || !sawAimLock || !sawTrigger || !sawBhop || !sawWall) t9Pass = false;
+  const bool sawOobPitchFp = hasKind(MotionAnomalyKind::OutOfBoundsPitch, AnomalySeverity::Low);
+  const bool sawUncorrobSilentFp = std::any_of(posRep.anomalies.begin(), posRep.anomalies.end(), [](const MotionAnomaly& a) {
+    return a.kind == MotionAnomalyKind::SilentAim && a.startTick < 490;
+  });
+  if (!sawSilent || !sawAimLock || !sawTrigger || !sawBhop || !sawWall || sawOobPitchFp || sawUncorrobSilentFp) t9Pass = false;
 
   // 3) T9.4 Review Mode seek lead, verdicts, Markdown/JSON export, and 3D overlay
   const bool seekOk = analysisReviewSeekTick(1000) == 868 && analysisReviewSeekTick(50) == 0;
@@ -730,6 +743,12 @@ int runPlayerAuditReviewCorpus(int argc, wchar_t** argv) {
       if (a.severity == AnomalySeverity::High) ++high;
       else if (a.severity == AnomalySeverity::Medium) ++med;
       else ++low;
+      std::cout << "  review-anom: kind=" << static_cast<int>(a.kind)
+                << " sev=" << static_cast<int>(a.severity)
+                << " conf=" << a.confidence
+                << " tick=" << a.startTick << ".." << a.endTick
+                << " ent=" << a.entity << " metric=" << a.metric
+                << " tag=" << a.contextTag << std::endl;
     }
     totalHigh += high;
     ++demos;

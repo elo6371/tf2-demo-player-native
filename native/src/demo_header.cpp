@@ -306,6 +306,7 @@ void resetSummaryForScan(DemoNetworkSummary& summary) {
   summary.entityClassByIndex.assign(2048u, -1);
   summary.entityStates.assign(2048u, EntityState{});
 }
+}  // namespace
 
 bool decodeDemoMessageStream(const std::vector<std::uint8_t>& payload,
                              std::size_t payloadBits,
@@ -318,6 +319,7 @@ bool decodeDemoMessageStream(const std::vector<std::uint8_t>& payload,
                                      entryTick, initialNetworkTick, summary, result, packetOrdinal);
 }
 
+namespace {
 struct MappedDemoView {
   HANDLE file = INVALID_HANDLE_VALUE;
   HANDLE mapping = nullptr;

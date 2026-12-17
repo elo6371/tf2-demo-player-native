@@ -700,10 +700,9 @@ MotionDetectReport detectMotionAnomalies(const std::vector<DemoTickAuditPacketRo
       bool hs = false;
       std::uint32_t kills = 0;
       const bool corroborated = hasCorroboratingHitOrFire(entity, targetEnemy, s1->tick, endTick, hs, kills);
-      // DET-2: suppress uncorroborated 1-tick mouse jitter unless extreme unambiguous snap.
-      if (!corroborated && (snapDeg < 30.0 || bestErr > 1.2 || bestResidual > 1.0)) continue;
-      int conf = 60 + (corroborated ? 20 : 0) + (hs ? 15 : 0) + (kills > 0 ? 5 : 0);
-      if (!corroborated) conf -= 15;
+      // Require actual fire or player_hurt corroboration to eliminate uncorroborated 1-tick flicks.
+      if (!corroborated) continue;
+      int conf = 80 + (hs ? 15 : 0) + (kills > 0 ? 5 : 0);
       conf = (std::max)(0, (std::min)(100, conf));
 
       MotionAnomaly anom;
@@ -915,7 +914,7 @@ MotionDetectReport detectMotionAnomalies(const std::vector<DemoTickAuditPacketRo
       }
     }
 
-    // 4) Triggerbot (DET-2: hitscan fireBullets only, steady crosshair, 1.6deg cone, rolling cluster)
+    // 4) Triggerbot (hitscan fireBullets + player_hurt corroboration, steady crosshair, >=320 HU, 1.2deg cone)
     {
       const auto fit = fireByPlayer.find(entity);
       std::vector<std::int32_t> fireTicks;
@@ -924,6 +923,16 @@ MotionDetectReport detectMotionAnomalies(const std::vector<DemoTickAuditPacketRo
       }
       std::sort(fireTicks.begin(), fireTicks.end());
       fireTicks.erase(std::unique(fireTicks.begin(), fireTicks.end()), fireTicks.end());
+
+      const auto hasConfirmedHitOn = [&](std::int32_t victim, std::int32_t ft) -> bool {
+        for (const auto& hk : hitKills) {
+          if (hk.attackerEntity == entity && hk.victimEntity == victim
+              && hk.tick >= ft && hk.tick <= ft + 2) {
+            return true;
+          }
+        }
+        return false;
+      };
 
       std::vector<std::int32_t> trigTicks;
       std::int32_t prevFireTick = -1000;
@@ -940,45 +949,64 @@ MotionDetectReport detectMotionAnomalies(const std::vector<DemoTickAuditPacketRo
         if (sf->life != 0 || guard.checkViewWhitelist(entity, ft, 1, sf->observerMode, sf->cond) != AuditWhitelistReason::None) {
           continue;
         }
+        // Identify the enemy currently on crosshair at fire tick (require mid/long range >= 320 HU
+        // and actual player_hurt corroboration to eliminate close-range Scout strafe-aiming and wall/miss hits).
+        std::int32_t targetEnemy = -1;
+        double bestFireErr = 1.21;
+        if (const TickSlice* fSl = findTickSlice(ft)) {
+          for (std::uint32_t si = fSl->begin; si < fSl->end; ++si) {
+            const auto* other = flatByTick[si];
+            if (other->entity == entity || other->life != 0) continue;
+            if (sf->team != 0 && other->team == sf->team) continue;
+            const double dx = static_cast<double>(other->x - sf->x);
+            const double dy = static_cast<double>(other->y - sf->y);
+            const double dz = static_cast<double>(other->z - sf->z);
+            if (dx * dx + dy * dy + dz * dz < 320.0 * 320.0) continue;
+            const double err = angleBetweenViewAndTarget(sf->pitch, sf->yaw,
+                sf->x, sf->y, sf->z + 64.0, other->x, other->y, other->z + 56.0);
+            if (err <= 1.2 && err < bestFireErr && hasConfirmedHitOn(other->entity, ft)) {
+              bestFireErr = err;
+              targetEnemy = other->entity;
+            }
+          }
+        }
+        if (targetEnemy < 0) continue;
+
         std::size_t idx = static_cast<std::size_t>(sIt - samples.begin());
-        std::int32_t enterTick = -1;
+        std::int32_t enterTick = ft;
         bool wasOutside = false;
         double playerViewSweep = 0.0;
         const DemoMotionTickSample* prevWalk = sf;
-        for (std::size_t k = 0; k < 10 && idx >= k; ++k) {
+        for (std::size_t k = 1; k < 10 && idx >= k; ++k) {
           const auto* sk = samples[idx - k];
           if (ft - sk->tick > 10) break;
-          if (k > 0) {
-            const double dp = static_cast<double>(std::remainderf(prevWalk->pitch - sk->pitch, 360.0f));
-            const double dy = static_cast<double>(AuditContextGuard::normalizeYawDelta(sk->yaw, prevWalk->yaw));
-            playerViewSweep += std::sqrt(dp * dp + dy * dy);
-            prevWalk = sk;
-          }
+          const double dp = static_cast<double>(std::remainderf(prevWalk->pitch - sk->pitch, 360.0f));
+          const double dy = static_cast<double>(AuditContextGuard::normalizeYawDelta(sk->yaw, prevWalk->yaw));
+          playerViewSweep += std::sqrt(dp * dp + dy * dy);
+          prevWalk = sk;
           const TickSlice* tSl = findTickSlice(sk->tick);
           if (!tSl) continue;
           bool inBox = false;
           for (std::uint32_t si = tSl->begin; si < tSl->end; ++si) {
             const auto* other = flatByTick[si];
-            if (other->entity == entity || other->life != 0) continue;
-            if (sk->team != 0 && other->team == sk->team) continue;
+            if (other->entity != targetEnemy || other->life != 0) continue;
             const double err = angleBetweenViewAndTarget(sk->pitch, sk->yaw,
                 sk->x, sk->y, sk->z + 64.0, other->x, other->y, other->z + 56.0);
-            if (err <= 1.6) {
+            if (err <= 1.2) {
               inBox = true;
               break;
             }
           }
           if (inBox) {
             enterTick = sk->tick;
-          } else if (enterTick >= 0) {
+          } else {
             wasOutside = true;
             break;
           }
         }
-        // DET-2: passive triggerbot requires steady crosshair (<2.5deg player mouse motion),
-        // excluding normal active flick shots onto a stationary enemy.
-        if (wasOutside && enterTick >= 0 && (ft - enterTick) <= thresholds.triggerbotMaxDelayTicks
-            && playerViewSweep <= 2.5) {
+        // Passive triggerbot requires steady crosshair (<=1.2deg mouse sweep) and <=2 tick (~30ms) trigger delay.
+        if (wasOutside && (ft - enterTick) <= thresholds.triggerbotMaxDelayTicks
+            && playerViewSweep <= 1.2) {
           trigTicks.push_back(ft);
         }
       }
@@ -1340,19 +1368,45 @@ MotionDetectReport detectMotionAnomalies(const std::vector<DemoTickAuditPacketRo
       const double dyaw = std::fabs(static_cast<double>(AuditContextGuard::normalizeYawDelta(prev->yaw, cur->yaw)));
       const double dyawPerTick = dyaw / static_cast<double>(dt);
 
-      if (dyaw >= 145.0 && (backstabTicks.empty() || cur->tick - backstabTicks.back() > 66)) {
-        const float preYaw = prev->yaw;
-        for (std::size_t j = i + 1; j < samples.size() && j <= i + 6; ++j) {
-          const auto* post = samples[j];
-          if (post->tick - cur->tick > 5) break;
-          if (post->life != 0 || post->observerMode != 0) break;
-          const double returnErr = std::fabs(static_cast<double>(AuditContextGuard::normalizeYawDelta(preYaw, post->yaw)));
-          const double backJump = std::fabs(static_cast<double>(AuditContextGuard::normalizeYawDelta(cur->yaw, post->yaw)));
-          if (returnErr <= 35.0 && backJump >= 120.0) {
-            backstabTicks.push_back(cur->tick);
-            if (dyaw > maxBackstabSnap) maxBackstabSnap = dyaw;
-            if (uid == 0) isHumanEntity(entity, cur->tick, uid);
-            break;
+      if (dyaw >= 145.0 && cur->pitch < 45.0f && !(cur->condEx2 & kCondBlastJumping)
+          && (backstabTicks.empty() || cur->tick - backstabTicks.back() > 66)) {
+        // Real anti-backstab turns specifically toward an enemy within backstab proximity (<=180 HU)
+        // who was behind the player before the snap, ruling out Soldier/Demo rocket-jump 180 flicks.
+        bool enemyBehindSnappedTo = false;
+        if (const TickSlice* tSl = findTickSlice(cur->tick)) {
+          for (std::uint32_t si = tSl->begin; si < tSl->end; ++si) {
+            const auto* other = flatByTick[si];
+            if (other->entity == entity || other->life != 0) continue;
+            if (cur->team != 0 && other->team == cur->team) continue;
+            const double dx = static_cast<double>(other->x - cur->x);
+            const double dy = static_cast<double>(other->y - cur->y);
+            const double dz = static_cast<double>(other->z - cur->z);
+            if (dx * dx + dy * dy + dz * dz > 180.0 * 180.0) continue;
+            const double toEnemyYaw = std::atan2(dy, dx) * kRadToDeg;
+            const double preDiff = std::fabs(static_cast<double>(
+                AuditContextGuard::normalizeYawDelta(prev->yaw, static_cast<float>(toEnemyYaw))));
+            const double curDiff = std::fabs(static_cast<double>(
+                AuditContextGuard::normalizeYawDelta(cur->yaw, static_cast<float>(toEnemyYaw))));
+            if (preDiff >= 105.0 && curDiff <= 35.0) {
+              enemyBehindSnappedTo = true;
+              break;
+            }
+          }
+        }
+        if (enemyBehindSnappedTo) {
+          const float preYaw = prev->yaw;
+          for (std::size_t j = i + 1; j < samples.size() && j <= i + 6; ++j) {
+            const auto* post = samples[j];
+            if (post->tick - cur->tick > 5) break;
+            if (post->life != 0 || post->observerMode != 0) break;
+            const double returnErr = std::fabs(static_cast<double>(AuditContextGuard::normalizeYawDelta(preYaw, post->yaw)));
+            const double backJump = std::fabs(static_cast<double>(AuditContextGuard::normalizeYawDelta(cur->yaw, post->yaw)));
+            if (returnErr <= 35.0 && backJump >= 120.0) {
+              backstabTicks.push_back(cur->tick);
+              if (dyaw > maxBackstabSnap) maxBackstabSnap = dyaw;
+              if (uid == 0) isHumanEntity(entity, cur->tick, uid);
+              break;
+            }
           }
         }
       }
@@ -1622,6 +1676,7 @@ void addPlayerAuditFindings(MotionDetectReport& report, const DemoTickAuditRepor
     }
   }
   for (const DemoMotionRate& sample : census.outOfBoundsPitch) {
+    if (std::fabs(sample.perTick) <= thresholds.oobPitchLimitDeg) continue;
     append(MotionAnomalyKind::OutOfBoundsPitch, sample.entity, sample.tick, sample.perTick,
         92, fmtTag("[Pitch %.1fdeg OOB]", sample.perTick));
   }
