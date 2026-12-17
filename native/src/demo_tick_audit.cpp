@@ -100,13 +100,15 @@ DemoTickAuditCapture::DemoTickAuditCapture(const DemoTickAuditThresholds& thresh
 
 namespace {
 
-constexpr std::uint8_t kAuditClassMaskComputed = 1u << 0;
-constexpr std::uint8_t kAuditClassPlayer = 1u << 1;
-constexpr std::uint8_t kAuditClassViewModel = 1u << 2;
-constexpr std::uint8_t kAuditClassMedigun = 1u << 3;
-constexpr std::uint8_t kAuditClassFlameThrower = 1u << 4;
-constexpr std::uint8_t kAuditClassGrenadeLauncher = 1u << 5;
-constexpr std::uint8_t kAuditClassPlayerExact = 1u << 6;
+constexpr std::uint16_t kAuditClassMaskComputed = 1u << 0;
+constexpr std::uint16_t kAuditClassPlayer = 1u << 1;
+constexpr std::uint16_t kAuditClassViewModel = 1u << 2;
+constexpr std::uint16_t kAuditClassMedigun = 1u << 3;
+constexpr std::uint16_t kAuditClassFlameThrower = 1u << 4;
+constexpr std::uint16_t kAuditClassGrenadeLauncher = 1u << 5;
+constexpr std::uint16_t kAuditClassPlayerExact = 1u << 6;
+constexpr std::uint16_t kAuditClassProjectile = 1u << 7;
+constexpr std::uint16_t kAuditClassTeleporter = 1u << 8;
 
 const char* classNameForClassIdFast(const DemoNetworkSummary& summary, std::int32_t classId) {
   if (classId < 0) return nullptr;
@@ -122,15 +124,15 @@ const char* classNameForClassIdFast(const DemoNetworkSummary& summary, std::int3
 
 }  // namespace
 
-std::uint8_t DemoTickAuditCapture::resolveClassMask(const DemoNetworkSummary& summary, std::int32_t classId) {
+std::uint16_t DemoTickAuditCapture::resolveClassMask(const DemoNetworkSummary& summary, std::int32_t classId) {
   if (classId < 0) return 0;
   const auto index = static_cast<std::size_t>(classId);
   if (index >= classMaskCache_.size()) classMaskCache_.resize(index + 1u, 0);
-  std::uint8_t& cached = classMaskCache_[index];
+  std::uint16_t& cached = classMaskCache_[index];
   if ((cached & kAuditClassMaskComputed) != 0) return cached;
   const char* className = classNameForClassIdFast(summary, classId);
   if (className == nullptr) return 0;
-  std::uint8_t mask = kAuditClassMaskComputed;
+  std::uint16_t mask = kAuditClassMaskComputed;
   if (std::strncmp(className, "CTFPlayer", 9) == 0) {
     mask |= kAuditClassPlayer;
     if (className[9] == '\0') mask |= kAuditClassPlayerExact;
@@ -139,6 +141,13 @@ std::uint8_t DemoTickAuditCapture::resolveClassMask(const DemoNetworkSummary& su
   if (std::strcmp(className, "CWeaponMedigun") == 0) mask |= kAuditClassMedigun;
   else if (std::strcmp(className, "CTFFlameThrower") == 0) mask |= kAuditClassFlameThrower;
   if (std::strstr(className, "GrenadeLauncher") != nullptr) mask |= kAuditClassGrenadeLauncher;
+  if (std::strncmp(className, "CTFProjectile_", 14) == 0
+      || std::strcmp(className, "CTFGrenadePipebombProjectile") == 0
+      || std::strcmp(className, "CTFBall_Ornament") == 0
+      || std::strcmp(className, "CTFStunBall") == 0) {
+    mask |= kAuditClassProjectile;
+  }
+  if (std::strcmp(className, "CObjectTeleporter") == 0) mask |= kAuditClassTeleporter;
   cached = mask;
   return mask;
 }
@@ -291,11 +300,12 @@ void DemoTickAuditCapture::observeFxProperty(const DemoNetworkSummary& summary,
     std::int32_t serverTick, std::int32_t entityIndex, std::int32_t classId,
     const char* propName, const EntityPropertyValue& value) {
   if (propName == nullptr || entityIndex < 0) return;
-  const std::uint8_t classMask = resolveClassMask(summary, classId);
+  const std::uint16_t classMask = resolveClassMask(summary, classId);
   const bool medigun = (classMask & kAuditClassMedigun) != 0;
   const bool flamethrower = (classMask & kAuditClassFlameThrower) != 0;
   const bool player = (classMask & kAuditClassPlayerExact) != 0;
-  if (!medigun && !flamethrower && !player) return;
+  const bool projectile = (classMask & kAuditClassProjectile) != 0;
+  if (!medigun && !flamethrower && !player && !projectile) return;
   if (propName[0] != 'm' && propName[0] != '_') return;
   if (player && std::strcmp(propName, "m_iTeamNum") == 0) {
     const std::int32_t teamVal = static_cast<std::int32_t>(
@@ -309,15 +319,22 @@ void DemoTickAuditCapture::observeFxProperty(const DemoNetworkSummary& summary,
     "m_iItemDefinitionIndex", "m_hOwnerEntity"};
   static const char* const kPlayerProps[] = {"m_nPlayerCond", "m_nPlayerCondEx", "m_nPlayerCondEx2",
     "m_nPlayerCondEx3", "m_nPlayerCondEx4", "_condition_bits"};
-  const char* const* list = medigun ? kMedigunProps : (flamethrower ? kFlameProps : kPlayerProps);
+  static const char* const kProjectileProps[] = {"m_bCritical", "m_iDeflected", "m_iType",
+    "m_iTeamNum", "m_hOwnerEntity", "m_hLauncher", "m_hOriginalLauncher"};
+  const char* const* list = medigun ? kMedigunProps
+    : (flamethrower ? kFlameProps
+      : (projectile ? kProjectileProps : kPlayerProps));
   const std::size_t count = medigun ? sizeof(kMedigunProps) / sizeof(kMedigunProps[0])
-    : (flamethrower ? sizeof(kFlameProps) / sizeof(kFlameProps[0]) : sizeof(kPlayerProps) / sizeof(kPlayerProps[0]));
+    : (flamethrower ? sizeof(kFlameProps) / sizeof(kFlameProps[0])
+      : (projectile ? sizeof(kProjectileProps) / sizeof(kProjectileProps[0])
+        : sizeof(kPlayerProps) / sizeof(kPlayerProps[0])));
   std::size_t which = count;
   for (std::size_t i = 0; i < count; ++i) {
     if (std::strcmp(propName, list[i]) == 0) { which = i; break; }
   }
   if (which == count) return;
-  const std::size_t cacheRow = medigun ? 1u : (flamethrower ? 2u : 0u);
+  const std::size_t cacheRow = medigun ? 1u
+    : (flamethrower ? 2u : (projectile ? 3u : 0u));
   DemoFxCensusProp* cachedProp = fxPropCache_[cacheRow][which];
   if (cachedProp == nullptr) {
     const char* className = classNameForClassId(summary, classId);
@@ -477,8 +494,29 @@ void DemoTickAuditCapture::observeTempEvent(const DemoNetworkSummary& summary,
     animEventValid_ = true;
   }
   const char* className = classNameForClassId(summary, classId);
-  if (!thresholds_.playerEnabled || className == nullptr
-      || std::strcmp(className, "CTEPlayerAnimEvent") != 0) {
+  if (className == nullptr) return;
+  if (motionCensusEnabled_ && std::strcmp(className, "CTEFireBullets") == 0
+      && motionCensus_.fireBullets.size() < 32768u) {
+    const EntityPropertyValue* fbPlayer = findLeaf(eventState, "m_iPlayer");
+    if (fbPlayer != nullptr && fbPlayer->intValue >= 0 && fbPlayer->intValue < 2048) {
+      DemoFireBulletSample fb;
+      fb.tick = packetServerTick_;
+      fb.playerEntity = static_cast<std::int32_t>(fbPlayer->intValue) + 1;
+      if (const EntityPropertyValue* orig = findLeaf(eventState, "m_vecOrigin")) {
+        fb.originX = static_cast<float>(orig->x);
+        fb.originY = static_cast<float>(orig->y);
+        fb.originZ = static_cast<float>(orig->z);
+      }
+      if (const EntityPropertyValue* ang0 = findLeaf(eventState, "m_vecAngles[0]")) {
+        fb.anglePitch = static_cast<float>(ang0->x);
+      }
+      if (const EntityPropertyValue* ang1 = findLeaf(eventState, "m_vecAngles[1]")) {
+        fb.angleYaw = static_cast<float>(ang1->x);
+      }
+      motionCensus_.fireBullets.push_back(fb);
+    }
+  }
+  if (!thresholds_.playerEnabled || std::strcmp(className, "CTEPlayerAnimEvent") != 0) {
     return;
   }
   if (!animEventValid_ || animEvent_ != 0) return;
@@ -745,8 +783,7 @@ std::int32_t motionDtBucket(std::int32_t dt) {
 
 // The smaller of the two ways round, so 359 -> 1 reads as 2 degrees.
 double wrapDegrees(double delta) {
-  const double folded = std::fmod(std::fabs(delta), 360.0);
-  return folded > 180.0 ? 360.0 - folded : folded;
+  return std::fabs(static_cast<double>(std::remainderf(static_cast<float>(delta), 360.0f)));
 }
 
 void keepTopMotion(std::vector<DemoMotionSample>& list, const DemoMotionSample& sample) {
@@ -765,7 +802,48 @@ void DemoTickAuditCapture::observeMotionProperty(const DemoNetworkSummary& summa
     std::int32_t serverTick, std::int32_t entityIndex, std::int32_t classId,
     const char* propName, const EntityPropertyValue& value) {
   if (propName == nullptr || entityIndex < 0 || entityIndex >= 2048) return;
-  if ((resolveClassMask(summary, classId) & kAuditClassPlayer) == 0) return;
+  const std::uint16_t classMask = resolveClassMask(summary, classId);
+  if ((classMask & kAuditClassTeleporter) != 0) {
+    if (propName[0] != 'm') return;
+    auto& tp = teleporterStates_[entityIndex];
+    if (!tp.active) {
+      tp.active = true;
+      tp.firstTick = serverTick;
+    }
+    tp.lastTick = serverTick;
+    if (std::strcmp(propName, "m_vecOrigin") == 0) {
+      tp.x = static_cast<float>(value.x);
+      tp.y = static_cast<float>(value.y);
+      tp.hasPos = true;
+    } else if (std::strcmp(propName, "m_vecOrigin[2]") == 0) {
+      tp.z = static_cast<float>(value.x);
+      tp.hasPos = true;
+    } else if (std::strcmp(propName, "m_iTeamNum") == 0) {
+      tp.team = static_cast<std::int32_t>(value.intValue);
+    } else if (std::strcmp(propName, "m_iObjectMode") == 0) {
+      tp.objectMode = static_cast<std::int32_t>(value.intValue);
+    }
+    if (tp.objectMode == 1 && tp.hasPos && motionCensus_.teleporterExits.size() < 4096u) {
+      bool updated = false;
+      for (auto& existing : motionCensus_.teleporterExits) {
+        if (existing.entity == entityIndex) {
+          existing.team = tp.team;
+          existing.lastTick = serverTick;
+          existing.x = tp.x;
+          existing.y = tp.y;
+          existing.z = tp.z;
+          updated = true;
+          break;
+        }
+      }
+      if (!updated) {
+        motionCensus_.teleporterExits.push_back(
+            {entityIndex, tp.team, tp.firstTick, serverTick, tp.x, tp.y, tp.z});
+      }
+    }
+    return;
+  }
+  if ((classMask & kAuditClassPlayer) == 0) return;
   if (propName[0] != 'm' && propName[0] != '_') return;
   // Leaf names: the Local- and NonLocal-exclusive tables both carry m_vecOrigin and
   // m_angEyeAngles, and the hook passes the leaf. A write always carries the value
@@ -774,14 +852,23 @@ void DemoTickAuditCapture::observeMotionProperty(const DemoNetworkSummary& summa
   const bool z = !xy && std::strcmp(propName, "m_vecOrigin[2]") == 0;
   const bool pitch = !xy && !z && std::strcmp(propName, "m_angEyeAngles[0]") == 0;
   const bool yaw = !xy && !z && !pitch && std::strcmp(propName, "m_angEyeAngles[1]") == 0;
-  const bool life = !xy && !z && !pitch && !yaw && std::strcmp(propName, "m_lifeState") == 0;
-  const bool team = !xy && !z && !pitch && !yaw && !life && std::strcmp(propName, "m_iTeamNum") == 0;
-  const bool playerClass = !xy && !z && !pitch && !yaw && !life && !team && std::strcmp(propName, "m_iClass") == 0;
-  const bool cond = !xy && !z && !pitch && !yaw && !life && !team && !playerClass && std::strcmp(propName, "m_nPlayerCond") == 0;
-  const bool condBits = !xy && !z && !pitch && !yaw && !life && !team && !playerClass && !cond && std::strcmp(propName, "_condition_bits") == 0;
-  const bool condEx2 = !xy && !z && !pitch && !yaw && !life && !team && !playerClass && !cond && !condBits && std::strcmp(propName, "m_nPlayerCondEx2") == 0;
-  const bool condEx3 = !xy && !z && !pitch && !yaw && !life && !team && !playerClass && !cond && !condBits && !condEx2 && std::strcmp(propName, "m_nPlayerCondEx3") == 0;
-  if (!xy && !z && !pitch && !yaw && !life && !team && !playerClass
+  const bool roll = !xy && !z && !pitch && !yaw && std::strcmp(propName, "m_angEyeAngles[2]") == 0;
+  const bool velVec = !xy && !z && !pitch && !yaw && !roll && std::strcmp(propName, "m_vecVelocity") == 0;
+  const bool vel0 = !velVec && std::strcmp(propName, "m_vecVelocity[0]") == 0;
+  const bool vel1 = !velVec && std::strcmp(propName, "m_vecVelocity[1]") == 0;
+  const bool vel2 = !velVec && std::strcmp(propName, "m_vecVelocity[2]") == 0;
+  const bool flagsProp = std::strcmp(propName, "m_fFlags") == 0;
+  const bool obsMode = std::strcmp(propName, "m_iObserverMode") == 0;
+  const bool obsTarget = std::strcmp(propName, "m_hObserverTarget") == 0;
+  const bool life = std::strcmp(propName, "m_lifeState") == 0;
+  const bool team = std::strcmp(propName, "m_iTeamNum") == 0;
+  const bool playerClass = std::strcmp(propName, "m_iClass") == 0;
+  const bool cond = std::strcmp(propName, "m_nPlayerCond") == 0;
+  const bool condBits = std::strcmp(propName, "_condition_bits") == 0;
+  const bool condEx2 = std::strcmp(propName, "m_nPlayerCondEx2") == 0;
+  const bool condEx3 = std::strcmp(propName, "m_nPlayerCondEx3") == 0;
+  if (!xy && !z && !pitch && !yaw && !roll && !velVec && !vel0 && !vel1 && !vel2
+      && !flagsProp && !obsMode && !obsTarget && !life && !team && !playerClass
       && !cond && !condBits && !condEx2 && !condEx3) return;
   // A4: every accepted write is presence, including the ones that carry no motion (a
   // life, team or class change still means the recording had this player at this tick).
@@ -796,6 +883,25 @@ void DemoTickAuditCapture::observeMotionProperty(const DemoNetworkSummary& summa
   if (condEx2 || condEx3) {
     auto& word = condEx2 ? state.condEx2 : state.condEx3;
     word = static_cast<std::uint32_t>(value.intValue);
+    return;
+  }
+  if (flagsProp) {
+    state.flags = static_cast<std::uint32_t>(value.intValue);
+    return;
+  }
+  if (obsMode) {
+    const std::int32_t nextMode = static_cast<std::int32_t>(value.intValue);
+    if (nextMode != state.observerMode && motionCensus_.pvsReentries.size() < 16384u) {
+      motionCensus_.pvsReentries.push_back({serverTick, entityIndex});
+    }
+    state.observerMode = nextMode;
+    return;
+  }
+  if (obsTarget) {
+    if (value.intValue != state.observerTarget && motionCensus_.pvsReentries.size() < 16384u) {
+      motionCensus_.pvsReentries.push_back({serverTick, entityIndex});
+    }
+    state.observerTarget = value.intValue;
     return;
   }
   if (life) {
@@ -855,9 +961,22 @@ void DemoTickAuditCapture::observeMotionProperty(const DemoNetworkSummary& summa
     state.ppitch = value.x;
     state.pendAng = true;
     state.pendPitch = true;
-  } else {
+  } else if (yaw) {
     state.pyaw = value.x;
     state.pendAng = true;
+  } else if (roll) {
+    state.proll = value.x;
+    state.pendRoll = true;
+  } else if (velVec) {
+    state.pvx = value.x;
+    state.pvy = value.y;
+    state.pvz = value.z;
+  } else if (vel0) {
+    state.pvx = value.x;
+  } else if (vel1) {
+    state.pvy = value.x;
+  } else if (vel2) {
+    state.pvz = value.x;
   }
 }
 
@@ -892,12 +1011,17 @@ void DemoTickAuditCapture::notePlayerWrite(std::int32_t entity, std::int32_t tic
 void DemoTickAuditCapture::resetMotionEntity(std::int32_t entity) {
   if (motionCensusEnabled_ && entity >= 0 && static_cast<std::size_t>(entity) < motionStates_.size()) {
     auto& state = motionStates_[static_cast<std::size_t>(entity)];
+    const std::int32_t reentryTick = state.pendingTick >= 0 ? state.pendingTick : packetServerTick_;
+    if (reentryTick >= 0 && motionCensus_.pvsReentries.size() < 16384u) {
+      motionCensus_.pvsReentries.push_back({reentryTick, entity});
+    }
     state.active = false;
     state.havePos = false;
     state.haveAng = false;
     state.pendPos = false;
     state.pendAng = false;
     state.pendPitch = false;
+    state.pendRoll = false;
     if (state.pendingTick >= 0) state.teleTick = state.pendingTick;
   }
 }
@@ -918,7 +1042,7 @@ void DemoTickAuditCapture::settleMotion() {
       if (command_ == 2 && state.haveLife && state.life == 0
           && static_cast<std::int64_t>(tick) - safeSince > motionCensus_.guardTicks
           && !(state.condEx2 & kart) && !(state.condEx3 & grappling)
-          && pitch > 89.999 && motionCensus_.outOfBoundsPitch.size() < kMaxLifeEdges) {
+          && std::fabs(pitch) > 89.01 && motionCensus_.outOfBoundsPitch.size() < kMaxLifeEdges) {
         motionCensus_.outOfBoundsPitch.push_back({static_cast<float>(pitch), entity, tick});
       }
     }
@@ -947,6 +1071,36 @@ void DemoTickAuditCapture::settleMotion() {
       state.haveAng = true;
       state.pitch = state.ppitch;
       state.yaw = state.pyaw;
+    }
+    if (state.pendRoll) {
+      state.pendRoll = false;
+      state.roll = state.proll;
+    }
+    state.vx = state.pvx;
+    state.vy = state.pvy;
+    state.vz = state.pvz;
+    if (command_ == 2 && state.havePos && state.haveAng
+        && motionCensus_.playerSamples.size() < 524288u) {
+      DemoMotionTickSample sample;
+      sample.tick = tick;
+      sample.entity = entity;
+      sample.x = static_cast<float>(state.x);
+      sample.y = static_cast<float>(state.y);
+      sample.z = static_cast<float>(state.z);
+      sample.vx = static_cast<float>(state.vx);
+      sample.vy = static_cast<float>(state.vy);
+      sample.vz = static_cast<float>(state.vz);
+      sample.pitch = static_cast<float>(state.pitch);
+      sample.yaw = static_cast<float>(state.yaw);
+      sample.roll = static_cast<float>(state.roll);
+      sample.team = static_cast<std::int32_t>(state.team);
+      sample.playerClass = static_cast<std::int32_t>(state.playerClass);
+      sample.flags = state.flags;
+      sample.cond = state.cond | state.condBits;
+      sample.condEx2 = state.condEx2;
+      sample.life = static_cast<std::int32_t>(state.life);
+      sample.observerMode = state.observerMode;
+      motionCensus_.playerSamples.push_back(sample);
     }
   }
   motionTouched_.clear();

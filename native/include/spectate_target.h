@@ -155,6 +155,9 @@ public:
   // prints so a gate cuts fields out of either.
   std::string traceFields() const;
 
+  void setHoldDeadTarget(bool hold) { holdDeadTarget_ = hold; }
+  bool holdDeadTarget() const { return holdDeadTarget_; }
+
 private:
   void adopt(std::int32_t entityIndex, SpectateSource source);
   void startHandover(double nowSeconds, std::int32_t entityIndex);
@@ -181,6 +184,7 @@ private:
   bool focusValid_ = false;
 
   bool targetDeadRecorded_ = false;
+  bool holdDeadTarget_ = false;
   std::vector<std::int32_t> deadIndices_;
 
   std::int32_t lastServerTick_ = -1;

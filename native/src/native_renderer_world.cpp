@@ -959,6 +959,12 @@ bool Renderer::uploadWorldGeometry(const BspMap& map, const std::vector<WorldTex
         a.blend = triangle.aAlpha; b.blend = triangle.bAlpha; c.blend = triangle.cAlpha;
         const float modulate = modulatedMaterials.count(triangle.material) ? 1.0f : 0.0f;
         a.blendModulate = b.blendModulate = c.blendModulate = modulate;
+      } else {
+        // T6.6: when $basetexture2 is missing or disabled, force single-layer
+        // sentinel (-1) and disable modulate so the shader never samples an
+        // unpopulated blend atlas slot as black.
+        a.blend = b.blend = c.blend = -1.0f;
+        a.blendModulate = b.blendModulate = c.blendModulate = 0.0f;
       }
       // T12: counted off the *vertex*, not off the triangle. The first version of
       // this loop read `triangle.aAlpha` here, so a mutation that forced the
@@ -1082,11 +1088,13 @@ bool Renderer::uploadWorldGeometry(const BspMap& map, const std::vector<WorldTex
           detailVertexMaterials.insert(triangle.material);
         }
       }
-      // T96: the value is now the SUB-batch index, not the atlas batch: the
-      // index buffer and the pvs regrouping both key on this, and the blend
-      // state is a property of the draw call.
+      // T96 / T6.5: the value encodes (atlas batch * 3 + subMode), where
+      // subMode is 0 = opaque, 1 = translucent, 2 = $decal.
+      const int alphaMode = textures[tile->second].decal
+        ? 2 : (textures[tile->second].translucent ? 1 : 0);
+      const int subMode = alphaMode * 2 + (textures[tile->second].noCull ? 1 : 0);
       worldTriangleBatch_[uploadedTriangle] = static_cast<std::int16_t>(
-        static_cast<int>(t.batch) * 2 + (textures[tile->second].translucent ? 1 : 0));
+        static_cast<int>(t.batch) * 6 + subMode);
     } else {
       const std::uint32_t hash = static_cast<std::uint32_t>(std::hash<std::string>{}(triangle.material));
       const float shade = 0.78f + static_cast<float>(hash % 23) / 100.0f;
@@ -1161,7 +1169,11 @@ bool Renderer::uploadWorldGeometry(const BspMap& map, const std::vector<WorldTex
       sky3dVertices.push_back(a);
       sky3dVertices.push_back(b);
       sky3dVertices.push_back(c);
-      sky3dBatchForTriangle.push_back(static_cast<int>(worldTriangleBatch_[uploadedTriangle]));
+      const int encoded = static_cast<int>(worldTriangleBatch_[uploadedTriangle]);
+      const int subBatch = encoded >= 0
+        ? (encoded % 6) * static_cast<int>(plan.batches.size()) + (encoded / 6)
+        : -1;
+      sky3dBatchForTriangle.push_back(subBatch);
     }
     ++uploadedTriangle;
   }
@@ -1318,9 +1330,9 @@ bool Renderer::uploadWorldGeometry(const BspMap& map, const std::vector<WorldTex
   // draws with no clip at all, which is why it is built here rather than in
   // setWorldVisDrawList.
   {
-    // T96: two sub-batches per atlas batch -- opaque (mode 0) and blended
-    // (mode 1). The texture is the same atlas; only the device state differs.
-    std::vector<std::vector<std::uint32_t>> perBatch(plan.batches.size() * 2u);
+    // T96 / T6.5: three sub-batches per atlas batch -- opaque (mode 0),
+    // blended (mode 1), and decal (mode 2).
+    std::vector<std::vector<std::uint32_t>> perBatch(plan.batches.size() * 6u);
     for (std::size_t triangle = 0; triangle < worldTriangleBatch_.size(); ++triangle) {
       // N05 step 2: one triangle, nothing else. This is the default index path --
       // the filter in setWorldVisDrawList only covers the pvs-clipped one, and
@@ -1343,12 +1355,15 @@ bool Renderer::uploadWorldGeometry(const BspMap& map, const std::vector<WorldTex
     // every blended range is drawn after every opaque one. Per-triangle
     // back-to-front sorting is NOT done here (the pass has no per-triangle sort)
     // and that limit is stated in docs/T96-ALPHA-PLAN.md.
-    for (int alphaMode = 0; alphaMode < 2; ++alphaMode) {
+    for (int subMode = 0; subMode < 6; ++subMode) {
+      const int alphaMode = subMode / 2;
+      const bool noCull = (subMode % 2) != 0;
       for (std::size_t batch = 0; batch < plan.batches.size(); ++batch) {
-        const std::size_t sub = batch * 2u + static_cast<std::size_t>(alphaMode);
+        const std::size_t sub = batch * 6u + static_cast<std::size_t>(subMode);
         if (sub >= perBatch.size()) continue;
         WorldDrawBatch draw;
         draw.alphaMode = alphaMode;
+        draw.noCull = noCull;
         draw.tiles = plan.batches[batch].tiles;
         draw.firstIndex = static_cast<UINT>(grouped.size());
         draw.indexCount = static_cast<UINT>(perBatch[sub].size());
@@ -1378,7 +1393,7 @@ bool Renderer::uploadWorldGeometry(const BspMap& map, const std::vector<WorldTex
         // --world-albedo frame collapsed to a single colour, 88,88,88).
         // The draw loop skips a zero-length range anyway.
         worldDrawBatches_.push_back(draw);
-        if (alphaMode == 1 && draw.indexCount > 0) ++worldBlendedBatchCount_;
+        if ((alphaMode == 1 || alphaMode == 2) && draw.indexCount > 0) ++worldBlendedBatchCount_;
         if (!perBatch[sub].empty()) {
           grouped.insert(grouped.end(), perBatch[sub].begin(), perBatch[sub].end());
         }
@@ -1700,9 +1715,9 @@ bool Renderer::setWorldVisDrawList(const WorldVisClipReading& reading,
     worldVisDrawnTriangles_ = worldVertexCount_ / 3u;
     return true;
   }
-  // The draw table stores all opaque entries before all blended entries.
+  // The draw table stores opaque, blended, then decal entries.
   const std::size_t entryCount = worldDrawBatches_.size();
-  const std::size_t atlasBatches = entryCount / 2u;
+  const std::size_t atlasBatches = entryCount / 6u;
   const auto entryFor = [&](std::size_t triangle) -> std::size_t {
     if (worldIsolatedTriangle_ >= 0 && triangle != static_cast<std::size_t>(worldIsolatedTriangle_)) {
       return entryCount;
@@ -1710,7 +1725,7 @@ bool Renderer::setWorldVisDrawList(const WorldVisClipReading& reading,
     const int sub = triangle < worldTriangleBatch_.size() ? worldTriangleBatch_[triangle] : 0;
     if (sub < 0) return entryCount;
     const auto at = static_cast<std::size_t>(sub);
-    return (at % 2u) * atlasBatches + at / 2u;
+    return (at % 6u) * atlasBatches + at / 6u;
   };
   std::vector<UINT> cursors(entryCount);
   worldTriangleDrawn_.assign(worldTriangleBatch_.size(), 0);

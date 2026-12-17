@@ -326,6 +326,127 @@ bool Renderer::draw(float clearRed, float clearGreen, float clearBlue, const REC
   return drawn;
 }
 
+bool Renderer::drawPopout(float clearRed, float clearGreen, float clearBlue) {
+  if (!context_ || !popoutSwapChain_ || !popoutTarget_ || !popoutDepthStencilView_
+      || popoutWidth_ < 2u || popoutHeight_ < 2u) {
+    return false;
+  }
+  struct PopoutStateGuard {
+    Renderer& r;
+    Microsoft::WRL::ComPtr<IDXGISwapChain> savedSwapChain;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> savedTarget;
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilView> savedDsv;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> savedMsaa;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> savedResolvedTarget;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> savedResolveDest;
+    UINT savedWidth = 0;
+    UINT savedHeight = 0;
+    PrePresentHook savedPrePresentHook = nullptr;
+    void* savedPrePresentUser = nullptr;
+    std::wstring savedCapturePath;
+    std::wstring savedCaptureDepthPath;
+    bool savedHudEnabled = false;
+    bool savedSniperZoomed = false;
+    std::optional<bool> savedMapOverviewBlurOpen;
+    bool savedVsync = false;
+    DirectX::XMFLOAT4X4 savedFrameView{};
+    float savedFrameEye[3] = {};
+    float savedFrameForward[3] = {};
+    float savedFrameUp[3] = {};
+    float savedFrameRight[3] = {};
+    decltype(Renderer::paneBoundary_) savedPaneBoundary{};
+    std::vector<HudPrimitive> savedProjectedSceneText;
+    std::uint32_t savedPaneCountThisDraw = 1u;
+    std::uint32_t savedPaneIndexThisDraw = 0u;
+    explicit PopoutStateGuard(Renderer& renderer) : r(renderer) {
+      savedSwapChain = r.swapChain_;
+      savedTarget = r.target_;
+      savedDsv = r.depthStencilView_;
+      savedMsaa = r.multisampleScene_;
+      savedResolvedTarget = r.resolvedTarget_;
+      savedResolveDest = r.resolveDestination_;
+      savedWidth = r.width_;
+      savedHeight = r.height_;
+      savedPrePresentHook = r.prePresentHook_;
+      savedPrePresentUser = r.prePresentUser_;
+      savedCapturePath = r.capturePath_;
+      savedCaptureDepthPath = r.captureDepthPath_;
+      savedHudEnabled = r.hudEnabled_;
+      savedSniperZoomed = r.sniperZoomed_;
+      savedMapOverviewBlurOpen = r.mapOverviewBlurOpen_;
+      savedVsync = r.settings_.vsync;
+      savedFrameView = r.frameView_;
+      for (int i = 0; i < 3; ++i) {
+        savedFrameEye[i] = r.frameEye_[i];
+        savedFrameForward[i] = r.frameForward_[i];
+        savedFrameUp[i] = r.frameUp_[i];
+        savedFrameRight[i] = r.frameRight_[i];
+      }
+      savedPaneBoundary = r.paneBoundary_;
+      savedProjectedSceneText = std::move(r.projectedSceneText_);
+      savedPaneCountThisDraw = r.paneCountThisDraw_;
+      savedPaneIndexThisDraw = r.paneIndexThisDraw_;
+
+      r.swapChain_ = r.popoutSwapChain_;
+      r.target_ = r.popoutTarget_;
+      r.depthStencilView_ = r.popoutDepthStencilView_;
+      r.multisampleScene_.Reset();
+      r.resolvedTarget_.Reset();
+      r.resolveDestination_.Reset();
+      r.width_ = r.popoutWidth_;
+      r.height_ = r.popoutHeight_;
+      r.prePresentHook_ = nullptr;
+      r.prePresentUser_ = nullptr;
+      r.capturePath_.clear();
+      r.captureDepthPath_.clear();
+      r.hudEnabled_ = false;
+      r.sniperZoomed_ = false;
+      r.mapOverviewBlurOpen_.reset();
+      r.settings_.vsync = false;
+      r.projectedSceneText_.clear();
+      r.paneCountThisDraw_ = kPaneMaxPanes;
+      r.paneIndexThisDraw_ = 1u;
+    }
+    ~PopoutStateGuard() {
+      if (r.context_) r.context_->OMSetRenderTargets(0, nullptr, nullptr);
+      r.swapChain_ = savedSwapChain;
+      r.target_ = savedTarget;
+      r.depthStencilView_ = savedDsv;
+      r.multisampleScene_ = savedMsaa;
+      r.resolvedTarget_ = savedResolvedTarget;
+      r.resolveDestination_ = savedResolveDest;
+      r.width_ = savedWidth;
+      r.height_ = savedHeight;
+      r.prePresentHook_ = savedPrePresentHook;
+      r.prePresentUser_ = savedPrePresentUser;
+      r.capturePath_ = savedCapturePath;
+      r.captureDepthPath_ = savedCaptureDepthPath;
+      r.hudEnabled_ = savedHudEnabled;
+      r.sniperZoomed_ = savedSniperZoomed;
+      r.mapOverviewBlurOpen_ = savedMapOverviewBlurOpen;
+      r.settings_.vsync = savedVsync;
+      r.frameView_ = savedFrameView;
+      for (int i = 0; i < 3; ++i) {
+        r.frameEye_[i] = savedFrameEye[i];
+        r.frameForward_[i] = savedFrameForward[i];
+        r.frameUp_[i] = savedFrameUp[i];
+        r.frameRight_[i] = savedFrameRight[i];
+      }
+      r.paneBoundary_ = savedPaneBoundary;
+      r.projectedSceneText_ = std::move(savedProjectedSceneText);
+      r.paneCountThisDraw_ = savedPaneCountThisDraw;
+      r.paneIndexThisDraw_ = savedPaneIndexThisDraw;
+    }
+  };
+
+  PopoutStateGuard guard(*this);
+  const float colour[4] = { clearRed, clearGreen, clearBlue, 1.0f };
+  context_->OMSetRenderTargets(1, target_.GetAddressOf(), depthStencilView_.Get());
+  context_->ClearRenderTargetView(target_.Get(), colour);
+  const RECT popoutRect{0, 0, static_cast<LONG>(width_), static_cast<LONG>(height_)};
+  return drawPaneInternal(clearRed, clearGreen, clearBlue, 1u, kPaneMaxPanes, &popoutRect);
+}
+
 // U4 step 2b: two panes, one surface, one clock. The panes are composed by
 // running the same draw body twice with disjoint viewports; the demo playback
 // clock is shared by design (see docs/U4-PANE-OWNERSHIP-2026-11-16.md), so this
@@ -847,7 +968,8 @@ bool Renderer::drawPaneInternal(float clearRed, float clearGreen, float clearBlu
       auto* skyConstantsBuffer = worldSky3dConstants_.Get();
       // Sky brushes and props share the reserved depth band at the far plane.
       context_->RSSetViewports(1, &skyViewport);
-      context_->RSSetState(worldSkyRasterizerState_.Get());
+      context_->RSSetState(worldBackfaceCull_ ? rasterizerState_.Get()
+                                              : worldNoCullRasterizerState_.Get());
       context_->OMSetDepthStencilState(depthStencilState_.Get(), 0);
       noteDepthState("sky3d:write-all");
       context_->IASetInputLayout(worldInputLayout_.Get());
@@ -952,7 +1074,14 @@ bool Renderer::drawPaneInternal(float clearRed, float clearGreen, float clearBlu
       target = XMVectorSet(paneCamera.demoEye[0] + normalizedForwardX,
         paneCamera.demoEye[1] + normalizedForwardY,
         paneCamera.demoEye[2] + normalizedForwardZ, 1.0f);
-      if (std::fabs(forward[2]) > 0.95f) up = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+      // Continuous Source Engine AngleVectors up vector: avoids the 71.8-deg pitch
+      // singularity snap when looking straight down (e.g. Soldier rocket jumps) in 1P/3P.
+      constexpr float kDegToRad = 0.01745329251994329577f;
+      const float pRad = paneCamera.demoPitchDeg * kDegToRad;
+      const float yRad = paneCamera.demoYawDeg * kDegToRad;
+      const float sinP = std::sin(pRad);
+      const float cosP = std::cos(pRad);
+      up = XMVectorSet(sinP * std::cos(yRad), sinP * std::sin(yRad), cosP, 0.0f);
     } else {
       const float horizontal = std::cos(paneCamera.orbitPitch) * paneCamera.orbitDistance;
       eye = XMVectorSet(
@@ -1656,12 +1785,15 @@ bool Renderer::drawPaneInternal(float clearRed, float clearGreen, float clearBlu
       XMMATRIX sky3dMvp = XMMatrixTranslation(eyeBox.x - eyeSky[0], eyeBox.y - eyeSky[1],
         eyeBox.z - eyeSky[2]) * mvp;
       XMStoreFloat4x4(&sky3dConstants.mvp, sky3dMvp);
-      // Keep the sky at the back of its reserved range while preserving more
-      // depth precision between nearby sky faces than the former 1/16384 band.
-      constexpr float skyDepthSpan = 1.0f / 64.0f;
-      for (int row = 0; row < 4; ++row) {
-        sky3dConstants.mvp.m[row][2] = sky3dConstants.mvp.m[row][2] * skyDepthSpan
-          + sky3dConstants.mvp.m[row][3] * (1.0f - skyDepthSpan);
+      // T6.9: skyViewport [0.875, 1.0] already separates 3D skybox depth from
+      // foreground world [0.0, 0.875]; keep full [0, 1] NDC depth precision
+      // inside skyViewport when reserveSkyDepth is active.
+      if (!reserveSkyDepth) {
+        constexpr float skyDepthSpan = 1.0f / 64.0f;
+        for (int row = 0; row < 4; ++row) {
+          sky3dConstants.mvp.m[row][2] = sky3dConstants.mvp.m[row][2] * skyDepthSpan
+            + sky3dConstants.mvp.m[row][3] * (1.0f - skyDepthSpan);
+        }
       }
       sky3dConstantsValid = true;
       // The shaded values: no sun path and no diffuse term (w = 0 makes lighting
@@ -1863,26 +1995,42 @@ bool Renderer::drawPaneInternal(float clearRed, float clearGreen, float clearBlu
     if (batchesIndexed) {
       context_->IASetIndexBuffer(worldIndexBuffer_.Get(), DXGI_FORMAT_R32_UINT, 0);
       bool blendedStateSet = false;
+      bool decalStateSet = false;
       int worldBatchOrdinal = 0;
       for (const auto& batch : worldDrawBatches_) {
         if (batch.indexCount == 0) continue;
-        // T96: the blended sub-batch is the only one that changes device state.
-        // SrcAlpha/InvSrcAlpha with depth writes off, exactly what the viewmodel
-        // pass does for its own `$translucent` ranges
-        // (native_renderer_viewmodel.cpp:701). The opaque sub-batch explicitly
-        // clears blending so a state left by an earlier pass cannot composite
-        // the map.
-        if (batch.alphaMode == 1) {
+        // T96 / T6.5: the blended and decal sub-batches switch device state.
+        // Decals ($decal 1) draw after opaque and blended batches with a depth
+        // bias and depth writes disabled so coplanar wall signs never z-fight.
+        if (batch.alphaMode == 2) {
+          flushSkyPasses();
+          context_->OMSetBlendState(worldAlphaBlendState_.Get(), nullptr, 0xffffffffu);
+          if (worldDecalDepthStencilState_) {
+            context_->OMSetDepthStencilState(worldDecalDepthStencilState_.Get(), 0);
+            noteDepthState("world-decal:bias-nowrite");
+          } else {
+            context_->OMSetDepthStencilState(worldBlendedDepthStencilState_.Get(), 0);
+          }
+          if (worldDecalRasterizerState_) {
+            context_->RSSetState(worldDecalRasterizerState_.Get());
+          }
+          decalStateSet = true;
+          blendedStateSet = true;
+        } else if (batch.alphaMode == 1) {
           // W-1 perf A/B: every opaque batch has written depth and the blended
           // ones are about to composite over it -- the sky belongs between
           // them, or a translucent surface would be over-painted by it.
           flushSkyPasses();
           context_->OMSetBlendState(worldAlphaBlendState_.Get(), nullptr, 0xffffffffu);
           context_->OMSetDepthStencilState(worldBlendedDepthStencilState_.Get(), 0);
+          context_->RSSetState((batch.noCull || !worldBackfaceCull_)
+            ? worldNoCullRasterizerState_.Get() : rasterizerState_.Get());
           noteDepthState("world-blended:write-off");
           blendedStateSet = true;
         } else {
           context_->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
+          context_->RSSetState((batch.noCull || !worldBackfaceCull_)
+            ? worldNoCullRasterizerState_.Get() : rasterizerState_.Get());
         }
         ID3D11ShaderResourceView* albedoView = batch.albedoView;
         bindSlot0(albedoView, "world-batch");
@@ -2008,6 +2156,8 @@ bool Renderer::drawPaneInternal(float clearRed, float clearGreen, float clearBlu
       // OMSetBlendState is device state, not a per-draw argument.
       context_->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
       if (blendedStateSet) context_->OMSetDepthStencilState(depthStencilState_.Get(), 0);
+      context_->RSSetState(worldBackfaceCull_ ? rasterizerState_.Get()
+                                              : worldNoCullRasterizerState_.Get());
       drawDynamicBrushPass();
       worldVisDrewIndexed_ = !worldDiagnosticIsolation_ && worldVisClipApplied_;
     capturePassDepth("30-world-done");
@@ -2423,7 +2573,12 @@ bool Renderer::drawPaneInternal(float clearRed, float clearGreen, float clearBlu
     }
     }
     if (skyPropRanges > 0 && std::getenv("TF2_NATIVE_TRACE")) {
-      std::printf("sky3d: staticPropDrawRanges=%u pane=%u\n", skyPropRanges, paneIndex);
+      static UINT lastLoggedSkyPropRanges[2] = {0u, 0u};
+      const std::size_t slot = paneIndex < 2u ? paneIndex : 0u;
+      if (lastLoggedSkyPropRanges[slot] != skyPropRanges) {
+        lastLoggedSkyPropRanges[slot] = skyPropRanges;
+        std::printf("sky3d: staticPropDrawRanges=%u pane=%u\n", skyPropRanges, paneIndex);
+      }
     }
     context_->IASetIndexBuffer(nullptr, DXGI_FORMAT_R32_UINT, 0);
     context_->RSSetState(rasterizerState_.Get());
@@ -2822,30 +2977,34 @@ bool Renderer::drawPaneInternal(float clearRed, float clearGreen, float clearBlu
   // which is how "off" keeps the frame byte-identical to a build without this.
   if (!worldDiagnosticIsolation_ && settings_.projectileTrajectory
       && projectileTrackVertexBuffer_ && projectileTrackVertexCount_ > 0
-      && frameConstantsValid && overlayLineVertexShader_ && overlayPixelShader_
-      && overlayLineInputLayout_ && overlayConstants_ && overlayDepthTestedState_) {
+      && frameConstantsValid && trajectoryRibbonVertexShader_ && trajectoryRibbonPixelShader_
+      && trajectoryRibbonInputLayout_ && overlayConstants_ && overlayDepthTestedState_) {
     struct {
       DirectX::XMFLOAT4X4 mvp;
       DirectX::XMFLOAT4 cameraPositionAndExpand;
       DirectX::XMFLOAT4 mode;
     } constants{};
     constants.mvp = frameConstants.mvp;
+    const float invW = paneWidth > 0u ? 2.0f / static_cast<float>(paneWidth) : 0.002f;
+    const float invH = paneHeight > 0u ? 2.0f / static_cast<float>(paneHeight) : 0.002f;
+    constants.cameraPositionAndExpand = DirectX::XMFLOAT4(invW, invH, 0.0f, 0.0f);
     context_->UpdateSubresource(overlayConstants_.Get(), 0, nullptr, &constants, 0, 0);
-    const UINT trackStride = sizeof(WorldVertex), trackOffset = 0;
+    const UINT trackStride = sizeof(TrajectoryRibbonVertex), trackOffset = 0;
     auto* trackBuffer = projectileTrackVertexBuffer_.Get();
-    context_->IASetInputLayout(overlayLineInputLayout_.Get());
+    context_->IASetInputLayout(trajectoryRibbonInputLayout_.Get());
     context_->IASetVertexBuffers(0, 1, &trackBuffer, &trackStride, &trackOffset);
-    context_->VSSetShader(overlayLineVertexShader_.Get(), nullptr, 0);
+    context_->VSSetShader(trajectoryRibbonVertexShader_.Get(), nullptr, 0);
     auto* trackConstants = overlayConstants_.Get();
     context_->VSSetConstantBuffers(0, 1, &trackConstants);
-    context_->PSSetShader(overlayPixelShader_.Get(), nullptr, 0);
+    context_->PSSetShader(trajectoryRibbonPixelShader_.Get(), nullptr, 0);
+    context_->RSSetState(overlayRasterizerState_.Get());
     context_->OMSetDepthStencilState(overlayDepthTestedState_.Get(), 0);
     context_->OMSetBlendState(worldAlphaBlendState_.Get(), nullptr, 0xffffffffu);
-    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context_->Draw(projectileTrackVertexCount_, 0);
     context_->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
     context_->OMSetDepthStencilState(depthStencilState_.Get(), 0);
-    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context_->RSSetState(worldBackfaceCull_ ? rasterizerState_.Get() : worldNoCullRasterizerState_.Get());
   }
   ++framePassOrdinal_;
   // A15: hitscan bullet tracers. Drawn alongside the projectile-track pass
@@ -2924,6 +3083,7 @@ bool Renderer::drawPaneInternal(float clearRed, float clearGreen, float clearBlu
   context_->OMSetDepthStencilState(depthStencilState_.Get(), 0);
   noteDepthState("post-viewmodel:write-all");
   capturePassDepth("80-post-viewmodel");
+  if (!worldDiagnosticIsolation_) drawHeatVignettePass();
   context_->RSSetState(rasterizerState_.Get());
   // T51: the custom HUD, after everything that draws the world and the weapon
   // and before the frame is captured. It is the LAST pass on purpose: a HUD over

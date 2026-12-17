@@ -77,7 +77,7 @@ void applyTempEntityFields(TempEntityEvent& event) {
     if (const auto* value = findPropertySuffix(*properties, "m_szParticleName");
         value && value->type == SendPropType::String) {
       event.hasParticleName = true;
-      event.particleName = value->stringValue;
+      event.particleName = value->stringValue();
       ++event.knownFieldCount;
     }
   } else if (event.className == "CTETFExplosion" || event.className == "CTEExplosion") {
@@ -381,6 +381,27 @@ bool readTempEntities(MessageBits& bits, DemoNetworkSummary& summary, std::int32
         const auto entity = static_cast<std::uint16_t>(*animPlayer & 0x7ffu);
         if (entity != 0x7ff) {
           summary.playerAnimEvents.push_back({packetTick, entity, *animEvent, animData});
+          if (*animEvent == 0 && entity > 0 && entity < summary.entityStates.size()
+              && summary.weaponFireEvents.size() < 262144u) {
+            const auto& pState = summary.entityStates[entity];
+            if (const auto* wProp = findPropertySuffix(pState.properties, "m_hActiveWeapon");
+                wProp && wProp->type == SendPropType::Int) {
+              const std::uint32_t wEnt = static_cast<std::uint32_t>(wProp->intValue) & 0x7ffu;
+              if (wEnt > 0 && wEnt < summary.entityStates.size()) {
+                const auto& wState = summary.entityStates[wEnt];
+                if (wState.classId >= 0
+                    && static_cast<std::size_t>(wState.classId) < summary.serverClassNames.size()) {
+                  std::int32_t itemDef = -1;
+                  if (const auto* defProp = findPropertySuffix(wState.properties, "m_iItemDefinitionIndex");
+                      defProp && defProp->type == SendPropType::Int) {
+                    itemDef = static_cast<std::int32_t>(defProp->intValue);
+                  }
+                  summary.weaponFireEvents.push_back({packetTick, 0, entity, 0, -1, itemDef,
+                    summary.serverClassNames[static_cast<std::size_t>(wState.classId)], 0});
+                }
+              }
+            }
+          }
         }
       }
     }
@@ -394,7 +415,35 @@ bool readTempEntities(MessageBits& bits, DemoNetworkSummary& summary, std::int32
       event.delayRaw = static_cast<std::uint8_t>(delayRaw);
       event.properties = eventState.properties;
       applyTempEntityFields(event);
-      if (event.className == "CTEFireBullets") summary.tempFireBulletsFieldHits += event.knownFieldCount;
+      if (event.className == "CTEFireBullets") {
+        summary.tempFireBulletsFieldHits += event.knownFieldCount;
+        if (event.hasPlayer && summary.weaponFireEvents.size() < 262144u) {
+          const std::uint16_t playerEnt = static_cast<std::uint16_t>((event.player + 1) & 0x7ffu);
+          if (playerEnt > 0 && playerEnt < summary.entityStates.size()) {
+            std::string wClass;
+            std::int32_t itemDef = -1;
+            const auto& pState = summary.entityStates[playerEnt];
+            if (const auto* wProp = findPropertySuffix(pState.properties, "m_hActiveWeapon");
+                wProp && wProp->type == SendPropType::Int) {
+              const std::uint32_t wEnt = static_cast<std::uint32_t>(wProp->intValue) & 0x7ffu;
+              if (wEnt > 0 && wEnt < summary.entityStates.size()) {
+                const auto& wState = summary.entityStates[wEnt];
+                if (wState.classId >= 0
+                    && static_cast<std::size_t>(wState.classId) < summary.serverClassNames.size()) {
+                  wClass = summary.serverClassNames[static_cast<std::size_t>(wState.classId)];
+                }
+                if (const auto* defProp = findPropertySuffix(wState.properties, "m_iItemDefinitionIndex");
+                    defProp && defProp->type == SendPropType::Int) {
+                  itemDef = static_cast<std::int32_t>(defProp->intValue);
+                }
+              }
+            }
+            summary.weaponFireEvents.push_back({packetTick, 0, playerEnt, 0,
+              event.hasWeaponId ? static_cast<std::int32_t>(event.weaponId) : -1,
+              itemDef, std::move(wClass), 4});
+          }
+        }
+      }
       else if (event.className == "CTETFParticleEffect") summary.tempParticleEffectFieldHits += event.knownFieldCount;
       else if (event.className == "CTETFExplosion" || event.className == "CTEExplosion") summary.tempExplosionFieldHits += event.knownFieldCount;
       else if (event.className == "CTEPlayerAnimEvent") summary.tempPlayerAnimEventFieldHits += event.knownFieldCount;

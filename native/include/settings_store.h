@@ -1,6 +1,7 @@
 #pragma once
 
 #include "native_renderer.h"
+#include "ui_theme.h"
 
 #include <filesystem>
 
@@ -42,6 +43,12 @@ struct PersistentSettings {
   // a legacy file whose `preset=1` has no mip key.
   bool textureMipBiasGiven = false;
   bool textureAtlasMaxGiven = false;
+  bool antiAliasingQualityGiven = false;
+  bool anisotropicLevelGiven = false;
+  bool modelLodGiven = false;
+  bool worldSky3dGiven = false;
+  bool waterSurfaceGiven = false;
+  bool worldLightsGiven = false;
   // SET-1: same "asked" guard for the four feature toggles above. Because all
   // four default to true, value-based checks cannot tell "never asked" from
   // "enabled", so each key has an explicit *Given flag set when loaded from
@@ -114,12 +121,14 @@ SettingsStorage settingsStorage();
 // The directory the running executable sits in. Empty when Windows cannot
 // answer; callers must not fall back to a bare name.
 std::filesystem::path executableDirectory();
-inline constexpr bool kDemoDiskCacheEnabled = false;
+inline constexpr bool kDemoDiskCacheEnabled = true;
 std::filesystem::path demoCacheDirectory();
 bool setDemoCacheDirectory(const std::filesystem::path& directory);
 std::filesystem::path settingsPath();
 bool loadUiEnglish();
 bool saveUiEnglish(bool english);
+UiTheme loadUiTheme();
+bool saveUiTheme(UiTheme theme);
 // Read settings from, and write them to, this path for the whole process. For
 // callers that must not touch the user's real settings file: an acceptance run
 // pins its own FOV contract, and a gate whose expected value came out of

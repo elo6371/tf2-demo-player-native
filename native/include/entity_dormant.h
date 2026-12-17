@@ -117,6 +117,8 @@ bool isEntityInPvsAtTick(const DemoNetworkSummary& summary,
 // T5.3 / T5.4: Unified PVS out-of-view culling test shared across all 5
 // pipelines (players/models, held weapons/medigun, X-Ray/labels, 2D minimap,
 // and non-player entities). Never culls the POV recorder when alive.
+bool isStaticMapObjectClass(const std::string& className);
+
 bool isEntityCulledOutOfPvs(const DemoRecordingClassification& recording,
                             const DemoNetworkSummary& summary,
                             std::size_t entityIndex,

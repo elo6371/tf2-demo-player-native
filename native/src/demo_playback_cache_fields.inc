@@ -24,6 +24,9 @@
   else if constexpr (std::is_same_v<Type, DemoGameEvent>) {
     return archive(v.tick, v.eventId, v.name, v.fields, v.packetOrdinal, v.messageBit);
   }
+  else if constexpr (std::is_same_v<Type, DemoWeaponFireEvent>) {
+    return archive(v.tick, v.endTick, v.playerEntity, v.entityIndex, v.weaponId, v.itemDefIndex, v.weaponClass, v.source);
+  }
   else if constexpr (std::is_same_v<Type, DemoNetworkSummary>) {
     return archive(v.packetsScanned, v.malformedPackets, v.unknownMessagePackets, v.serverInfoCount,
       v.signonStateCount, v.classInfoCount, v.setViewCount, v.lastViewEntity, v.viewSamples,
@@ -41,7 +44,7 @@
       v.tempPlayerAnimEventCount, v.tempFireBulletsFieldHits, v.tempParticleEffectFieldHits,
       v.tempExplosionFieldHits, v.tempPlayerAnimEventFieldHits,
       v.tempEntityEventsDroppedCap, v.tempClassCensus, v.tempEntityEvents, v.playerAnimEvents,
-      v.projectileTimeline, v.assetReferences, v.assetModelIndexKnown, v.assetWeaponKnown, v.assetItemDefKnown,
+      v.projectileTimeline, v.weaponFireEvents, v.assetReferences, v.assetModelIndexKnown, v.assetWeaponKnown, v.assetItemDefKnown,
       v.assetPaintKitKnown, v.assetSkinKnown, v.assetQualityKnown, v.assetIdentityUnknown,
       v.assetModelPathKnown, v.assetModelPathFromPrecache, v.assetModelIndexUnresolved, v.assetModelIndexZero,
       v.assetModelIndexOutOfRange, v.assetModelIndexUnresolvedMax, v.assetWorldModelIndexKnown,
@@ -50,7 +53,7 @@
       v.assetModelPathFromWorldModelIndex, v.assetModelPathWorldModelOnly, v.assetWeaponViewModelIndexAgrees,
       v.assetWeaponViewModelIndexZero, v.assetWeaponViewModelIndexDiffers, v.assetWeaponClassKnown,
       v.soundMessageCount, v.soundEventCount, v.reliableSoundCount, v.soundPayloadBits,
-      v.rawSoundMessages, v.rawSoundMessagesDropped, v.rawSoundMessagesDroppedPayloadTooLarge,
+      v.rawSoundMessagesDropped, v.rawSoundMessagesDroppedPayloadTooLarge,
       v.rawSoundMessagesDroppedMessageCap, v.decodedSoundEvents, v.decodedSoundEventCapDrops,
       v.decodedSoundEventFailures, v.decodedSoundResourceMatches, v.decodedSoundResourceMisses,
       v.voiceInitCount, v.voiceDataCount, v.voicePayloadBits, v.fileMessageCount, v.setPauseCount,
@@ -151,8 +154,48 @@
       v.sharedStates);
   }
   else if constexpr (std::is_same_v<Type, EntityHistoryEvent>) {
-    return archive(v.tick, v.packetOrdinal, v.entityIndex, v.classId, v.removed, v.fullState, v.state,
-      v.changes, v.dormant);
+    if constexpr (std::is_const_v<std::remove_reference_t<decltype(v)>>) {
+      const bool hasState = !v.state.properties.empty() || v.state.classId != 0;
+      const bool hasChanges = !v.changes.empty();
+      const std::uint8_t flags = static_cast<std::uint8_t>(
+        (v.removed ? 1u : 0u) | (v.fullState ? 2u : 0u) | (v.dormant ? 4u : 0u)
+        | (hasState ? 8u : 0u) | (hasChanges ? 16u : 0u));
+      const std::int32_t tickDelta = v.tick - archive.lastEventTick();
+      const std::int32_t pktDelta = static_cast<std::int32_t>(v.packetOrdinal - archive.lastEventPacket());
+      archive.lastEventTick() = v.tick;
+      archive.lastEventPacket() = v.packetOrdinal;
+      if (!archive(flags) || !archive.writeVarSint(tickDelta) || !archive.writeVarSint(pktDelta)
+          || !archive.writeVarUint(v.entityIndex) || !archive.writeVarSint(v.classId)) return false;
+      const std::int32_t prevCurTick = archive.currentEventTick();
+      archive.currentEventTick() = v.tick;
+      bool ok = true;
+      if (hasState) ok = archive(v.state);
+      if (ok && hasChanges) ok = archive(v.changes);
+      archive.currentEventTick() = prevCurTick;
+      return ok;
+    } else {
+      std::uint8_t flags = 0;
+      std::int32_t tickDelta = 0;
+      std::int32_t pktDelta = 0;
+      std::uint32_t entIdx = 0;
+      if (!archive(flags) || !archive.readVarSint(tickDelta) || !archive.readVarSint(pktDelta)
+          || !archive.readVarUint(entIdx) || entIdx > 65535u || !archive.readVarSint(v.classId)) return false;
+      v.tick = archive.lastEventTick() + tickDelta;
+      v.packetOrdinal = archive.lastEventPacket() + static_cast<std::uint32_t>(pktDelta);
+      archive.lastEventTick() = v.tick;
+      archive.lastEventPacket() = v.packetOrdinal;
+      v.entityIndex = static_cast<std::uint16_t>(entIdx);
+      v.removed = (flags & 1u) != 0u;
+      v.fullState = (flags & 2u) != 0u;
+      v.dormant = (flags & 4u) != 0u;
+      const std::int32_t prevCurTick = archive.currentEventTick();
+      archive.currentEventTick() = v.tick;
+      bool ok = true;
+      if ((flags & 8u) != 0u) ok = archive(v.state);
+      if (ok && (flags & 16u) != 0u) ok = archive(v.changes);
+      archive.currentEventTick() = prevCurTick;
+      return ok;
+    }
   }
   else if constexpr (std::is_same_v<Type, EntityHistoryLimits>) {
     return archive(v.maxEvents, v.maxCheckpoints, v.checkpointStride, v.archiveMax, v.archiveOnDisk,
@@ -162,20 +205,127 @@
     return archive(v.tick, v.deltaFrom, v.packetOrdinal, v.firstEvent, v.eventCount, v.isDelta);
   }
   else if constexpr (std::is_same_v<Type, EntityPropChange>) {
-    return archive(v.propIndex, v.value);
+    if constexpr (std::is_const_v<std::remove_reference_t<decltype(v)>>) {
+      return archive.writeVarUint(v.propIndex) && archive(v.value);
+    } else {
+      return archive.readVarUint(v.propIndex) && archive(v.value);
+    }
   }
   else if constexpr (std::is_same_v<Type, EntityPropertyValue>) {
-    return archive(v.type, v.intValue, v.x, v.y, v.z, v.stringValue, v.arrayElements, v.lastWriteTick);
+    if constexpr (std::is_const_v<std::remove_reference_t<decltype(v)>>) {
+      const bool sameEventTick = v.lastWriteTick != -1 && v.lastWriteTick == archive.currentEventTick();
+      const bool hasExplicitTick = v.lastWriteTick != -1 && !sameEventTick;
+      const bool int8Fast = v.type == SendPropType::Int && v.intValue >= -128 && v.intValue <= 127;
+      const bool int32Fast = v.type == SendPropType::Int && !int8Fast
+        && v.intValue >= (std::numeric_limits<std::int32_t>::min)()
+        && v.intValue <= (std::numeric_limits<std::int32_t>::max)();
+      const std::uint8_t tag = static_cast<std::uint8_t>(
+        (static_cast<std::uint8_t>(v.type) & 0x0Fu)
+        | (hasExplicitTick ? 0x80u : 0x00u)
+        | (int32Fast ? 0x40u : 0x00u)
+        | (sameEventTick ? 0x20u : 0x00u)
+        | (int8Fast ? 0x10u : 0x00u));
+      if (!archive(tag)) return false;
+      if (hasExplicitTick && !archive.writeVarSint(v.lastWriteTick)) return false;
+      switch (v.type) {
+        case SendPropType::Int:
+          if (int8Fast) {
+            const auto i8 = static_cast<std::int8_t>(v.intValue);
+            return archive(i8);
+          }
+          if (int32Fast) {
+            return archive.writeVarSint(static_cast<std::int32_t>(v.intValue));
+          }
+          return archive(v.intValue);
+        case SendPropType::Float: return archive(v.x);
+        case SendPropType::Vector: return archive(v.x, v.y, v.z);
+        case SendPropType::VectorXY: return archive(v.x, v.y);
+        case SendPropType::String: return archive(v.stringValue());
+        case SendPropType::Array: return archive(v.arrayElements());
+        default: return true;
+      }
+    } else {
+      std::uint8_t tag = 0;
+      if (!archive(tag)) return false;
+      const auto rawType = static_cast<std::uint8_t>(tag & 0x0Fu);
+      if (rawType > static_cast<std::uint8_t>(SendPropType::DataTable)) return false;
+      v.type = static_cast<SendPropType>(rawType);
+      if ((tag & 0x20u) != 0u) {
+        v.lastWriteTick = archive.currentEventTick();
+      } else if ((tag & 0x80u) != 0u) {
+        if (!archive.readVarSint(v.lastWriteTick)) return false;
+      } else {
+        v.lastWriteTick = -1;
+      }
+      switch (v.type) {
+        case SendPropType::Int:
+          if ((tag & 0x10u) != 0u) {
+            std::int8_t i8 = 0;
+            if (!archive(i8)) return false;
+            v.intValue = i8;
+            return true;
+          }
+          if ((tag & 0x40u) != 0u) {
+            std::int32_t i32 = 0;
+            if (!archive.readVarSint(i32)) return false;
+            v.intValue = i32;
+            return true;
+          }
+          return archive(v.intValue);
+        case SendPropType::Float: return archive(v.x);
+        case SendPropType::Vector: return archive(v.x, v.y, v.z);
+        case SendPropType::VectorXY: return archive(v.x, v.y);
+        case SendPropType::String: {
+          std::string str;
+          if (!archive(str)) return false;
+          if (!str.empty()) v.mutableStringValue() = std::move(str);
+          return true;
+        }
+        case SendPropType::Array: {
+          std::vector<EntityPropertyValue> arr;
+          if (!archive(arr)) return false;
+          if (!arr.empty()) v.mutableArrayElements() = std::move(arr);
+          return true;
+        }
+        default: return true;
+      }
+    }
   }
   else if constexpr (std::is_same_v<Type, EntityState>) {
-    return archive(v.classId, v.properties);
+    if constexpr (std::is_const_v<std::remove_reference_t<decltype(v)>>) {
+      if (!archive.writeVarSint(v.classId) || !archive.writeVarUint(static_cast<std::uint32_t>(v.properties.size()))) return false;
+      for (const auto& [key, val] : v.properties) {
+        if (!archive.writeInternedString(key) || !archive(val)) return false;
+      }
+      return true;
+    } else {
+      std::uint32_t count = 0;
+      if (!archive.readVarSint(v.classId) || !archive.readVarUint(count) || count > 65536u) return false;
+      v.properties.reserve(count);
+      for (std::uint32_t i = 0; i < count; ++i) {
+        std::string key;
+        EntityPropertyValue val;
+        if (!archive.readInternedString(key) || !archive(val)) return false;
+        v.properties.emplace(std::move(key), std::move(val));
+      }
+      return true;
+    }
   }
   else if constexpr (std::is_same_v<Type, EntityTransformLimits>) {
     return archive(v.enabled, v.maxSamples, v.minTickStride, v.measureAppendCost, v.interactiveClasses);
   }
   else if constexpr (std::is_same_v<Type, EntityTransformSample>) {
-    return archive(v.tick, v.entityIndex, v.flags, v.generation, v.classId, v.origin, v.angles, v.moveParent,
-      v.parentAttachment);
+    if constexpr (std::is_const_v<std::remove_reference_t<decltype(v)>>) {
+      const std::int32_t td = v.tick - archive.lastTransformTick();
+      archive.lastTransformTick() = v.tick;
+      return archive.writeVarSint(td) && archive(v.entityIndex, v.flags, v.generation, v.classId, v.origin, v.angles, v.moveParent, v.parentAttachment);
+    } else {
+      std::int32_t td = 0;
+      if (!archive.readVarSint(td)) return false;
+      v.tick = archive.lastTransformTick() + td;
+      archive.lastTransformTick() = v.tick;
+      return archive(v.entityIndex, v.flags, v.generation, v.classId, v.origin, v.angles, v.moveParent, v.parentAttachment);
+    }
   }
   else if constexpr (std::is_same_v<Type, GameEventDefinition>) {
     return archive(v.id, v.name, v.entries);

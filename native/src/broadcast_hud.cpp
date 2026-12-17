@@ -111,17 +111,30 @@ const float* teamColour(std::int32_t team) {
   return kTeamNeutralColour;
 }
 
-// The medic cell's kind letter (design section 9.2: Kritz, QuickFix and Vaccinator
-// are told apart by the item number P4 already resolved). Stock Uber gets U rather
-// than the design's U-umlaut: the cell is drawn with the product's DirectWrite face
-// and U is guaranteed present, while a missing glyph would render as a box.
-const char* chargeKindLetter(int kind) {
-  switch (kind) {
-    case 1: return "K";
-    case 2: return "Q";
-    case 3: return "V";
-    default: return "U";
+void pushGradientRectH(std::vector<Renderer::HudPrimitive>& out, float x, float y, float w,
+    float h, const float c0[4], const float c1[4], int steps = 10) {
+  if (w <= 0.0f || h <= 0.0f || steps < 1) return;
+  const float sliceW = w / static_cast<float>(steps);
+  for (int i = 0; i < steps; ++i) {
+    const float t = (steps > 1) ? static_cast<float>(i) / static_cast<float>(steps - 1) : 0.0f;
+    const float col[4] = {
+        c0[0] + (c1[0] - c0[0]) * t,
+        c0[1] + (c1[1] - c0[1]) * t,
+        c0[2] + (c1[2] - c0[2]) * t,
+        c0[3] + (c1[3] - c0[3]) * t,
+    };
+    pushRect(out, x + sliceW * static_cast<float>(i), y, sliceW + 0.5f, h, col);
   }
+}
+
+void pushBorderRect(std::vector<Renderer::HudPrimitive>& out, float x, float y, float w, float h,
+    float thickness, const float colour[4]) {
+  if (w <= 0.0f || h <= 0.0f || thickness <= 0.0f) return;
+  pushRect(out, x, y, w, thickness, colour);
+  pushRect(out, x, y + h - thickness, w, thickness, colour);
+  pushRect(out, x, y + thickness, thickness, (std::max)(0.0f, h - thickness * 2.0f), colour);
+  pushRect(out, x + w - thickness, y + thickness, thickness,
+      (std::max)(0.0f, h - thickness * 2.0f), colour);
 }
 
 // The class letter is the fallback for a VGUI portrait this install does not have:
@@ -216,118 +229,102 @@ BroadcastHudDraw broadcastHudCompose(const BroadcastHudInput& input) {
   const float barW = static_cast<float>(draw.barW);
   const float barH = static_cast<float>(draw.barH);
 
-  if (!input.fullscreenLayout) {
-    pushRect(draw.primitives, barX, barY, barW, barH, kPanelColour);
-    pushRect(draw.primitives, barX, barY, barW, std::max(1.0f, static_cast<float>(2.0 * s)),
-      kEdgeColour);
-  }
-
   const float scoreSize = static_cast<float>(std::lround(26.0 * s));
   const float labelSize = static_cast<float>(std::lround(14.0 * s));
   const float cellY = barY + (barH - scoreSize) * 0.5f;
-  // Left third: team chip, team name, score.
-  const float chipSize = static_cast<float>(std::lround(14.0 * s));
-  const float chipY = barY + (barH - chipSize) * 0.5f;
   const bool redLeft = input.fullscreenLayout;
   const std::string redLabel = input.live.redTeamName.empty() ? "RED" : input.live.redTeamName;
   const std::string bluLabel = input.live.bluTeamName.empty() ? "BLU" : input.live.bluTeamName;
   const auto redScore = input.live.redKnown ? std::to_string(input.live.red) : std::string("?");
   const auto bluScore = input.live.bluKnown ? std::to_string(input.live.blu) : std::string("?");
+
+  // T7.5 top dual-color scoreboard: #14161A center clock + 1px white dividers +
+  // gradient BLU (#2D5A84->#3F76A8, 2px #75B8F0) & RED (#8A2424->#BD3838, 2px #FF7878).
+  constexpr float kClockBg[] = {0.078f, 0.086f, 0.102f, 0.96f};
+  constexpr float kDividerCol[] = {1.0f, 1.0f, 1.0f, 0.14f};
+  constexpr float kBluStart[] = {0.176f, 0.353f, 0.518f, 0.96f};
+  constexpr float kBluEnd[] = {0.247f, 0.463f, 0.659f, 0.96f};
+  constexpr float kBluEdge[] = {0.459f, 0.722f, 0.941f, 1.0f};
+  constexpr float kRedStart[] = {0.541f, 0.141f, 0.141f, 0.96f};
+  constexpr float kRedEnd[] = {0.741f, 0.220f, 0.220f, 0.96f};
+  constexpr float kRedEdge[] = {1.0f, 0.471f, 0.471f, 1.0f};
+
+  const float clockW = barW * 0.20f;
+  const float wingW = (barW - clockW) * 0.5f;
+  const float clockX = barX + wingW;
+  const float rightWingX = clockX + clockW;
+  const float edgeH = (std::max)(1.0f, static_cast<float>(std::lround(2.0 * s)));
+
   if (redLeft) {
-    constexpr float redTint[] = {0.73f, 0.21f, 0.22f, 0.97f};
-    constexpr float bluTint[] = {0.35f, 0.47f, 0.54f, 0.97f};
-    constexpr float clockTint[] = {0.13f, 0.11f, 0.10f, 0.96f};
-    constexpr float scoreTint[] = {0.05f, 0.04f, 0.04f, 0.88f};
-    const float block = barW * 0.335f;
-    const float trim = (std::min)(barH * 0.34f, block * 0.15f);
-    const float right = barX + barW;
-    pushRect(draw.primitives, barX + block, barY, barW - 2.0f * block, barH, scoreTint);
-    pushRect(draw.primitives, barX + barW * 0.415f, barY, barW * 0.17f, barH, clockTint);
-    pushRect(draw.primitives, barX + trim, barY, block - trim, barH, redTint);
-    pushRect(draw.primitives, right - block, barY, block - trim, barH, bluTint);
-    for (int row = 1; row < draw.barH; ++row) {
-      const float y = static_cast<float>(row);
-      const float extra = trim * y / barH;
-      pushRect(draw.primitives, barX + trim - extra, barY + y, extra, 1.0f, redTint);
-      pushRect(draw.primitives, right - trim, barY + y, extra, 1.0f, bluTint);
-    }
-    const float teamY = barY + (barH - labelSize) * 0.5f;
-    pushText(draw.primitives, barX + block - 10.0f, teamY, labelSize, redLabel,
-      kTextColour, HudTextAlign::Right, block - trim - 13.0f, HudTextFont::UiBold);
-    pushText(draw.primitives, right - block + 10.0f, teamY, labelSize, bluLabel,
-      kTextColour, HudTextAlign::Left, block - trim - 13.0f, HudTextFont::UiBold);
-    pushText(draw.primitives, barX + barW * 0.375f, cellY, scoreSize, redScore,
-      kTextColour, HudTextAlign::Center, barW * 0.075f, HudTextFont::UiBold);
-    pushText(draw.primitives, barX + barW * 0.625f, cellY, scoreSize, bluScore,
-      kTextColour, HudTextAlign::Center, barW * 0.075f, HudTextFont::UiBold);
-    const bool roundKnown = input.roundNumber > 0;
-    const bool kothCenterBadge = !input.live.roundTimerKnown && input.modeLabel == "KOTH";
-    const std::string centerText = kothCenterBadge ? std::string("KOTH") : clockText(input.live);
-    const float centerSize = kothCenterBadge ? labelSize : scoreSize;
-    pushText(draw.primitives, barX + barW * 0.5f,
+    pushGradientRectH(draw.primitives, barX, barY, wingW, barH, kRedStart, kRedEnd, 10);
+    pushRect(draw.primitives, barX, barY + barH - edgeH, wingW, edgeH, kRedEdge);
+    pushGradientRectH(draw.primitives, rightWingX, barY, wingW, barH, kBluEnd, kBluStart, 10);
+    pushRect(draw.primitives, rightWingX, barY + barH - edgeH, wingW, edgeH, kBluEdge);
+  } else {
+    pushGradientRectH(draw.primitives, barX, barY, wingW, barH, kBluStart, kBluEnd, 10);
+    pushRect(draw.primitives, barX, barY + barH - edgeH, wingW, edgeH, kBluEdge);
+    pushGradientRectH(draw.primitives, rightWingX, barY, wingW, barH, kRedEnd, kRedStart, 10);
+    pushRect(draw.primitives, rightWingX, barY + barH - edgeH, wingW, edgeH, kRedEdge);
+  }
+  pushRect(draw.primitives, clockX, barY, clockW, barH, kClockBg);
+  pushRect(draw.primitives, clockX, barY, 1.0f, barH, kDividerCol);
+  pushRect(draw.primitives, rightWingX - 1.0f, barY, 1.0f, barH, kDividerCol);
+
+  const float teamY = barY + (barH - labelSize) * 0.5f;
+  const std::string& leftLabel = redLeft ? redLabel : bluLabel;
+  const std::string& rightLabel = redLeft ? bluLabel : redLabel;
+  const std::string& leftScore = redLeft ? redScore : bluScore;
+  const std::string& rightScore = redLeft ? bluScore : redScore;
+  pushText(draw.primitives, barX + 12.0f * static_cast<float>(s), teamY, labelSize, leftLabel,
+      kTextColour, HudTextAlign::Left, wingW * 0.55f, HudTextFont::UiBold);
+  pushText(draw.primitives, clockX - 12.0f * static_cast<float>(s), cellY, scoreSize, leftScore,
+      kTextColour, HudTextAlign::Right, wingW * 0.35f, HudTextFont::UiBold);
+  pushText(draw.primitives, rightWingX + 12.0f * static_cast<float>(s), cellY, scoreSize, rightScore,
+      kTextColour, HudTextAlign::Left, wingW * 0.35f, HudTextFont::UiBold);
+  pushText(draw.primitives, barX + barW - 12.0f * static_cast<float>(s), teamY, labelSize, rightLabel,
+      kTextColour, HudTextAlign::Right, wingW * 0.55f, HudTextFont::UiBold);
+
+  const bool roundKnown = input.roundNumber > 0;
+  const bool kothCenterBadge = !input.live.roundTimerKnown && input.modeLabel == "KOTH";
+  const std::string centerText = kothCenterBadge ? std::string("KOTH") : clockText(input.live);
+  const float centerSize = kothCenterBadge ? labelSize : scoreSize;
+  pushText(draw.primitives, barX + barW * 0.5f,
       roundKnown ? (kothCenterBadge ? barY + 6.0f : barY + 2.0f) : cellY,
       centerSize, centerText, input.live.roundTimerPaused ? kMutedColour : kTextColour,
-      HudTextAlign::Center, barW * 0.16f, HudTextFont::UiBold);
-    if (roundKnown) {
-      pushText(draw.primitives, barX + barW * 0.5f, barY + barH * 0.62f,
+      HudTextAlign::Center, clockW - 8.0f, HudTextFont::UiBold);
+  if (roundKnown) {
+    pushText(draw.primitives, barX + barW * 0.5f, barY + barH * 0.62f,
         labelSize * 0.79f, "第 " + std::to_string(input.roundNumber) + " 回合",
-        kMutedColour, HudTextAlign::Center, barW * 0.16f);
-    }
-  } else {
-    pushRect(draw.primitives, barX + 14.0f * static_cast<float>(s), chipY, chipSize, chipSize,
-      kTeamBluColour);
-    pushRect(draw.primitives, barX + barW - 14.0f * static_cast<float>(s) - chipSize, chipY,
-      chipSize, chipSize, kTeamRedColour);
-  pushText(draw.primitives, barX + 34.0f * static_cast<float>(s), barY + (barH - labelSize) * 0.5f,
-    labelSize, bluLabel, kMutedColour,
-    HudTextAlign::Left, 100.0f * static_cast<float>(s));
-  pushText(draw.primitives, barX + barW * 0.29f, cellY, scoreSize,
-    bluScore, kTextColour,
-    HudTextAlign::Right, 60.0f * static_cast<float>(s), HudTextFont::UiBold);
-  // Right third: mirrored.
-  pushText(draw.primitives, barX + barW - 34.0f * static_cast<float>(s),
-    barY + (barH - labelSize) * 0.5f, labelSize,
-    redLabel, kMutedColour,
-    HudTextAlign::Right, 100.0f * static_cast<float>(s));
-  pushText(draw.primitives, barX + barW * 0.71f, cellY, scoreSize,
-    redScore, kTextColour,
-    HudTextAlign::Left, 60.0f * static_cast<float>(s), HudTextFont::UiBold);
-  // The clock, centred: the one field a broadcast never hides.
-  pushText(draw.primitives, barX + barW * 0.5f, cellY, scoreSize, clockText(input.live),
-    input.live.roundTimerPaused ? kMutedColour : kTextColour, HudTextAlign::Center,
-    140.0f * static_cast<float>(s), HudTextFont::UiBold);
-  if (input.live.roundTimerPaused) {
-    // A paused clock says so, beside itself, rather than by drawing a different
-    // glyph: the number above is still the number the server holds.
-    pushText(draw.primitives, barX + barW * 0.5f + 74.0f * static_cast<float>(s),
-      barY + (barH - labelSize) * 0.5f, labelSize, "PAUSED", kMutedColour);
-  }
+        kMutedColour, HudTextAlign::Center, clockW - 8.0f);
   }
 
-  // The hint line under the bar (windowed broadcast) or compact mode badge (fullscreen).
+  // Map plate below the top bar ("MAPNAME · MODE").
   {
-    const std::string hint = input.fullscreenLayout ? std::string{}
-      : input.modeHint.empty() ? input.mapName : input.modeHint;
-    draw.hintW = static_cast<int>(std::lround(420.0 * s));
+    std::string plate;
+    if (!input.mapName.empty() && !input.modeLabel.empty()) {
+      plate = input.mapName + " · " + input.modeLabel;
+    } else if (!input.mapName.empty()) {
+      plate = input.mapName;
+    } else if (!input.modeHint.empty()) {
+      plate = input.modeHint;
+    } else {
+      plate = input.modeLabel;
+    }
+    draw.hintW = static_cast<int>(std::lround(320.0 * s));
     draw.hintH = static_cast<int>(std::lround(kHintHeight * s));
     draw.hintX = (clientW - draw.hintW) / 2;
     draw.hintY = draw.barY + draw.barH + static_cast<int>(std::lround(kHintGap * s));
-    if (!hint.empty()) {
-      const float hintSize = static_cast<float>(std::lround(13.0 * s));
-      pushText(draw.primitives, barX + barW * 0.5f,
-        static_cast<float>(draw.hintY) + (static_cast<float>(draw.hintH) - hintSize) * 0.5f,
-        hintSize, hint, kMutedColour, HudTextAlign::Center, static_cast<float>(draw.hintW));
-    } else if (input.fullscreenLayout && !input.modeLabel.empty()
-        && !(!input.live.roundTimerKnown && input.modeLabel == "KOTH")) {
-      const float badgeW = static_cast<float>(std::lround(88.0 * s));
-      const float badgeH = static_cast<float>(std::lround(18.0 * s));
-      const float badgeX = barX + (barW - badgeW) * 0.5f;
-      const float badgeY = barY + barH + static_cast<float>(std::lround(2.0 * s));
-      const float badgeFont = static_cast<float>(std::lround(11.0 * s));
-      pushRect(draw.primitives, badgeX, badgeY, badgeW, badgeH, kPanelColour);
-      pushText(draw.primitives, barX + barW * 0.5f, badgeY + (badgeH - badgeFont) * 0.5f,
-        badgeFont, input.modeLabel, kTextColour, HudTextAlign::Center, badgeW - 6.0f,
-        HudTextFont::UiBold);
+    if (!plate.empty()) {
+      const float plateH = static_cast<float>(std::lround(18.0 * s));
+      const float plateW = (std::min)(static_cast<float>(draw.hintW),
+          static_cast<float>(plate.size()) * 7.5f * static_cast<float>(s) + 24.0f * static_cast<float>(s));
+      const float plateX = barX + (barW - plateW) * 0.5f;
+      const float plateY = static_cast<float>(draw.hintY);
+      const float hintSize = static_cast<float>(std::lround(11.0 * s));
+      constexpr float kPlateBg[] = {0.078f, 0.086f, 0.102f, 0.76f};
+      pushRect(draw.primitives, plateX, plateY, plateW, plateH, kPlateBg);
+      pushText(draw.primitives, barX + barW * 0.5f, plateY + (plateH - hintSize) * 0.5f,
+          hintSize, plate, kTextColour, HudTextAlign::Center, plateW - 8.0f, HudTextFont::UiSemiBold);
     }
   }
 
@@ -409,7 +406,7 @@ BroadcastHudDraw broadcastHudCompose(const BroadcastHudInput& input) {
           / static_cast<double>(player.maxHealth);
       }
       row.overheal = row.healthKnown && player.maxHealth > 0 && player.health > player.maxHealth;
-      row.low = row.healthKnown && row.healthFraction < 0.5;
+      row.low = row.healthKnown && row.healthFraction <= 0.45;
       row.deathKnown = player.deathKnown && !player.alive;
       if (player.deathKnown && !player.alive && input.tickRate > 1.0) {
         const double seconds = static_cast<double>(input.serverTick - player.deathServerTick)
@@ -420,8 +417,6 @@ BroadcastHudDraw broadcastHudCompose(const BroadcastHudInput& input) {
         row.chargeKnown = entry.gun->chargeKnown;
         row.chargeKind = entry.gun->kind;
         row.chargeRelease = entry.gun->chargeRelease;
-        // A dead medic has no charge: the design zeroes the cell rather than
-        // remembering what the gun held when he went down.
         row.chargeActive = entry.gun->chargeRelease && player.alive;
         row.chargeSeconds = row.chargeActive ? entry.gun->uberSeconds : 0.0;
         row.chargeFraction = entry.gun->chargeKnown && player.alive
@@ -447,11 +442,67 @@ BroadcastHudDraw broadcastHudCompose(const BroadcastHudInput& input) {
         const float ry = static_cast<float>(row.y);
         const float rw = static_cast<float>(row.w);
         const float rh = static_cast<float>(row.h);
-        pushRect(draw.primitives, rx, ry, rw, rh, row.alive ? kPanelColour : kPanelDeadColour);
-        pushRect(draw.primitives, rx, ry, std::max(1.0f, static_cast<float>(3.0 * s)), rh,
-          teamColour(team));
-        // Class chip: the decoded VGUI portrait as cell runs, else the class letter.
-        float iconX = rx + 9.0f * static_cast<float>(s);
+        const bool isObserved = input.observedEntity >= 1 && row.entity == input.observedEntity;
+        const bool medicFullUber = row.medic && row.chargeKnown && row.alive &&
+            (row.chargePercent >= 100 || row.chargeFraction >= 1.0) && !row.chargeActive;
+
+        constexpr float kSlotBg[] = {0.078f, 0.086f, 0.102f, 0.90f};
+        constexpr float kSlotDeadBg[] = {0.078f, 0.086f, 0.102f, 0.62f};
+        constexpr float kBlackBorder[] = {0.0f, 0.0f, 0.0f, 0.95f};
+        constexpr float kGoldGlow[] = {1.0f, 0.831f, 0.302f, 0.32f};
+        constexpr float kGoldStart[] = {0.941f, 0.725f, 0.196f, 0.96f};
+        constexpr float kGoldEnd[] = {0.788f, 0.549f, 0.078f, 0.96f};
+        constexpr float kGoldText[] = {0.094f, 0.078f, 0.051f, 1.0f};
+        constexpr float kBluFill0[] = {0.294f, 0.518f, 0.722f, 0.95f};
+        constexpr float kBluFill1[] = {0.216f, 0.408f, 0.580f, 0.95f};
+        constexpr float kRedFill0[] = {0.788f, 0.251f, 0.251f, 0.95f};
+        constexpr float kRedFill1[] = {0.639f, 0.173f, 0.173f, 0.95f};
+        constexpr float kBluStatusCol[] = {0.459f, 0.722f, 0.941f, 1.0f};
+        constexpr float kRedStatusCol[] = {1.0f, 0.471f, 0.471f, 1.0f};
+        constexpr float kOverBarCol[] = {0.659f, 0.941f, 1.0f, 1.0f};
+        constexpr float kOverTextCol[] = {0.710f, 0.957f, 1.0f, 1.0f};
+        constexpr float kLowBarCol[] = {1.0f, 0.310f, 0.271f, 1.0f};
+        constexpr float kGoldBarCol[] = {1.0f, 0.831f, 0.302f, 1.0f};
+
+        if (medicFullUber) {
+          pushBorderRect(draw.primitives, rx - 2.0f, ry - 2.0f, rw + 4.0f, rh + 4.0f, 2.0f, kGoldGlow);
+        }
+        pushRect(draw.primitives, rx, ry, rw, rh, row.alive ? kSlotBg : kSlotDeadBg);
+
+        if (medicFullUber) {
+          pushGradientRectH(draw.primitives, rx, ry, rw, rh, kGoldStart, kGoldEnd, 10);
+        } else if (row.alive && row.healthKnown && row.maxHealth > 0) {
+          const float frac = clampf(row.healthFraction, 0.0, 1.0);
+          const float fillW = rw * frac;
+          if (team == 3) {
+            pushGradientRectH(draw.primitives, rx, ry, fillW, rh, kBluFill0, kBluFill1, 8);
+          } else {
+            pushGradientRectH(draw.primitives, rx + (rw - fillW), ry, fillW, rh, kRedFill1, kRedFill0, 8);
+          }
+        }
+
+        const float statusH = (std::max)(2.0f, static_cast<float>(std::lround(3.0 * s)));
+        const float statusY = ry + rh - statusH;
+        if (row.medic && row.chargeKnown && row.alive) {
+          const float cFrac = row.chargeActive
+              ? clampf(row.chargeSeconds / 8.0, 0.0, 1.0)
+              : clampf(row.chargeFraction, 0.0, 1.0);
+          const float* const barCol = row.chargeActive ? kChargeActiveColour : kGoldBarCol;
+          pushRect(draw.primitives, rx, statusY, rw * cFrac, statusH, barCol);
+        } else if (row.alive && row.healthKnown && row.maxHealth > 0) {
+          const float* const barCol = row.overheal ? kOverBarCol
+              : (row.low ? kLowBarCol : (team == 3 ? kBluStatusCol : kRedStatusCol));
+          pushRect(draw.primitives, rx, statusY, rw, statusH, barCol);
+        }
+
+        pushBorderRect(draw.primitives, rx, ry, rw, rh, 1.0f, kBlackBorder);
+        if (isObserved) {
+          constexpr float kWhiteFrame[] = {1.0f, 1.0f, 1.0f, 1.0f};
+          const float frameW = (std::max)(1.5f, static_cast<float>(1.5 * s));
+          pushBorderRect(draw.primitives, rx, ry, rw, rh, frameW, kWhiteFrame);
+        }
+
+        float iconX = rx + 8.0f * static_cast<float>(s);
         const float iconY = ry + (rh - chipBox) * 0.5f;
         pushRect(draw.primitives, iconX, iconY, chipBox, chipBox, kBarTrackColour);
         std::vector<OverviewClassChip> cells;
@@ -483,70 +534,37 @@ BroadcastHudDraw broadcastHudCompose(const BroadcastHudInput& input) {
         const float textX = iconX + chipBox + 7.0f * static_cast<float>(s);
         const float nameW = rw - (textX - rx) - 62.0f * static_cast<float>(s);
         const std::string label = player.nameKnown && !player.name.empty() ? player.name : "?";
-        pushText(draw.primitives, textX, ry + 4.0f * static_cast<float>(s), nameSize, label,
-          row.alive ? kTextColour : kDeadColour, HudTextAlign::Left, nameW);
-        // Right column of the row: health, or for a medic the charge, or the
-        // respawn countdown when the player is dead.
+        const float* const nameCol = medicFullUber ? kGoldText
+            : (row.alive ? kTextColour : kDeadColour);
+        const float textTop = ry + (rh - nameSize) * 0.5f - 1.0f;
+        pushText(draw.primitives, textX, textTop, nameSize, label,
+          nameCol, HudTextAlign::Left, nameW);
+
         const float rightX = rx + rw - 8.0f * static_cast<float>(s);
         if (!row.alive) {
-          char buffer[24];
-          if (row.deathKnown) {
-            std::snprintf(buffer, sizeof(buffer), "%.0fs", row.deadSeconds);
-          } else {
-            std::snprintf(buffer, sizeof(buffer), "dead");
-          }
-          pushText(draw.primitives, rightX, ry + 4.0f * static_cast<float>(s), nameSize, buffer,
+          pushText(draw.primitives, rightX, textTop, nameSize, "阵亡",
             kDeadColour, HudTextAlign::Right, 52.0f * static_cast<float>(s));
         } else if (row.medic && row.chargeKnown) {
-          // The uber cell (design section 9.2): kind letter and charge while the
-          // gun builds, then the seconds left while it fires. The percent is the
-          // gun's own m_flChargeLevel, not a prediction.
           char buffer[32];
           if (row.chargeActive) {
             std::snprintf(buffer, sizeof(buffer), "%.1fs", row.chargeSeconds);
           } else {
-            std::snprintf(buffer, sizeof(buffer), "%s%d%%", chargeKindLetter(row.chargeKind),
-              row.chargePercent);
+            std::snprintf(buffer, sizeof(buffer), "%d%%", row.chargePercent);
           }
-          pushText(draw.primitives, rightX, ry + 4.0f * static_cast<float>(s), nameSize, buffer,
-            row.chargeActive ? kChargeActiveColour
-              : (row.chargeFraction >= 1.0 ? kChargeReadyColour : kChargeColour),
+          pushText(draw.primitives, rightX, textTop, nameSize, buffer,
+            medicFullUber ? kGoldText
+              : (row.chargeActive ? kChargeActiveColour : kGoldBarCol),
             HudTextAlign::Right, 52.0f * static_cast<float>(s), HudTextFont::UiBold);
         } else if (row.healthKnown) {
-          pushText(draw.primitives, rightX, ry + 4.0f * static_cast<float>(s), nameSize,
+          pushText(draw.primitives, rightX, textTop, nameSize,
             std::to_string(row.health),
-            row.overheal ? kHealthOverColour : (row.low ? kHealthLowColour : kTextColour),
-            HudTextAlign::Right, 52.0f * static_cast<float>(s));
+            row.overheal ? kOverTextCol : (row.low ? kLowBarCol : kTextColour),
+            HudTextAlign::Right, 52.0f * static_cast<float>(s), HudTextFont::UiBold);
         } else {
-          pushText(draw.primitives, rightX, ry + 4.0f * static_cast<float>(s), nameSize, "?",
+          pushText(draw.primitives, rightX, textTop, nameSize, "?",
             kMutedColour, HudTextAlign::Right, 52.0f * static_cast<float>(s));
         }
-        // The bar under the name: charge for a medic's row, health for everybody
-        // else. Three pixels is enough to read a fraction at broadcast distance and
-        // small enough that it is not mistaken for the HP bar of the game's HUD.
-        const float trackY = ry + rh - 6.0f * static_cast<float>(s);
-        const float trackW = rw - 18.0f * static_cast<float>(s);
-        pushRect(draw.primitives, rx + 9.0f * static_cast<float>(s), trackY, trackW,
-          std::max(2.0f, static_cast<float>(3.0 * s)), kBarTrackColour);
-        if (row.medic && row.chargeKnown) {
-          // While the uber fires the bar IS the uber: full at the rising edge and
-          // shrinking with the seconds left, so the bar and the cell count down
-          // together instead of one lying about the other.
-          const float fraction = row.chargeActive
-            ? clampf(row.chargeSeconds / 8.0, 0.0, 1.0)
-            : clampf(row.chargeFraction, 0.0, 1.0);
-          const float* const colour = row.chargeActive ? kChargeActiveColour
-            : (row.chargeFraction >= 1.0 ? kChargeReadyColour : kChargeColour);
-          pushRect(draw.primitives, rx + 9.0f * static_cast<float>(s), trackY,
-            trackW * fraction, std::max(2.0f, static_cast<float>(3.0 * s)), colour);
-        } else if (row.healthKnown && row.maxHealth > 0) {
-          pushRect(draw.primitives, rx + 9.0f * static_cast<float>(s), trackY,
-            trackW * clampf(row.healthFraction, 0.0, 1.0),
-            std::max(2.0f, static_cast<float>(3.0 * s)),
-            row.overheal ? kHealthOverColour : (row.low ? kHealthLowColour : kHealthGoodColour));
-        }
         ++draw.rowsDrawn;
-      } else {
         ++draw.rowsClipped;
       }
       draw.rows.push_back(std::move(row));
@@ -560,7 +578,7 @@ BroadcastHudDraw broadcastHudCompose(const BroadcastHudInput& input) {
   // ---- the followed player's box. Fullscreen layout places it bottom-right
   // alongside ammo/HP/uber (clear of bottom-center objectives); windowed
   // broadcast keeps the legacy bottom-centre placement.
-  if (input.observedEntity >= 1) {
+  if (input.showObservedCard && input.observedEntity >= 1) {
     draw.observedW = static_cast<int>(std::lround((input.fullscreenLayout ? 280.0 : 260.0) * s));
     draw.observedH = static_cast<int>(std::lround((input.fullscreenLayout ? 68.0 : 56.0) * s));
     draw.observedX = input.fullscreenLayout
@@ -618,10 +636,9 @@ BroadcastHudDraw broadcastHudCompose(const BroadcastHudInput& input) {
         if (gun != nullptr && gun->chargeKnown) {
           char buffer[40];
           if (gun->chargeRelease) {
-            std::snprintf(buffer, sizeof(buffer), "%s %.1fs", chargeKindLetter(gun->kind),
-              gun->uberSeconds);
+            std::snprintf(buffer, sizeof(buffer), "%.1fs", gun->uberSeconds);
           } else {
-            std::snprintf(buffer, sizeof(buffer), "%s %d%%", chargeKindLetter(gun->kind),
+            std::snprintf(buffer, sizeof(buffer), "%d%%",
               static_cast<int>(std::lround(gun->chargeLevel * 100.0)));
           }
           pushText(draw.primitives, ox + ow - 12.0f * static_cast<float>(s),

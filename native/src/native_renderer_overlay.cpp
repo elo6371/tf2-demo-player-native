@@ -8,6 +8,7 @@
 
 #include "entity_model.h"
 #include "hud_font.h"
+#include "gameplay_effects.h"
 
 #include <algorithm>
 #include <array>
@@ -158,19 +159,25 @@ void Renderer::setProjectileTimeline(const std::vector<ProjectileTimelineEvent>&
 // tick and the same retained rows produce the same vertices, with no dependence
 // on how long the process has been running.
 // ===========================================================================
+void Renderer::clearProjectileTrack() {
+  projectileTrackVertexCount_ = 0;
+  projectileTrackPointCount_ = 0;
+  projectileTrackScratchVertices_.clear();
+  projectileTrackRingScratch_.clear();
+  lastProjectileTrackTick_ = -1;
+}
+
 void Renderer::setProjectileTrackPoints(const std::vector<ProjectileTrackPoint>& points,
-  [[maybe_unused]] std::int32_t tick) {
+  std::int32_t tick) {
   projectileTrackVertexCount_ = 0;
   projectileTrackPointCount_ = points.size();
+  if (lastProjectileTrackTick_ >= 0 && (tick < lastProjectileTrackTick_ || (tick - lastProjectileTrackTick_) > 32)) {
+    projectileTrackScratchVertices_.clear();
+    projectileTrackRingScratch_.clear();
+  }
+  lastProjectileTrackTick_ = tick;
   if (!device_ || !worldBoundsValid_ || points.size() < 2) return;
 
-  std::vector<WorldVertex> vertices;
-  vertices.reserve(std::min<std::size_t>(points.size() * 2u, 65536u));
-
-  // The same map-to-box transform every other world vertex goes through. A trail
-  // at a different scale from the world it sits in would still look plausible in
-  // isolation, which is why this is the renderer's own normalisation and not a
-  // second copy.
   const auto normalize = [this](float x, float y, float z) {
     return DirectX::XMFLOAT3(
       (x - worldCenterX_) * worldHorizontalScale_,
@@ -178,51 +185,63 @@ void Renderer::setProjectileTrackPoints(const std::vector<ProjectileTrackPoint>&
       (z - worldMinZ_) * worldHorizontalScale_ + 0.1f);
   };
 
-  // A LINE LIST, two vertices per segment, one segment per adjacent observed
-  // pair. Adjacent means adjacent IN THE ARRAY, which the caller has already
-  // ordered by tick within one lifetime; a jump between two projectile lifetimes
-  // would otherwise be drawn as a segment across the map, which is the slot-reuse
-  // defect showing up again as a line.
-  const float kLingerTicks = 33.0f;
-  for (std::size_t i = 1; i < points.size(); ++i) {
-    const auto& previous = points[i - 1];
-    const auto& current = points[i];
-    // A lifetime change must never be joined.
-    if (previous.entityIndex != current.entityIndex || previous.generation != current.generation) continue;
-    if (std::abs(current.ageTicks - previous.ageTicks) > current.maxGapTicks) continue;
+  thread_local std::vector<TrajectorySubdivPoint> subdivPoints;
+  buildCatmullRomTrajectory(points, 5, subdivPoints);
+  if (subdivPoints.size() < 2) return;
 
-    const auto start = normalize(previous.x, previous.y, previous.z);
-    const auto end = normalize(current.x, current.y, current.z);
+  auto& vertices = projectileTrackScratchVertices_;
+  vertices.clear();
+  constexpr float kFadeTicks = 26.67f;  // ~0.40s at 66.67 tick/s
+  const float halfWorld = 2.6f * worldHorizontalScale_;
 
-    // Colour fades with age: a fresh segment is bright, and a segment at the
-    // linger limit is nearly gone. Alpha, not size, because the pass blends.
-    const float age = current.ageTicks < 0.0f ? 0.0f : current.ageTicks;
-    const float fade = age >= kLingerTicks ? 0.0f : (1.0f - age / kLingerTicks);
-    const float alpha = 0.58f + 0.42f * fade;
-    const auto team = current.team == 2 || current.team == 3 ? current.team : previous.team;
-    const float color[4] = {team == 3 ? 0.12f : 1.0f,
-                           team == 2 ? 0.16f : (team == 3 ? 0.55f : 0.72f),
-                           team == 3 ? 1.0f : (team == 2 ? 0.12f : 0.25f), alpha};
+  auto pushRibVert = [&](const DirectX::XMFLOAT3& p, const DirectX::XMFLOAT3& along,
+                         const float c[4], float sideSign) {
+    TrajectoryRibbonVertex v{};
+    v.x = p.x; v.y = p.y; v.z = p.z;
+    v.r = c[0]; v.g = c[1]; v.b = c[2]; v.a = c[3];
+    v.u = halfWorld; v.v = sideSign;
+    v.nx = along.x; v.ny = along.y; v.nz = along.z;
+    vertices.push_back(v);
+  };
 
-    vertices.push_back({start.x, start.y, start.z, color[0], color[1], color[2], color[3],
-                        0.0f, 0.0f, 0.0f, 1.0f, 0.0f});
-    vertices.push_back({end.x, end.y, end.z, color[0], color[1], color[2], color[3],
-                        0.0f, 0.0f, 0.0f, 1.0f, 0.0f});
-    if (vertices.size() >= 65536u) break;
+  for (std::size_t i = 1; i < subdivPoints.size(); ++i) {
+    const auto& prev = subdivPoints[i - 1];
+    const auto& curr = subdivPoints[i];
+    if (!curr.continuousFromPrev) continue;
+
+    const auto start = normalize(prev.x, prev.y, prev.z);
+    const auto end = normalize(curr.x, curr.y, curr.z);
+    const DirectX::XMFLOAT3 along{end.x - start.x, end.y - start.y, end.z - start.z};
+
+    const float agePrev = prev.ageTicks < 0.0f ? 0.0f : prev.ageTicks;
+    const float ageCurr = curr.ageTicks < 0.0f ? 0.0f : curr.ageTicks;
+    const float fadePrev = std::clamp(1.0f - agePrev / kFadeTicks, 0.0f, 1.0f);
+    const float fadeCurr = std::clamp(1.0f - ageCurr / kFadeTicks, 0.0f, 1.0f);
+    if (fadePrev <= 0.0f && fadeCurr <= 0.0f) continue;
+
+    const auto team = curr.team == 2 || curr.team == 3 ? curr.team : prev.team;
+    const float baseR = team == 3 ? 0.14f : 1.0f;
+    const float baseG = team == 2 ? 0.22f : (team == 3 ? 0.58f : 0.74f);
+    const float baseB = team == 3 ? 1.0f : (team == 2 ? 0.16f : 0.28f);
+    const float c0[4] = {baseR, baseG, baseB, 0.92f * fadePrev};
+    const float c1[4] = {baseR, baseG, baseB, 0.92f * fadeCurr};
+
+    pushRibVert(start, along, c0, -1.0f);
+    pushRibVert(end, along, c1, -1.0f);
+    pushRibVert(end, along, c1, +1.0f);
+    pushRibVert(start, along, c0, -1.0f);
+    pushRibVert(end, along, c1, +1.0f);
+    pushRibVert(start, along, c0, +1.0f);
+    if (vertices.size() >= 65532u) break;
   }
   if (vertices.empty()) return;
 
   if (!projectileTrackVertexBuffer_ || projectileTrackVertexCapacity_ < vertices.size()) {
     D3D11_BUFFER_DESC description{};
-    description.ByteWidth = static_cast<UINT>(vertices.size() * sizeof(WorldVertex));
+    description.ByteWidth = static_cast<UINT>(std::max<std::size_t>(vertices.size(), 4096u) * sizeof(TrajectoryRibbonVertex));
     description.Usage = D3D11_USAGE_DYNAMIC;
     description.BindFlags = D3D11_BIND_VERTEX_BUFFER;
     description.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    // F0-c: the replacement is built in a temporary and swapped in only once
-    // the device accepted it. Releasing the old buffer as an argument to
-    // CreateBuffer -- which is what this did -- destroys it before the call is
-    // even attempted, so a refusal leaves no buffer at all while the capacity
-    // still claims there is one.
     Microsoft::WRL::ComPtr<ID3D11Buffer> trackBufferResultTemporary;
     const HRESULT trackBufferResult = resourceFaultHit("overlay.track.createbuffer")
       ? static_cast<HRESULT>(E_OUTOFMEMORY)
@@ -236,11 +255,11 @@ void Renderer::setProjectileTrackPoints(const std::vector<ProjectileTrackPoint>&
       return;
     }
     projectileTrackVertexBuffer_ = std::move(trackBufferResultTemporary);
-    projectileTrackVertexCapacity_ = vertices.size();
+    projectileTrackVertexCapacity_ = std::max<std::size_t>(vertices.size(), 4096u);
   }
   D3D11_MAPPED_SUBRESOURCE mapped{};
   if (FAILED(context_->Map(projectileTrackVertexBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
-  std::memcpy(mapped.pData, vertices.data(), vertices.size() * sizeof(WorldVertex));
+  std::memcpy(mapped.pData, vertices.data(), vertices.size() * sizeof(TrajectoryRibbonVertex));
   context_->Unmap(projectileTrackVertexBuffer_.Get(), 0);
   projectileTrackVertexCount_ = static_cast<UINT>(vertices.size());
 }
@@ -248,6 +267,7 @@ void Renderer::setProjectileTrackPoints(const std::vector<ProjectileTrackPoint>&
 void Renderer::setCpuParticleTimeline(const std::vector<ProjectileTimelineEvent>& events, std::int32_t tick) {
   if (!device_ || !worldBoundsValid_) return;
   constexpr std::int32_t lifetimeTicks = 8;
+  constexpr std::int32_t debrisLifetimeTicks = 67;
   std::vector<WorldVertex> particles;
   particles.reserve(4096);
   const auto normalize = [this](float x, float y, float z) {
@@ -256,24 +276,20 @@ void Renderer::setCpuParticleTimeline(const std::vector<ProjectileTimelineEvent>
       (z - worldMinZ_) * worldHorizontalScale_ + 0.1f);
   };
   for (const auto& event : events) {
-    if (event.tick > tick || event.tick < tick - lifetimeTicks || !event.hasOrigin) continue;
-    const float age = static_cast<float>(tick - event.tick) / static_cast<float>(lifetimeTicks);
+    const std::int32_t maxAge = event.className == "BuildingDestroyed" ? debrisLifetimeTicks : lifetimeTicks;
+    if (event.tick > tick || event.tick < tick - maxAge || !event.hasOrigin) continue;
+    const float age = static_cast<float>(tick - event.tick) / static_cast<float>(maxAge);
     if (event.className == "BuildingDestroyed") {
-      constexpr float directions[][3] = {
-        {1, 0, 0.6f}, {-1, 0, 0.6f}, {0, 1, 0.6f}, {0, -1, 0.6f}, {0, 0, 1}
-      };
-      const float reach = 12.0f + age * 36.0f;
-      const float fade = 1.0f - age;
-      for (const auto& d : directions) {
-        const auto point = [&](float distance) {
-          return normalize(event.origin[0] + d[0] * distance, event.origin[1] + d[1] * distance,
-            event.origin[2] + d[2] * distance);
-        };
-        const auto a = point(reach * 0.65f);
-        const auto b = point(reach);
-        particles.push_back({a.x,a.y,a.z,fade,0.6f*fade,0.1f*fade,1,0,0,0,1,0});
-        particles.push_back({b.x,b.y,b.z,fade,0.3f*fade,0.05f*fade,1,0,0,0,1,0});
+      const auto debris = simulateBuildingDebris(
+        event.tick, tick, 66.666667, event.origin,
+        event.hasOwner ? static_cast<std::int32_t>(event.owner) : 0);
+      for (const auto& seg : debris) {
+        const auto a = normalize(seg.start[0], seg.start[1], seg.start[2]);
+        const auto b = normalize(seg.end[0], seg.end[1], seg.end[2]);
+        particles.push_back({a.x, a.y, a.z, seg.color[0], seg.color[1], seg.color[2], seg.color[3], 0, 0, 0, 1, 0});
+        particles.push_back({b.x, b.y, b.z, seg.color[0], seg.color[1], seg.color[2], seg.color[3], 0, 0, 0, 1, 0});
       }
+      continue;
     } else if (event.className == "CTETFExplosion" || event.className == "CTEExplosion") {
       const float radius = event.hasRadius ? std::clamp(static_cast<float>(event.radius), 8.0f, 256.0f) : 16.0f;
       const auto a = normalize(event.origin[0], event.origin[1], event.origin[2]);
@@ -749,36 +765,42 @@ bool Renderer::drawGameplayFxPass(const DirectX::XMFLOAT4X4& mvp,
   // then additive (fire, beams, sparks) over it.
   std::vector<WorldVertex> groups[2];
   constexpr std::size_t kMaxVertices = 98304;
-  const auto vertex = [](XMFLOAT3 p, const float c[4], float u, float v) {
+  const auto vertex = [](XMFLOAT3 p, const float c[4], float u, float v, float isFlame, float isRing) {
     WorldVertex out{};
     out.x = p.x; out.y = p.y; out.z = p.z;
     out.r = c[0]; out.g = c[1]; out.b = c[2]; out.a = c[3];
     out.u = u; out.v = v;
-    out.nx = 0.0f; out.ny = 0.0f; out.nz = 1.0f;
+    out.nx = isFlame; out.ny = isRing; out.nz = 1.0f;
     return out;
   };
   const auto quad = [&](std::vector<WorldVertex>& out, XMFLOAT3 p0, XMFLOAT3 p1, XMFLOAT3 p2, XMFLOAT3 p3,
-                        const float c[4], bool ribbon) {
+                        const float c[4], bool ribbon, bool isFlame, bool isRing) {
     // p0..p3 counter-clockwise; the rasterizer culls nothing, so winding is free.
     const float u0 = ribbon ? 0.5f : 0.0f;
     const float u1 = ribbon ? 0.5f : 1.0f;
-    out.push_back(vertex(p0, c, u0, 0.0f));
-    out.push_back(vertex(p1, c, u1, 0.0f));
-    out.push_back(vertex(p2, c, u1, 1.0f));
-    out.push_back(vertex(p0, c, u0, 0.0f));
-    out.push_back(vertex(p2, c, u1, 1.0f));
-    out.push_back(vertex(p3, c, u0, 1.0f));
+    const float fl = isFlame ? 1.0f : 0.0f;
+    const float rg = isRing ? 1.0f : 0.0f;
+    out.push_back(vertex(p0, c, u0, 0.0f, fl, rg));
+    out.push_back(vertex(p1, c, u1, 0.0f, fl, rg));
+    out.push_back(vertex(p2, c, u1, 1.0f, fl, rg));
+    out.push_back(vertex(p0, c, u0, 0.0f, fl, rg));
+    out.push_back(vertex(p2, c, u1, 1.0f, fl, rg));
+    out.push_back(vertex(p3, c, u0, 1.0f, fl, rg));
   };
   std::size_t total = 0;
   for (const auto& sprite : gameplayFxList_.sprites) {
     if (total + 6 > kMaxVertices) { ++gameplayFxReading_.truncated; continue; }
     const XMFLOAT3 c = normalize(sprite.center);
     const float r = sprite.radius * fxScale;
-    const XMFLOAT3 dx = mulv(right, r);
-    const XMFLOAT3 dy = mulv(up, r);
+    const float cs = std::cos(sprite.spin);
+    const float sn = std::sin(sprite.spin);
+    const XMFLOAT3 rAxis = addv(mulv(right, cs), mulv(up, sn));
+    const XMFLOAT3 uAxis = subv(mulv(up, cs), mulv(right, sn));
+    const XMFLOAT3 dx = mulv(rAxis, r);
+    const XMFLOAT3 dy = mulv(uAxis, r);
     auto& out = groups[sprite.blend == FxBlend::Alpha ? 0 : 1];
     quad(out, subv(subv(c, dx), dy), subv(addv(c, dx), dy), addv(addv(c, dx), dy), addv(subv(c, dx), dy),
-      sprite.color, false);
+      sprite.color, false, sprite.isFlame, sprite.isRing);
     total += 6;
     ++gameplayFxReading_.sprites;
   }
@@ -822,7 +844,7 @@ bool Renderer::drawGameplayFxPass(const DirectX::XMFLOAT4X4& mvp,
     const XMFLOAT3 side = unitv(crossv(along, subv(middle, eye)), right);
     const XMFLOAT3 half = mulv(side, 0.5f * ribbon.width * fxScale);
     auto& out = groups[ribbon.blend == FxBlend::Alpha ? 0 : 1];
-    quad(out, subv(a, half), subv(b, half), addv(b, half), addv(a, half), ribbon.color, true);
+    quad(out, subv(a, half), subv(b, half), addv(b, half), addv(a, half), ribbon.color, true, false, false);
     total += 6;
     ++gameplayFxReading_.ribbons;
   }
@@ -866,9 +888,34 @@ bool Renderer::drawGameplayFxPass(const DirectX::XMFLOAT4X4& mvp,
     DirectX::XMFLOAT4 cameraPositionAndExpand;
     DirectX::XMFLOAT4 mode;
   } constants{};
+  if (!flameSpriteSrv_) {
+    constexpr UINT kSize = 64;
+    std::vector<std::uint8_t> rgba(static_cast<std::size_t>(kSize) * kSize * 4u, 255u);
+    for (UINT y = 0; y < kSize; ++y) {
+      for (UINT x = 0; x < kSize; ++x) {
+        const float fx = (static_cast<float>(x) + 0.5f) / static_cast<float>(kSize) * 2.0f - 1.0f;
+        const float fy = (static_cast<float>(y) + 0.5f) / static_cast<float>(kSize) * 2.0f - 1.0f;
+        const float r = std::sqrt(fx * fx + fy * fy);
+        const float angle = std::atan2(fy, fx);
+        const float turb = 0.82f + 0.18f * std::sin(angle * 3.0f + r * 5.0f) * std::cos(angle * 5.0f - r * 3.0f);
+        const float alpha = std::clamp((1.0f - r) * turb, 0.0f, 1.0f);
+        const float v = alpha * alpha;
+        const std::size_t idx = (static_cast<std::size_t>(y) * kSize + x) * 4u;
+        rgba[idx + 0] = 255u;
+        rgba[idx + 1] = 255u;
+        rgba[idx + 2] = 255u;
+        rgba[idx + 3] = static_cast<std::uint8_t>(std::clamp(v * 255.0f, 0.0f, 255.0f));
+      }
+    }
+    setFlameSpriteTexture(rgba, kSize, kSize);
+  }
+  const bool useSoftDepth = (depthCopyTexture_ && depthCopySrv_ && depthTexture_ && !multisampleScene_);
+  if (useSoftDepth) {
+    context_->CopyResource(depthCopyTexture_.Get(), depthTexture_.Get());
+  }
   constants.mvp = mvp;
   constants.cameraPositionAndExpand = DirectX::XMFLOAT4(eye.x, eye.y, eye.z, 0.0f);
-  constants.mode = DirectX::XMFLOAT4(0.0f, 0.0f, 0.0f, 0.0f);
+  constants.mode = DirectX::XMFLOAT4(0.0f, 0.0f, useSoftDepth ? 1.0f : 0.0f, 0.0f);
   context_->UpdateSubresource(overlayConstants_.Get(), 0, nullptr, &constants, 0, 0);
 
   const UINT stride = sizeof(WorldVertex), offset = 0;
@@ -881,6 +928,10 @@ bool Renderer::drawGameplayFxPass(const DirectX::XMFLOAT4X4& mvp,
   context_->VSSetConstantBuffers(0, 1, &constantsBuffer);
   context_->PSSetShader(gameplayFxPixelShader_.Get(), nullptr, 0);
   context_->PSSetConstantBuffers(0, 1, &constantsBuffer);
+  ID3D11ShaderResourceView* srvs[2] = {flameSpriteSrv_.Get(), useSoftDepth ? depthCopySrv_.Get() : nullptr};
+  context_->PSSetShaderResources(0, 2, srvs);
+  ID3D11SamplerState* fxSampler = sampler_.Get();
+  context_->PSSetSamplers(0, 1, &fxSampler);
   context_->RSSetState(overlayRasterizerState_.Get());
   context_->OMSetDepthStencilState(overlayDepthTestedState_.Get(), 0);
   noteDepthState("gameplayfx:tested-nowrite");
@@ -897,6 +948,8 @@ bool Renderer::drawGameplayFxPass(const DirectX::XMFLOAT4X4& mvp,
     context_->Draw(additiveCount, alphaCount);
     ++gameplayFxReading_.drawCalls;
   }
+  ID3D11ShaderResourceView* nullSrvs[2] = {nullptr, nullptr};
+  context_->PSSetShaderResources(0, 2, nullSrvs);
   // Put back what the passes after this one expect: no blending, the world's
   // depth state, the world's rasterizer.
   context_->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
@@ -906,6 +959,66 @@ bool Renderer::drawGameplayFxPass(const DirectX::XMFLOAT4X4& mvp,
   gameplayFxReading_.vertices = vertices.size();
   gameplayFxReading_.drew = gameplayFxReading_.drawCalls > 0;
   return gameplayFxReading_.drew;
+}
+
+void Renderer::setHeatVignetteStrength(float strength, float timeSeconds) {
+  heatVignetteStrength_ = std::clamp(strength, 0.0f, 1.0f);
+  heatVignetteTime_ = timeSeconds;
+}
+
+void Renderer::setFlameSpriteTexture(const std::vector<std::uint8_t>& rgba, UINT width, UINT height) {
+  if (!device_ || rgba.empty() || width == 0 || height == 0) return;
+  if (rgba.size() < static_cast<std::size_t>(width) * height * 4u) return;
+  D3D11_TEXTURE2D_DESC desc{};
+  desc.Width = width;
+  desc.Height = height;
+  desc.MipLevels = 1;
+  desc.ArraySize = 1;
+  desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  desc.SampleDesc.Count = 1;
+  desc.Usage = D3D11_USAGE_IMMUTABLE;
+  desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  D3D11_SUBRESOURCE_DATA initData{};
+  initData.pSysMem = rgba.data();
+  initData.SysMemPitch = width * 4u;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+  if (SUCCEEDED(device_->CreateTexture2D(&desc, &initData, tex.GetAddressOf()))
+      && SUCCEEDED(device_->CreateShaderResourceView(tex.Get(), nullptr, srv.GetAddressOf()))) {
+    flameSpriteTexture_ = std::move(tex);
+    flameSpriteSrv_ = std::move(srv);
+  }
+}
+
+bool Renderer::drawHeatVignettePass() {
+  if (!settings_.burningVignette || !(heatVignetteStrength_ > 0.001f)) return false;
+  if (!device_ || !context_ || !heatVignetteVertexShader_ || !heatVignettePixelShader_
+      || !overlayConstants_ || !worldAlphaBlendState_ || !overlayRasterizerState_
+      || !overlayDepthTestedState_) {
+    return false;
+  }
+  struct HvConstantsData {
+    DirectX::XMFLOAT4X4 mvp;
+    DirectX::XMFLOAT4 cameraPositionAndExpand;
+    DirectX::XMFLOAT4 mode;
+  } constants{};
+  constants.mode = DirectX::XMFLOAT4(heatVignetteStrength_, heatVignetteTime_, 0.0f, 0.0f);
+  context_->UpdateSubresource(overlayConstants_.Get(), 0, nullptr, &constants, 0, 0);
+  auto* cb = overlayConstants_.Get();
+  context_->IASetInputLayout(nullptr);
+  context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  context_->VSSetShader(heatVignetteVertexShader_.Get(), nullptr, 0);
+  context_->PSSetShader(heatVignettePixelShader_.Get(), nullptr, 0);
+  context_->PSSetConstantBuffers(0, 1, &cb);
+  context_->RSSetState(overlayRasterizerState_.Get());
+  context_->OMSetDepthStencilState(overlayDepthTestedState_.Get(), 0);
+  const float blendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  context_->OMSetBlendState(worldAlphaBlendState_.Get(), blendFactor, 0xffffffffu);
+  context_->Draw(3, 0);
+  context_->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
+  context_->OMSetDepthStencilState(depthStencilState_.Get(), 0);
+  context_->RSSetState(worldBackfaceCull_ ? rasterizerState_.Get() : worldNoCullRasterizerState_.Get());
+  return true;
 }
 
 // ===========================================================================

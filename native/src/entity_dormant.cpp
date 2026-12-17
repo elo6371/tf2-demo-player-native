@@ -172,16 +172,35 @@ bool isEntityInPvsAtTick(const DemoNetworkSummary& summary,
   return tick >= span.enterTick && tick < span.leaveTick;
 }
 
+bool isStaticMapObjectClass(const std::string& className) {
+  if (className.empty()) return false;
+  if (className == "CDynamicProp" || className.rfind("CDynamicPropAlias_", 0) == 0
+      || className == "CPhysicsProp" || className == "CPhysicsPropMultiplayer"
+      || className == "CBasePropDoor" || className == "CPropVehicleDriveable"
+      || className == "CFuncBrush" || className == "CFuncDoor" || className == "CBaseDoor"
+      || className == "CFuncTrackTrain" || className == "CFuncRotating"
+      || className == "CFuncIllusionary" || className == "CFuncReflectiveGlass"
+      || className == "CFuncConveyor" || className == "CFuncSimpleLadder"
+      || className == "CObjectCartDispenser" || className == "CTeamTrainWatcher"
+      || className.rfind("CItemHealthKit", 0) == 0
+      || className.rfind("CItemAmmoPack", 0) == 0) {
+    return true;
+  }
+  return false;
+}
+
 bool isEntityCulledOutOfPvs(const DemoRecordingClassification& recording,
                             const DemoNetworkSummary& summary,
                             std::size_t entityIndex,
                             std::int32_t serverTick,
                             const std::vector<std::uint8_t>* dormantByIndex,
                             const std::vector<EntityState>* states) {
+  // T6.1: Only POV recordings have client-side PVS culling semantics; STV/Replay
+  // recordings carry the full server view.
+  if (recording.kind != DemoRecordingKind::Pov) return false;
   // T5.3 Recorder invariant: on a POV demo, the recording player stays inPvs
   // while alive even if client-side prediction or unusual delta timing occurs.
-  if (recording.kind == DemoRecordingKind::Pov
-      && recording.recorderEntityIndex > 0
+  if (recording.recorderEntityIndex > 0
       && static_cast<std::size_t>(recording.recorderEntityIndex) == entityIndex) {
     bool alive = true;
     if (states && entityIndex < states->size() && (*states)[entityIndex].classId >= 0) {
@@ -192,12 +211,23 @@ bool isEntityCulledOutOfPvs(const DemoRecordingClassification& recording,
     }
     if (alive) return false;
   }
-  if (dormantByIndex && !entityDormantShouldDraw(*dormantByIndex, entityIndex)) {
-    return true;
+  // T6.11: In POV recordings, static map objects (props, doors, func_brush, pickups)
+  // leave the recorder's PVS when the recorder turns away; keep them rendered at
+  // their last-known pose rather than disappearing in free-cam/replay views.
+  if (states && entityIndex < states->size() && (*states)[entityIndex].classId >= 0) {
+    const std::int32_t cid = (*states)[entityIndex].classId;
+    for (const auto& schema : summary.serverClassSchemas) {
+      if (static_cast<std::int32_t>(schema.id) == cid && isStaticMapObjectClass(schema.name)) return false;
+    }
   }
-  if (summary.entityPvsSpansBuilt && serverTick >= 0
-      && !isEntityInPvsAtTick(summary, entityIndex, serverTick)) {
-    return true;
+  const bool dormantFlag = dormantByIndex && !entityDormantShouldDraw(*dormantByIndex, entityIndex);
+  if (dormantFlag) return true;
+  if (summary.entityPvsSpansBuilt && serverTick >= 0) {
+    if (entityIndex < summary.entityPvsSpans.size() && summary.entityPvsSpans[entityIndex].empty()
+        && states && entityIndex < states->size() && (*states)[entityIndex].classId >= 0) {
+      return false;
+    }
+    if (!isEntityInPvsAtTick(summary, entityIndex, serverTick)) return true;
   }
   return false;
 }

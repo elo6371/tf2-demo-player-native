@@ -89,6 +89,7 @@ struct BroadcastHudInput {
   std::int32_t serverTick = 0;          // the clock death countdowns are measured on
   double tickRate = 66.6666667;
   bool fullscreenLayout = false;
+  bool showObservedCard = true;
   int roundNumber = 0;
 };
 

@@ -2,6 +2,7 @@
 #include "entity_snapshot_replay.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <limits>
 #include <map>
@@ -203,29 +204,89 @@ MatchTimelineReport buildMatchTimeline(const DemoNetworkSummary& summary,
   }
   report.kills.reserve(summary.gameEvents.size() / 16u + 1u);
   for (const DemoGameEvent& event : summary.gameEvents) {
-    if (event.name != "player_death" || isFeignDeath(event)) continue;
-    MatchTimelineKill kill;
-    kill.serverTick = event.tick;
-    kill.playbackTick = event.tick - report.serverToEntryOffset;
-    kill.victimUserid = eventFieldInt(event, "userid");
-    kill.victimEntity = eventFieldInt(event, "victim_entindex");
-    kill.attackerUserid = eventFieldInt(event, "attacker");
-    kill.attackerKnown = !userIdMissing(kill.attackerUserid);
-    kill.weapon = eventFieldText(event, "weapon_logclassname");
-    if (kill.weapon.empty()) kill.weapon = eventFieldText(event, "weapon");
-    const auto victimName = nameByUserid.find(kill.victimUserid);
-    if (victimName != nameByUserid.end()) kill.victimName = victimName->second;
-    const auto attackerName = nameByUserid.find(kill.attackerUserid);
-    if (attackerName != nameByUserid.end()) kill.attackerName = attackerName->second;
-    const std::size_t owner = roundIndexForTick(report.rounds, event.tick);
-    if (owner < report.rounds.size()) {
-      kill.roundIndex = report.rounds[owner].index;
-      ++report.rounds[owner].kills;
-    } else {
-      ++report.killsOutsideRounds;
+    if (event.name == "player_death") {
+      if (isFeignDeath(event)) continue;
+      MatchTimelineKill kill;
+      kill.serverTick = event.tick;
+      kill.playbackTick = event.tick - report.serverToEntryOffset;
+      kill.victimUserid = eventFieldInt(event, "userid");
+      kill.victimEntity = eventFieldInt(event, "victim_entindex");
+      kill.attackerUserid = eventFieldInt(event, "attacker");
+      kill.attackerKnown = !userIdMissing(kill.attackerUserid);
+      const auto attackerSlot = entityByUserid.find(kill.attackerUserid);
+      if (attackerSlot != entityByUserid.end()) kill.attackerEntity = attackerSlot->second;
+      kill.assisterUserid = eventFieldInt(event, "assister");
+      kill.assisterKnown = !userIdMissing(kill.assisterUserid);
+      kill.weaponRaw = eventFieldText(event, "weapon");
+      kill.weapon = eventFieldText(event, "weapon_logclassname");
+      if (kill.weapon.empty()) kill.weapon = kill.weaponRaw;
+      kill.weaponId = eventFieldInt(event, "weaponid");
+      const std::int32_t ck = eventFieldInt(event, "customkill");
+      kill.customKill = ck >= 0 ? ck : 0;
+      const std::int32_t db = eventFieldInt(event, "damagebits");
+      kill.damageBits = db >= 0 ? db : 0;
+      const std::int32_t df = eventFieldInt(event, "death_flags");
+      kill.deathFlags = df >= 0 ? df : 0;
+      kill.silentKill = eventFieldInt(event, "silent_kill") > 0;
+      constexpr std::int32_t kDmgCritical = 0x00100000;
+      kill.crit = (kill.damageBits & kDmgCritical) != 0
+          || kill.customKill == 1 || kill.customKill == 2 || kill.customKill == 51;
+      const auto victimName = nameByUserid.find(kill.victimUserid);
+      if (victimName != nameByUserid.end()) kill.victimName = victimName->second;
+      const auto attackerName = nameByUserid.find(kill.attackerUserid);
+      if (attackerName != nameByUserid.end()) kill.attackerName = attackerName->second;
+      if (kill.assisterKnown) {
+        const auto assisterName = nameByUserid.find(kill.assisterUserid);
+        if (assisterName != nameByUserid.end()) kill.assisterName = assisterName->second;
+      }
+      const std::size_t owner = roundIndexForTick(report.rounds, event.tick);
+      if (owner < report.rounds.size()) {
+        kill.roundIndex = report.rounds[owner].index;
+        ++report.rounds[owner].kills;
+      } else {
+        ++report.killsOutsideRounds;
+      }
+      ++report.killCount;
+      report.kills.push_back(std::move(kill));
+    } else if (event.name == "object_destroyed") {
+      MatchTimelineKill obj;
+      obj.isObject = true;
+      obj.serverTick = event.tick;
+      obj.playbackTick = event.tick - report.serverToEntryOffset;
+      obj.victimUserid = eventFieldInt(event, "userid");
+      const auto ownerSlot = entityByUserid.find(obj.victimUserid);
+      if (ownerSlot != entityByUserid.end()) obj.victimEntity = ownerSlot->second;
+      obj.attackerUserid = eventFieldInt(event, "attacker");
+      obj.attackerKnown = !userIdMissing(obj.attackerUserid);
+      const auto attackerSlot = entityByUserid.find(obj.attackerUserid);
+      if (attackerSlot != entityByUserid.end()) obj.attackerEntity = attackerSlot->second;
+      obj.assisterUserid = eventFieldInt(event, "assister");
+      obj.assisterKnown = !userIdMissing(obj.assisterUserid);
+      obj.weaponRaw = eventFieldText(event, "weapon");
+      obj.weapon = eventFieldText(event, "weapon_logclassname");
+      if (obj.weapon.empty()) obj.weapon = obj.weaponRaw;
+      obj.objectType = eventFieldInt(event, "objecttype");
+      obj.wasBuilding = eventFieldInt(event, "was_building") > 0;
+      const char* objLabel = "Building";
+      if (obj.objectType == 0) objLabel = "Dispenser";
+      else if (obj.objectType == 1) objLabel = "Teleporter";
+      else if (obj.objectType == 2) objLabel = "Sentry";
+      else if (obj.objectType == 3) objLabel = "Sapper";
+      const auto ownerName = nameByUserid.find(obj.victimUserid);
+      obj.victimName = (ownerName != nameByUserid.end() && !ownerName->second.empty())
+          ? (std::string(objLabel) + " (" + ownerName->second + ")")
+          : std::string(objLabel);
+      const auto attackerName = nameByUserid.find(obj.attackerUserid);
+      if (attackerName != nameByUserid.end()) obj.attackerName = attackerName->second;
+      if (obj.assisterKnown) {
+        const auto assisterName = nameByUserid.find(obj.assisterUserid);
+        if (assisterName != nameByUserid.end()) obj.assisterName = assisterName->second;
+      }
+      const std::size_t owner = roundIndexForTick(report.rounds, event.tick);
+      if (owner < report.rounds.size()) obj.roundIndex = report.rounds[owner].index;
+      ++report.objectKillCount;
+      report.objectKills.push_back(std::move(obj));
     }
-    ++report.killCount;
-    report.kills.push_back(std::move(kill));
   }
   // Team colouring: the timeline draws RED kills above the midline and BLU below, and
   // player_death carries no team, so it is read from the demo's own entity table at the
@@ -254,56 +315,79 @@ MatchTimelineReport buildMatchTimeline(const DemoNetworkSummary& summary,
     if (row.team > 0) team = row.team;
     if (row.playerClass >= 1 && row.playerClass <= 9) playerClass = row.playerClass;
   };
-  for (MatchTimelineKill& kill : report.kills) {
-    std::int32_t snapshotTick = kill.serverTick;
-    if (!summary.packetServerTicks.empty()) {
-      const auto playbackTick = kill.playbackTick;
-      if (playbackTick < 0 || static_cast<std::size_t>(playbackTick) >= summary.packetServerTicks.size()
-          || static_cast<std::size_t>(playbackTick) >= summary.packetServerTickKnown.size()
-          || !summary.packetServerTickKnown[playbackTick]) continue;
-      snapshotTick = summary.packetServerTicks[playbackTick];
-    }
-    if (useRecordedTeamHistory) {
+  const auto resolveKillList = [&](std::vector<MatchTimelineKill>& list, bool countKillsWithTeam) {
+    for (MatchTimelineKill& kill : list) {
+      std::int32_t snapshotTick = kill.serverTick;
+      if (!summary.packetServerTicks.empty()) {
+        const auto playbackTick = kill.playbackTick;
+        if (playbackTick < 0 || static_cast<std::size_t>(playbackTick) >= summary.packetServerTicks.size()
+            || static_cast<std::size_t>(playbackTick) >= summary.packetServerTickKnown.size()
+            || !summary.packetServerTickKnown[playbackTick]) continue;
+        snapshotTick = summary.packetServerTicks[playbackTick];
+      }
+      if (useRecordedTeamHistory) {
+        if (teamQueryTick != snapshotTick) {
+          teamQueryTick = snapshotTick;
+          ++report.teamResolveQueries;
+        }
+        if (kill.attackerKnown) {
+          readRecordedPlayer(kill.attackerUserid, snapshotTick, kill.attackerTeam, kill.attackerClass);
+          if (countKillsWithTeam && kill.attackerTeam > 0) ++report.killsWithTeam;
+        }
+        if (kill.assisterKnown) {
+          std::int32_t dummyClass = -1;
+          readRecordedPlayer(kill.assisterUserid, snapshotTick, kill.assisterTeam, dummyClass);
+        }
+        readRecordedPlayer(kill.victimUserid, snapshotTick, kill.victimTeam, kill.victimClass);
+        continue;
+      }
       if (teamQueryTick != snapshotTick) {
         teamQueryTick = snapshotTick;
+        teamStatesValid = false;
+        if (report.teamResolveQueries >= kMaxTeamQueries) continue;
+        const EntitySnapshotQueryStatus status =
+            teamSnapshot.read(summary, snapshotTick);
         ++report.teamResolveQueries;
+        teamStatesValid = status == EntitySnapshotQueryStatus::Available
+            || status == EntitySnapshotQueryStatus::Checkpoint;
+        if (!teamStatesValid) teamSnapshot.clear();
       }
+      if (!teamStatesValid) continue;
+      const auto& teamStates = teamSnapshot.states();
+      const auto readPlayer = [&](std::int32_t userId, std::int32_t& team,
+                                  std::int32_t& playerClass, std::int32_t& condOut) {
+        const auto slot = entityByUserid.find(userId);
+        if (slot == entityByUserid.end() || slot->second < 0
+            || static_cast<std::size_t>(slot->second) >= teamStates.size()) return;
+        const auto& state = teamStates[slot->second];
+        std::int32_t value = -1;
+        if (readEntityInt(state, "m_iTeamNum", value) && value > 0) team = value;
+        if (readEntityInt(state, "m_iClass", value) && value >= 1 && value <= 9) playerClass = value;
+        if (readEntityInt(state, "m_nPlayerCond", value) && value >= 0) condOut = value;
+      };
+      std::int32_t attackerCond = 0;
+      std::int32_t victimCond = 0;
+      std::int32_t assisterCond = 0;
       if (kill.attackerKnown) {
-        readRecordedPlayer(kill.attackerUserid, snapshotTick, kill.attackerTeam, kill.attackerClass);
-        if (kill.attackerTeam > 0) ++report.killsWithTeam;
+        readPlayer(kill.attackerUserid, kill.attackerTeam, kill.attackerClass, attackerCond);
+        if (countKillsWithTeam && kill.attackerTeam > 0) ++report.killsWithTeam;
       }
-      readRecordedPlayer(kill.victimUserid, snapshotTick, kill.victimTeam, kill.victimClass);
-      continue;
+      if (kill.assisterKnown) {
+        std::int32_t dummyClass = -1;
+        readPlayer(kill.assisterUserid, kill.assisterTeam, dummyClass, assisterCond);
+      }
+      readPlayer(kill.victimUserid, kill.victimTeam, kill.victimClass, victimCond);
+      constexpr std::int32_t kCondOffenseBuff = 1 << 16;
+      constexpr std::int32_t kCondUrine = 1 << 24;
+      constexpr std::int32_t kCondMarkedForDeath = 1 << 30;
+      if (!kill.crit && ((attackerCond & kCondOffenseBuff) != 0 ||
+          (victimCond & (kCondUrine | kCondMarkedForDeath)) != 0)) {
+        kill.miniCrit = true;
+      }
     }
-    if (teamQueryTick != snapshotTick) {
-      teamQueryTick = snapshotTick;
-      teamStatesValid = false;
-      if (report.teamResolveQueries >= kMaxTeamQueries) continue;
-      const EntitySnapshotQueryStatus status =
-          teamSnapshot.read(summary, snapshotTick);
-      ++report.teamResolveQueries;
-      teamStatesValid = status == EntitySnapshotQueryStatus::Available
-          || status == EntitySnapshotQueryStatus::Checkpoint;
-      if (!teamStatesValid) teamSnapshot.clear();
-    }
-    if (!teamStatesValid) continue;
-    const auto& teamStates = teamSnapshot.states();
-    const auto readPlayer = [&](std::int32_t userId, std::int32_t& team,
-                                std::int32_t& playerClass) {
-      const auto slot = entityByUserid.find(userId);
-      if (slot == entityByUserid.end() || slot->second < 0
-          || static_cast<std::size_t>(slot->second) >= teamStates.size()) return;
-      const auto& state = teamStates[slot->second];
-      std::int32_t value = -1;
-      if (readEntityInt(state, "m_iTeamNum", value) && value > 0) team = value;
-      if (readEntityInt(state, "m_iClass", value) && value >= 1 && value <= 9) playerClass = value;
-    };
-    if (kill.attackerKnown) {
-      readPlayer(kill.attackerUserid, kill.attackerTeam, kill.attackerClass);
-      if (kill.attackerTeam > 0) ++report.killsWithTeam;
-    }
-    readPlayer(kill.victimUserid, kill.victimTeam, kill.victimClass);
-  }
+  };
+  resolveKillList(report.kills, true);
+  resolveKillList(report.objectKills, false);
   if (motion != nullptr) {
     report.anomalyCount = motion->anomalies.size();
     report.hintCount = motion->hints.size();
@@ -329,6 +413,153 @@ MatchTimelineReport buildMatchTimeline(const DemoNetworkSummary& summary,
     }
   }
   return report;
+}
+
+namespace {
+
+std::string toLowerAscii(std::string text) {
+  for (char& ch : text) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  return text;
+}
+
+bool containsAscii(const std::string& hay, const char* needle) {
+  return hay.find(needle) != std::string::npos;
+}
+
+// [S] game/shared/tf/tf_shareddefs.cpp:599-708 (g_aWeaponNames / TF_WEAPON_*).
+DemoWeaponAimRule makeRule(bool tracked, DemoWeaponAimKind kind, bool hs, bool heals,
+                           const std::string& key, const std::string& display) {
+  return {tracked, kind, hs, heals, key, display};
+}
+
+} // namespace
+
+DemoWeaponAimRule classifyWeaponAim(const std::string& weaponName,
+                                    std::int32_t weaponId,
+                                    std::int32_t itemDefIndex) {
+  const std::string low = toLowerAscii(weaponName);
+  // Item definition overrides for shared server weapon classes
+  if (itemDefIndex == 997 || low == "rescue_ranger" || low == "tf_projectile_building_repair_bolt"
+      || low == "ctfshotgun_buildingrescue" || weaponId == 89) {
+    return makeRule(true, DemoWeaponAimKind::Projectile, false, false, "rescue_ranger", "Rescue Ranger");
+  }
+  if (itemDefIndex == 127 || low == "rocketlauncher_directhit" || low == "ctfrocketlauncher_directhit"
+      || weaponId == 65) {
+    return makeRule(true, DemoWeaponAimKind::Projectile, false, false, "rocketlauncher", "Rocket Launcher");
+  }
+  if (itemDefIndex == 45 || itemDefIndex == 1078 || low == "force_a_nature" || low == "ctfforceanature") {
+    return makeRule(true, DemoWeaponAimKind::Hitscan, false, false, "scattergun", "Force-A-Nature");
+  }
+  if (itemDefIndex == 220 || low == "shortstop" || low == "ctfshortstop" || weaponId == 71) {
+    return makeRule(true, DemoWeaponAimKind::Hitscan, false, false, "scattergun", "Shortstop");
+  }
+  if (itemDefIndex == 448 || low == "soda_popper" || low == "ctfsodapopper" || weaponId == 76) {
+    return makeRule(true, DemoWeaponAimKind::Hitscan, false, false, "scattergun", "Soda Popper");
+  }
+  if (itemDefIndex == 772 || low == "pep_brawlerblaster" || low == "ctfpbrawlerblaster"
+      || low == "ctfpepbrawlerblaster" || weaponId == 85) {
+    return makeRule(true, DemoWeaponAimKind::Hitscan, false, false, "scattergun", "Baby Face's Blaster");
+  }
+
+  // Explicit non-aim / excluded weapons (T10.1)
+  if (containsAscii(low, "flamethrower") || containsAscii(low, "degreaser")
+      || containsAscii(low, "medigun") || containsAscii(low, "minigun")
+      || containsAscii(low, "sentry") || containsAscii(low, "dispenser")
+      || containsAscii(low, "teleporter") || containsAscii(low, "sapper")
+      || containsAscii(low, "builder") || containsAscii(low, "jar")
+      || containsAscii(low, "milk") || containsAscii(low, "buff")
+      || containsAscii(low, "lunchbox") || containsAscii(low, "sandvich")
+      || containsAscii(low, "bat") || containsAscii(low, "shovel")
+      || containsAscii(low, "fireaxe") || containsAscii(low, "bottle")
+      || containsAscii(low, "fists") || containsAscii(low, "wrench")
+      || containsAscii(low, "bonesaw") || containsAscii(low, "kukri")
+      || containsAscii(low, "club") || containsAscii(low, "knife")
+      || containsAscii(low, "sword") || containsAscii(low, "ubersaw")
+      || containsAscii(low, "market_gardener") || containsAscii(low, "eyelander")
+      || containsAscii(low, "powerjack") || containsAscii(low, "escape_plan")
+      || containsAscii(low, "stickbomb") || containsAscii(low, "syringegun")
+      || low == "world" || low == "player") {
+    return makeRule(false, DemoWeaponAimKind::Excluded, false, false, low, weaponName);
+  }
+  if (weaponId == 1 || weaponId == 2 || weaponId == 3 || weaponId == 4 || weaponId == 5
+      || weaponId == 6 || weaponId == 7 || weaponId == 8 || weaponId == 9 || weaponId == 10
+      || weaponId == 11 || weaponId == 18 || weaponId == 20 || weaponId == 25
+      || weaponId == 45 || weaponId == 49 || weaponId == 50 || weaponId == 51 || weaponId == 52
+      || weaponId == 53 || weaponId == 54 || weaponId == 55 || weaponId == 56 || weaponId == 59
+      || weaponId == 60 || weaponId == 62 || weaponId == 64 || weaponId == 70 || weaponId == 72
+      || weaponId == 74 || weaponId == 82) {
+    return makeRule(false, DemoWeaponAimKind::Excluded, false, false, low, weaponName);
+  }
+
+  // Hitscan whitelist
+  if (low == "ctfscattergun" || low == "scattergun" || low == "back_scatter" || weaponId == 16) {
+    return makeRule(true, DemoWeaponAimKind::Hitscan, false, false, "scattergun", "Scattergun");
+  }
+  if (low == "ctfpistol" || low == "ctfpistol_scout" || low == "ctfpistol_scoutprimary"
+      || low == "ctfwinger" || low == "pistol" || low == "pistol_scout" || low == "winger"
+      || low == "pep_pistol" || weaponId == 41 || weaponId == 42 || weaponId == 75) {
+    return makeRule(true, DemoWeaponAimKind::Hitscan, false, false, "pistol", "Pistol");
+  }
+  if (low == "ctfshotgun" || low == "ctfshotgun_soldier" || low == "ctfshotgun_pyro"
+      || low == "ctfshotgun_hwg" || low == "ctfshotgun_revenge" || low == "shotgun_primary"
+      || low == "shotgun_soldier" || low == "shotgun_hwg" || low == "shotgun_pyro"
+      || low == "panic_attack" || low == "frontier_justice" || low == "widowmaker"
+      || low == "reserve_shooter" || low == "family_business"
+      || weaponId == 12 || weaponId == 13 || weaponId == 14 || weaponId == 15 || weaponId == 69) {
+    return makeRule(true, DemoWeaponAimKind::Hitscan, false, false, "shotgun", "Shotgun");
+  }
+  if (low == "ctfsniperrifle" || low == "ctfsniperrifledecap" || low == "ctfsniperrifleclassic"
+      || low == "sniperrifle" || low == "bazaar_bargain" || low == "machina"
+      || low == "the_classic" || low == "sydney_sleeper" || low == "pro_rifle"
+      || low == "awper_hand" || weaponId == 17 || weaponId == 77 || weaponId == 99) {
+    return makeRule(true, DemoWeaponAimKind::Hitscan, true, false, "sniperrifle", "Sniper Rifle");
+  }
+  if (low == "ctfsmg" || low == "ctfchargedsmg" || low == "smg" || low == "charged_smg"
+      || weaponId == 19 || weaponId == 102 || weaponId == 103) {
+    return makeRule(true, DemoWeaponAimKind::Hitscan, false, false, "smg", "SMG");
+  }
+  if (low == "ctfrevolver" || low == "revolver" || low == "ambassador"
+      || low == "diamondback" || low == "letranger" || low == "enforcer" || weaponId == 43) {
+    return makeRule(true, DemoWeaponAimKind::Hitscan, false, false, "revolver", "Revolver");
+  }
+
+  // Direct-hit projectile whitelist
+  if (low == "ctfrocketlauncher" || low == "ctfrocketlauncher_airstrike"
+      || low == "ctfprojectile_rocket" || low == "tf_projectile_rocket"
+      || low == "rocketlauncher" || low == "blackbox" || low == "quake_rl"
+      || low == "liberty_launcher" || low == "air_strike" || low == "beggars_bazooka"
+      || low == "dumpster_device" || low == "cow_mangler" || low == "particle_cannon"
+      || low == "ctfparticlecannon" || weaponId == 22) {
+    return makeRule(true, DemoWeaponAimKind::Projectile, false, false, "rocketlauncher", "Rocket Launcher");
+  }
+  if (low == "ctfgrenadelauncher" || low == "ctfcannon" || low == "ctfprojectile_pipe"
+      || low == "tf_projectile_pipe" || low == "grenadelauncher" || low == "iron_bomber"
+      || low == "loch_n_load" || low == "loose_cannon" || weaponId == 23 || weaponId == 90) {
+    return makeRule(true, DemoWeaponAimKind::Projectile, false, false, "grenadelauncher", "Grenade Launcher");
+  }
+  if (low == "ctfpipebomblauncher" || low == "ctfprojectile_pipebomb"
+      || low == "tf_projectile_pipe_remote" || low == "pipebomblauncher"
+      || low == "scottish_resistance" || low == "quickiebomb_launcher"
+      || low == "sticky_resistance" || weaponId == 24) {
+    return makeRule(true, DemoWeaponAimKind::Projectile, false, false, "stickybomblauncher", "Stickybomb Launcher");
+  }
+  if (low == "ctfflaregun" || low == "ctfflaregun_revenge" || low == "ctfprojectile_flare"
+      || low == "tf_projectile_flare" || low == "flaregun" || low == "detonator"
+      || low == "scorch_shot" || low == "manmelter" || weaponId == 58 || weaponId == 84) {
+    return makeRule(true, DemoWeaponAimKind::Projectile, false, false, "flaregun", "Flare Gun");
+  }
+  if (low == "ctfcrossbow" || low == "ctfprojectile_healingbolt"
+      || low == "tf_projectile_healing_bolt" || low == "crusaders_crossbow" || weaponId == 73) {
+    return makeRule(true, DemoWeaponAimKind::Projectile, false, true, "crossbow", "Crusader's Crossbow");
+  }
+  if (low == "ctfcompoundbow" || low == "ctfprojectile_arrow" || low == "tf_projectile_arrow"
+      || low == "huntsman" || low == "compound_bow" || weaponId == 61) {
+    return makeRule(true, DemoWeaponAimKind::Projectile, false, false, "huntsman", "Huntsman");
+  }
+
+  return makeRule(false, DemoWeaponAimKind::Excluded, false, false, low, weaponName);
 }
 
 DemoMatchStats buildDemoMatchStats(const DemoNetworkSummary& summary) {
@@ -363,34 +594,90 @@ DemoMatchStats buildDemoMatchStats(const DemoNetworkSummary& summary) {
     classIntervals.erase(found);
   };
   const auto creditWeapon = [](DemoMatchClassStats& row, const DemoGameEvent& event,
-                               std::uint64_t kills, std::uint64_t damage) {
+                               std::uint64_t kills, std::uint64_t damage, std::uint64_t headshots) {
     auto name = eventFieldText(event, "weapon_logclassname");
     if (name.empty()) name = eventFieldText(event, "weapon");
     const auto weaponId = eventFieldInt(event, "weaponid");
     if (name.empty() && weaponId <= 0) return;
+    const DemoWeaponAimRule rule = classifyWeaponAim(name, weaponId, -1);
+    std::string display = !rule.displayName.empty() ? rule.displayName : std::move(name);
     auto weapon = std::find_if(row.weapons.begin(), row.weapons.end(),
       [&](const DemoMatchWeaponStats& value) {
+        if (rule.aimTracked && value.aimTracked) {
+          return classifyWeaponAim(value.name, value.weaponId, -1).canonicalKey == rule.canonicalKey;
+        }
         return weaponId > 0 ? value.weaponId == weaponId
-          : value.weaponId <= 0 && value.name == name;
+          : value.weaponId <= 0 && value.name == display;
       });
     if (weapon == row.weapons.end()) {
-      row.weapons.push_back({std::move(name), weaponId, kills, damage});
+      DemoMatchWeaponStats item;
+      item.name = std::move(display);
+      item.weaponId = weaponId;
+      item.kills = kills;
+      item.damage = damage;
+      item.headshots = rule.tracksHeadshots ? headshots : 0;
+      item.aimTracked = rule.aimTracked;
+      item.aimKind = rule.kind;
+      row.weapons.push_back(std::move(item));
     } else {
-      if (weapon->name.empty()) weapon->name = std::move(name);
+      if (weapon->name.empty()) weapon->name = std::move(display);
       weapon->kills += kills;
       weapon->damage += damage;
+      if (rule.tracksHeadshots) weapon->headshots += headshots;
+      if (rule.aimTracked) {
+        weapon->aimTracked = true;
+        weapon->aimKind = rule.kind;
+      }
     }
   };
   std::map<std::uint32_t, std::uint32_t> userBySlot;
+  struct ActiveInterval {
+    std::int32_t startTick = 0;
+    std::int32_t endTick = 0;
+  };
+  std::vector<ActiveInterval> activeIntervals;
+  bool hasRoundEvents = false;
+  bool roundActive = false;
+  std::int32_t activeStart = 0;
+  struct ClassSpawnSample {
+    std::int32_t tick = 0;
+    std::int32_t playerClass = 0;
+  };
+  std::map<std::int32_t, std::vector<ClassSpawnSample>> classTimeline;
   auto userSample = summary.userInfoSamples.begin();
   constexpr int kHeadshot = 1;
   constexpr int kHeadshotDecapitation = 51;
+  const auto eventServerTick = [&](std::int32_t tick) -> std::int32_t {
+    if (tick >= 0 && static_cast<std::size_t>(tick) < summary.packetServerTicks.size()
+        && static_cast<std::size_t>(tick) < summary.packetServerTickKnown.size()
+        && summary.packetServerTickKnown[tick]) {
+      return summary.packetServerTicks[tick];
+    }
+    return tick;
+  };
   for (const auto& event : summary.gameEvents) {
-    auto serverTick = event.tick;
-    if (event.tick >= 0 && static_cast<std::size_t>(event.tick) < summary.packetServerTicks.size()
-        && static_cast<std::size_t>(event.tick) < summary.packetServerTickKnown.size()
-        && summary.packetServerTickKnown[event.tick]) {
-      serverTick = summary.packetServerTicks[event.tick];
+    const std::int32_t serverTick = eventServerTick(event.tick);
+    if (event.name == "teamplay_round_start") {
+      hasRoundEvents = true;
+      if (roundActive) {
+        activeIntervals.push_back({activeStart, serverTick});
+        roundActive = false;
+      }
+    } else if (event.name == "teamplay_round_active") {
+      hasRoundEvents = true;
+      if (!roundActive) {
+        activeStart = serverTick;
+        roundActive = true;
+      }
+    } else if (event.name == "teamplay_round_win" || event.name == "teamplay_stalemate"
+        || event.name == "teamplay_restart_round") {
+      hasRoundEvents = true;
+      if (roundActive) {
+        activeIntervals.push_back({activeStart, serverTick});
+        roundActive = false;
+      } else if (activeIntervals.empty()) {
+        activeIntervals.push_back({0, serverTick});
+      }
     }
     while (userSample != summary.userInfoSamples.end() && userSample->tick <= serverTick) {
       userBySlot[userSample->entryIndex + 1] = userSample->userId;
@@ -427,6 +714,7 @@ DemoMatchStats buildDemoMatchStats(const DemoNetworkSummary& summary) {
       if (cls > 0 && cls <= 9 && player(id)) {
         finishClassInterval(id, event.tick);
         classIntervals[id] = {cls, event.tick};
+        classTimeline[id].push_back({serverTick, cls});
       }
     } else if (event.name == "player_death") {
       if (isFeignDeath(event)) continue;
@@ -439,11 +727,13 @@ DemoMatchStats buildDemoMatchStats(const DemoNetworkSummary& summary) {
       auto* attacker = player(eventFieldInt(event, "attacker"));
       if (attacker && attacker != victim) {
         ++attacker->kills;
-        if (customKill == kHeadshot || customKill == kHeadshotDecapitation) ++attacker->headshots;
+        const bool hs = customKill == kHeadshot || customKill == kHeadshotDecapitation;
+        if (hs) ++attacker->headshots;
+        if (customKill == 2) ++attacker->backstabs;
         ++result.kills;
         if (auto* stats = classStats(*attacker)) {
           ++stats->kills;
-          creditWeapon(*stats, event, 1, 0);
+          creditWeapon(*stats, event, 1, 0, hs ? 1 : 0);
         }
         auto* assister = player(eventFieldInt(event, "assister"));
         if (assister && assister != attacker && assister != victim) {
@@ -463,16 +753,30 @@ DemoMatchStats buildDemoMatchStats(const DemoNetworkSummary& summary) {
         attacker->damage += amount;
         if (auto* stats = classStats(*attacker)) {
           stats->damage += amount;
-          creditWeapon(*stats, event, 0, amount);
+          creditWeapon(*stats, event, 0, amount, 0);
         }
       }
     } else if (event.name == "player_healed") {
       const auto amount = eventFieldInt(event, "amount");
       if (amount <= 0) continue;
       auto* healer = player(eventFieldInt(event, "healer"));
-      if (healer && healer->userId != eventFieldInt(event, "patient")) {
+      const auto patientId = eventFieldInt(event, "patient");
+      if (healer && healer->userId != patientId) {
         healer->healing += amount;
+        if (auto* patient = player(patientId)) patient->healingReceived += amount;
         result.healingRecorded = true;
+      }
+    } else if (event.name == "player_chargedeployed") {
+      if (auto* medic = player(eventFieldInt(event, "userid"))) {
+        ++medic->ubers;
+        result.ubersRecorded = true;
+      }
+    } else if (event.name == "medic_death") {
+      if (eventFieldInt(event, "ubercharge") > 0) {
+        if (auto* medic = player(eventFieldInt(event, "userid"))) {
+          ++medic->drops;
+          result.ubersRecorded = true;
+        }
       }
     } else if (event.name == "teamplay_round_start") {
       roundStart = event.tick;
@@ -488,6 +792,168 @@ DemoMatchStats buildDemoMatchStats(const DemoNetworkSummary& summary) {
           ? event.tick - roundStart : -1, team, result.bluWins, result.redWins});
         roundStart = -1;
       }
+    }
+  }
+  if (roundActive) {
+    activeIntervals.push_back({activeStart, (std::numeric_limits<std::int32_t>::max)()});
+  }
+  const auto isRoundActiveTick = [&](std::int32_t tick) -> bool {
+    if (!hasRoundEvents) return true;
+    for (const auto& seg : activeIntervals) {
+      if (tick >= seg.startTick && tick <= seg.endTick) return true;
+    }
+    return false;
+  };
+  result.isStvDemo = summary.serverInfoHltv;
+  std::map<std::uint16_t, std::int32_t> userByEntity;
+  std::map<std::int32_t, std::uint16_t> entityByUser;
+  for (const auto& info : summary.userInfos) {
+    if (info.isHltv) result.isStvDemo = true;
+    if (info.entityIndex > 0 && info.userId > 0) {
+      userByEntity[static_cast<std::uint16_t>(info.entityIndex)] = static_cast<std::int32_t>(info.userId);
+      entityByUser[static_cast<std::int32_t>(info.userId)] = static_cast<std::uint16_t>(info.entityIndex);
+    }
+  }
+  const std::uint16_t povEntity = !result.isStvDemo
+    ? static_cast<std::uint16_t>(summary.lastViewEntity) : 0u;
+  const auto classAtTick = [&](std::int32_t id, std::int32_t tick) -> std::int32_t {
+    const auto it = classTimeline.find(id);
+    if (it == classTimeline.end() || it->second.empty()) return 0;
+    std::int32_t cls = it->second.front().playerClass;
+    for (const auto& sample : it->second) {
+      if (sample.tick > tick) break;
+      cls = sample.playerClass;
+    }
+    return cls;
+  };
+  struct FireCandidate {
+    std::int32_t userId = 0;
+    std::int32_t playerClass = 0;
+    std::int32_t tick = 0;
+    std::int32_t endTick = 0;
+    DemoWeaponAimRule rule;
+    std::int32_t weaponId = -1;
+    bool hit = false;
+  };
+  std::vector<FireCandidate> candidates;
+  candidates.reserve(summary.weaponFireEvents.size());
+  for (const auto& ev : summary.weaponFireEvents) {
+    if (!isRoundActiveTick(ev.tick)) continue;
+    const auto uIt = userByEntity.find(ev.playerEntity);
+    if (uIt == userByEntity.end()) continue;
+    const std::int32_t uid = uIt->second;
+    if (uid <= 0 || uid >= 65535) continue;
+    const DemoWeaponAimRule rule = classifyWeaponAim(ev.weaponClass, ev.weaponId, ev.itemDefIndex);
+    if (!rule.aimTracked) continue;
+    candidates.push_back({uid, classAtTick(uid, ev.tick), ev.tick, ev.endTick, rule, ev.weaponId, false});
+  }
+  std::sort(candidates.begin(), candidates.end(), [](const FireCandidate& a, const FireCandidate& b) {
+    if (a.userId != b.userId) return a.userId < b.userId;
+    if (a.rule.canonicalKey != b.rule.canonicalKey) return a.rule.canonicalKey < b.rule.canonicalKey;
+    return a.tick < b.tick;
+  });
+  std::vector<FireCandidate> shots;
+  shots.reserve(candidates.size());
+  for (const auto& c : candidates) {
+    if (!shots.empty()) {
+      auto& prev = shots.back();
+      if (prev.userId == c.userId && prev.rule.canonicalKey == c.rule.canonicalKey
+          && c.tick - prev.tick <= 2) {
+        if (c.endTick > prev.endTick) prev.endTick = c.endTick;
+        if (prev.weaponId <= 0 && c.weaponId > 0) prev.weaponId = c.weaponId;
+        continue;
+      }
+    }
+    shots.push_back(c);
+  }
+  for (const auto& event : summary.gameEvents) {
+    const std::int32_t serverTick = eventServerTick(event.tick);
+    if (!isRoundActiveTick(serverTick)) continue;
+    if (event.name == "player_hurt") {
+      const auto amount = eventFieldInt(event, "damageamount");
+      const auto victimId = eventFieldInt(event, "userid");
+      const auto attackerId = eventFieldInt(event, "attacker");
+      if (amount <= 0 || attackerId <= 0 || attackerId >= 65535 || attackerId == victimId) continue;
+      auto name = eventFieldText(event, "weapon_logclassname");
+      if (name.empty()) name = eventFieldText(event, "weapon");
+      const auto weaponId = eventFieldInt(event, "weaponid");
+      const DemoWeaponAimRule rule = classifyWeaponAim(name, weaponId, -1);
+      if (!rule.aimTracked) continue;
+      FireCandidate* best = nullptr;
+      std::int32_t bestDist = (std::numeric_limits<std::int32_t>::max)();
+      for (auto& shot : shots) {
+        if (shot.hit || shot.userId != attackerId || shot.rule.canonicalKey != rule.canonicalKey) continue;
+        std::int32_t lo = shot.tick - 2;
+        std::int32_t hi = shot.tick + 2;
+        std::int32_t ref = shot.tick;
+        if (shot.rule.kind == DemoWeaponAimKind::Projectile) {
+          if (shot.endTick > shot.tick) {
+            lo = (std::max)(shot.tick, shot.endTick - 4);
+            hi = shot.endTick + 4;
+            ref = shot.endTick;
+          } else {
+            hi = shot.tick + (shot.rule.canonicalKey == "stickybomblauncher" ? 600 : 200);
+          }
+        }
+        if (serverTick >= lo && serverTick <= hi) {
+          const std::int32_t dist = std::abs(serverTick - ref);
+          if (dist < bestDist) {
+            bestDist = dist;
+            best = &shot;
+          }
+        }
+      }
+      if (best) best->hit = true;
+    } else if (event.name == "player_healed") {
+      const auto amount = eventFieldInt(event, "amount");
+      const auto healerId = eventFieldInt(event, "healer");
+      const auto patientId = eventFieldInt(event, "patient");
+      if (amount <= 0 || healerId <= 0 || healerId >= 65535 || healerId == patientId) continue;
+      FireCandidate* best = nullptr;
+      std::int32_t bestDist = (std::numeric_limits<std::int32_t>::max)();
+      for (auto& shot : shots) {
+        if (shot.hit || shot.userId != healerId || !shot.rule.countsAllyHeals) continue;
+        const std::int32_t lo = shot.endTick > shot.tick ? (std::max)(shot.tick, shot.endTick - 2) : shot.tick - 2;
+        const std::int32_t hi = shot.endTick > shot.tick ? shot.endTick + 2 : shot.tick + 132;
+        const std::int32_t ref = shot.endTick > shot.tick ? shot.endTick : shot.tick;
+        if (serverTick >= lo && serverTick <= hi) {
+          const std::int32_t dist = std::abs(serverTick - ref);
+          if (dist < bestDist) {
+            bestDist = dist;
+            best = &shot;
+          }
+        }
+      }
+      if (best) best->hit = true;
+    }
+  }
+  for (const auto& shot : shots) {
+    auto* row = player(shot.userId);
+    if (!row) continue;
+    ++row->shots;
+    if (shot.hit) ++row->hits;
+    result.accuracyRecorded = true;
+    const std::int32_t clsIdx = (shot.playerClass >= 1 && shot.playerClass <= 9) ? shot.playerClass : 0;
+    auto& cls = row->classes[static_cast<std::size_t>(clsIdx)];
+    ++cls.shots;
+    if (shot.hit) ++cls.hits;
+    auto weapon = std::find_if(cls.weapons.begin(), cls.weapons.end(),
+      [&](const DemoMatchWeaponStats& value) {
+        return value.aimTracked
+          && classifyWeaponAim(value.name, value.weaponId, -1).canonicalKey == shot.rule.canonicalKey;
+      });
+    if (weapon == cls.weapons.end()) {
+      DemoMatchWeaponStats item;
+      item.name = shot.rule.displayName;
+      item.weaponId = shot.weaponId;
+      item.shots = 1;
+      item.hits = shot.hit ? 1 : 0;
+      item.aimTracked = true;
+      item.aimKind = shot.rule.kind;
+      cls.weapons.push_back(std::move(item));
+    } else {
+      ++weapon->shots;
+      if (shot.hit) ++weapon->hits;
     }
   }
   while (!classIntervals.empty()) {
@@ -513,9 +979,26 @@ DemoMatchStats buildDemoMatchStats(const DemoNetworkSummary& summary) {
     const auto team = teams.find(entry.first);
     if (team != teams.end()) row.team = team->second;
     if (row.name.empty()) row.name = "#" + std::to_string(row.userId);
+    if (!result.isStvDemo) {
+      const auto entIt = entityByUser.find(row.userId);
+      if (entIt == entityByUser.end() || entIt->second != povEntity) {
+        row.povInViewOnly = true;
+      }
+    }
     for (auto& cls : row.classes) {
+      for (auto& weapon : cls.weapons) {
+        if (weapon.aimTracked && weapon.shots > 0) {
+          const double acc = 100.0 * static_cast<double>(weapon.hits) / static_cast<double>(weapon.shots);
+          const DemoWeaponAimRule rule = classifyWeaponAim(weapon.name, weapon.weaponId, -1);
+          if ((rule.tracksHeadshots && weapon.shots >= 15 && acc >= 70.0)
+              || (!rule.tracksHeadshots && weapon.shots >= 30 && acc >= 85.0)) {
+            weapon.highAccuracyAnomaly = true;
+            row.hasHighAccuracyAnomaly = true;
+          }
+        }
+      }
       std::stable_sort(cls.weapons.begin(), cls.weapons.end(), [](const auto& a, const auto& b) {
-        return a.damage != b.damage ? a.damage > b.damage : a.kills > b.kills;
+        return a.damage != b.damage ? a.damage > b.damage : (a.shots != b.shots ? a.shots > b.shots : a.kills > b.kills);
       });
     }
     result.players.push_back(std::move(row));

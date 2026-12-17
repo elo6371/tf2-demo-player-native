@@ -51,6 +51,23 @@ struct MatchTimelineKill {
   std::string weapon;
   std::int32_t attackerClass = -1;
   std::int32_t victimClass = -1;
+  // T7.2: full player_death + object_destroyed fields.
+  std::int32_t attackerEntity = -1;
+  std::int32_t assisterUserid = -1;
+  bool assisterKnown = false;
+  std::int32_t assisterTeam = -1;
+  std::string assisterName;
+  std::string weaponRaw;
+  std::int32_t weaponId = -1;
+  std::int32_t customKill = 0;
+  std::int32_t damageBits = 0;
+  std::int32_t deathFlags = 0;
+  bool silentKill = false;
+  bool crit = false;
+  bool miniCrit = false;
+  bool isObject = false;
+  std::int32_t objectType = -1;
+  bool wasBuilding = false;
 };
 
 // One round. A round's drawn segment runs from its start to the NEXT round's
@@ -111,6 +128,8 @@ struct MatchTimelineReport {
   std::vector<MatchTimelineRound> rounds;
   std::vector<RoundSegment> roundSegments;
   std::vector<MatchTimelineKill> kills;
+  std::size_t objectKillCount = 0;
+  std::vector<MatchTimelineKill> objectKills;
 };
 
 // motion may be null: the timeline is still valid, it simply carries no anomaly
@@ -118,11 +137,36 @@ struct MatchTimelineReport {
 MatchTimelineReport buildMatchTimeline(const DemoNetworkSummary& summary,
                                        const MotionDetectReport* motion);
 
+enum class DemoWeaponAimKind {
+  Excluded = 0,
+  Hitscan = 1,
+  Projectile = 2,
+};
+
+struct DemoWeaponAimRule {
+  bool aimTracked = false;
+  DemoWeaponAimKind kind = DemoWeaponAimKind::Excluded;
+  bool tracksHeadshots = false;
+  bool countsAllyHeals = false;
+  std::string canonicalKey;
+  std::string displayName;
+};
+
+DemoWeaponAimRule classifyWeaponAim(const std::string& weaponName,
+                                    std::int32_t weaponId = -1,
+                                    std::int32_t itemDefIndex = -1);
+
 struct DemoMatchWeaponStats {
   std::string name;
   std::int32_t weaponId = -1;
   std::uint64_t kills = 0;
   std::uint64_t damage = 0;
+  std::uint64_t shots = 0;
+  std::uint64_t hits = 0;
+  std::uint64_t headshots = 0;
+  bool aimTracked = false;
+  bool highAccuracyAnomaly = false;
+  DemoWeaponAimKind aimKind = DemoWeaponAimKind::Excluded;
 };
 
 struct DemoMatchClassStats {
@@ -131,6 +175,8 @@ struct DemoMatchClassStats {
   std::uint64_t assists = 0;
   std::uint64_t deaths = 0;
   std::uint64_t damage = 0;
+  std::uint64_t shots = 0;
+  std::uint64_t hits = 0;
   std::vector<DemoMatchWeaponStats> weapons;
 };
 
@@ -146,7 +192,15 @@ struct DemoMatchPlayerStats {
   std::uint64_t healing = 0;
   std::uint64_t healthPacks = 0;
   std::uint64_t headshots = 0;
+  std::uint64_t backstabs = 0;
+  std::uint64_t healingReceived = 0;
+  std::uint64_t ubers = 0;
+  std::uint64_t drops = 0;
   std::uint64_t captures = 0;
+  std::uint64_t shots = 0;
+  std::uint64_t hits = 0;
+  bool povInViewOnly = false;
+  bool hasHighAccuracyAnomaly = false;
   std::array<DemoMatchClassStats, 10> classes;
 };
 
@@ -165,6 +219,9 @@ struct DemoMatchStats {
   bool pickupsRecorded = false;
   bool customKillsRecorded = false;
   bool capturesRecorded = false;
+  bool ubersRecorded = false;
+  bool isStvDemo = false;
+  bool accuracyRecorded = false;
   std::uint64_t kills = 0;
   std::uint64_t redWins = 0;
   std::uint64_t bluWins = 0;

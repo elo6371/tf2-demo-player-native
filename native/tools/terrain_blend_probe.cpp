@@ -255,7 +255,11 @@ int main(int argc, char** argv) {
     resolution.bytes = out.size();
     return resolution;
   };
-
+  const tf2::native::VmtParser::IncludeReader readInclude = [&](const std::string& resourcePath) {
+    std::vector<std::uint8_t> bytes;
+    resolve(resourcePath, bytes);
+    return bytes;
+  };
   // ---- 1. the materials a displacement actually uses ----------------------
   std::map<std::string, std::size_t> displacementMaterials;
   for (const auto& triangle : map.triangles) {
@@ -281,8 +285,7 @@ int main(int argc, char** argv) {
       continue;
     }
     tf2::native::VmtMaterial material;
-    if (!tf2::native::VmtParser::parse(std::string(vmtBytes.begin(), vmtBytes.end()), material)) {
-      emit(("disp.material." + materialName + ".vmt").c_str(), "unparsable");
+    if (!tf2::native::VmtParser::parse(std::string(vmtBytes.begin(), vmtBytes.end()), material, readInclude)) {
       continue;
     }
     emit(("disp.material." + materialName + ".shader").c_str(), material.shader);
@@ -502,7 +505,7 @@ int main(int argc, char** argv) {
       resolve(tf2::native::VmtParser::resourcePath(item.name, ".vmt"), vmtBytes);
       tf2::native::VmtMaterial material;
       const bool parsed = !vmtBytes.empty()
-        && tf2::native::VmtParser::parse(std::string(vmtBytes.begin(), vmtBytes.end()), material)
+        && tf2::native::VmtParser::parse(std::string(vmtBytes.begin(), vmtBytes.end()), material, readInclude)
         && (!material.baseTexture.empty() || !material.baseTexture2.empty());
       item.readable = parsed
         && (textureReadable(material.baseTexture) || textureReadable(material.baseTexture2));

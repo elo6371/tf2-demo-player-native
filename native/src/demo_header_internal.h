@@ -22,7 +22,8 @@ inline constexpr std::size_t kMaxViewSamples = 1048576u;
 
 class MessageBits {
 public:
-  explicit MessageBits(const std::vector<std::uint8_t>& bytes) : bytes_(bytes), limitBits_(bytes.size() * 8) {}
+  explicit MessageBits(const std::vector<std::uint8_t>& bytes) : data_(bytes.data()), size_(bytes.size()), limitBits_(bytes.size() * 8) {}
+  MessageBits(const std::uint8_t* data, std::size_t size) : data_(data), size_(size), limitBits_(size * 8) {}
   std::size_t offsetBits() const { return offset_; }
   std::size_t remaining() const { return limitBits_ - offset_; }
   void setMinimumRemaining(std::size_t minimum) { minimumRemaining_ = std::min(minimum, limitBits_ - offset_); }
@@ -44,13 +45,13 @@ public:
     const auto first = offset_ / 8;
     const auto shift = static_cast<unsigned>(offset_ % 8);
     std::uint64_t word = 0;
-    if (first + sizeof(word) <= bytes_.size()) {
-      std::memcpy(&word, bytes_.data() + first, sizeof(word));
+    if (first + sizeof(word) <= size_) {
+      std::memcpy(&word, data_ + first, sizeof(word));
     } else {
       const auto byteCount = (shift + count + 7u) / 8u;
-      word = bytes_[first];
+      word = data_[first];
       for (unsigned i = 1; i < byteCount; ++i) {
-        word |= static_cast<std::uint64_t>(bytes_[first + i]) << (i * 8u);
+        word |= static_cast<std::uint64_t>(data_[first + i]) << (i * 8u);
       }
     }
     const auto mask = count == 32 ? 0xffffffffull : ((std::uint64_t{1} << count) - 1);
@@ -68,12 +69,12 @@ public:
       const std::size_t firstByte = offset_ >> 3;
       const std::size_t wholeBytes = bitCount >> 3;
       if (wholeBytes > 0) {
-        std::memcpy(out.data(), bytes_.data() + firstByte, wholeBytes);
+        std::memcpy(out.data(), data_ + firstByte, wholeBytes);
       }
       const std::size_t tailBits = bitCount & 7u;
       if (tailBits != 0) {
         const std::uint8_t mask = static_cast<std::uint8_t>((1u << tailBits) - 1u);
-        out[wholeBytes] = bytes_[firstByte + wholeBytes] & mask;
+        out[wholeBytes] = data_[firstByte + wholeBytes] & mask;
       }
       offset_ += bitCount;
       return true;
@@ -107,7 +108,7 @@ public:
       const std::size_t limitBytes = limitBits_ >> 3;
       if (firstByte < limitBytes) {
         const std::size_t scanLimit = (std::min)(maxLength, limitBytes - firstByte);
-        const char* start = reinterpret_cast<const char*>(bytes_.data() + firstByte);
+        const char* start = reinterpret_cast<const char*>(data_ + firstByte);
         if (const void* nul = std::memchr(start, '\0', scanLimit)) {
           const std::size_t len = static_cast<const char*>(nul) - start;
           value.assign(start, len);
@@ -137,7 +138,8 @@ public:
     return true;
   }
 private:
-  const std::vector<std::uint8_t>& bytes_; std::size_t offset_ = 0; std::size_t limitBits_ = 0; std::size_t minimumRemaining_ = 0;
+  const std::uint8_t* data_ = nullptr;
+  std::size_t size_ = 0; std::size_t offset_ = 0; std::size_t limitBits_ = 0; std::size_t minimumRemaining_ = 0;
 };
 
 // Internal, cross-translation-unit declarations for the demo_header split. Each one
@@ -169,6 +171,7 @@ const SendTableSchema* tableForClass(const DemoNetworkSummary& summary, std::uin
 void ensureSendTableWatchMasks(const SendTableSchema& table);
 std::uint32_t effectiveServerClassCount(const DemoNetworkSummary& summary);
 bool readSendPropValue(MessageBits& bits, const SendPropSchema& prop, EntityPropertyValue& value);
+bool skipSendPropValue(MessageBits& bits, const SendPropSchema& prop);
 bool readEntityPropUpdates(MessageBits& bits, const SendTableSchema* table, EntityState& state, DemoNetworkSummary* summary = nullptr, std::int32_t packetTick = -1,
     std::int32_t entityIndex = -1, const char* stage = "entity",
     std::vector<EntityPropChange>* changes = nullptr,

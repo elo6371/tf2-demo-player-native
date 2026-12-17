@@ -43,6 +43,9 @@ constexpr std::int64_t kTeamBlue = 3;
 constexpr float kColorRed[3] = {1.0f, 0.16f, 0.12f};
 constexpr float kColorBlue[3] = {0.12f, 0.55f, 1.0f};
 constexpr float kColorFallback[3] = {1.0f, 1.0f, 0.85f};
+constexpr float kColorCritRed[3] = {1.0f, 0.149f, 0.149f};
+constexpr float kColorCritBlue[3] = {0.149f, 0.533f, 1.0f};
+constexpr float kColorMiniCritGold[3] = {1.0f, 0.816f, 0.220f};
 
 bool nameMatches(const std::string& name, const char* suffix) {
   const std::size_t length = std::strlen(suffix);
@@ -79,6 +82,30 @@ bool readShooterTeam(const std::vector<EntityState>& statesByIndex,
   if (best->type != SendPropType::Int) return false;
   teamOut = best->intValue;
   return true;
+}
+
+// T8.3: returns 0 = none, 1 = full crit, 2 = mini-crit from shooter condition words.
+int readShooterCritState(const std::vector<EntityState>& statesByIndex, std::int32_t entityIndex) {
+  if (entityIndex < 0) return 0;
+  const std::size_t index = static_cast<std::size_t>(entityIndex);
+  if (index >= statesByIndex.size()) return 0;
+  const EntityState& state = statesByIndex[index];
+  std::uint32_t cond[4] = {0u, 0u, 0u, 0u};
+  for (const auto& [name, value] : state.properties) {
+    if (value.type != SendPropType::Int) continue;
+    const std::uint32_t bits = static_cast<std::uint32_t>(value.intValue & 0xFFFFFFFFll);
+    if (nameMatches(name, "m_nPlayerCond") || nameMatches(name, "_condition_bits")) cond[0] |= bits;
+    else if (nameMatches(name, "m_nPlayerCondEx")) cond[1] |= bits;
+    else if (nameMatches(name, "m_nPlayerCondEx2")) cond[2] |= bits;
+    else if (nameMatches(name, "m_nPlayerCondEx3")) cond[3] |= bits;
+  }
+  auto hasBit = [&](std::uint32_t b) { return b < 128u && ((cond[b / 32u] >> (b % 32u)) & 1u) != 0u; };
+  if (hasBit(11) || hasBit(33) || hasBit(34) || hasBit(35) || hasBit(37)
+      || hasBit(38) || hasBit(39) || hasBit(40) || hasBit(44) || hasBit(56) || hasBit(105)) {
+    return 1;
+  }
+  if (hasBit(16) || hasBit(19) || hasBit(78)) return 2;
+  return 0;
 }
 
 } // namespace
@@ -146,6 +173,16 @@ std::vector<BulletTracerSegment> buildBulletTracerSegments(
       if (team == kTeamRed) rgb = kColorRed;
       else if (team == kTeamBlue) rgb = kColorBlue;
     }
+    const int critState = readShooterCritState(statesByIndex, event.entityIndex);
+    float halfWidth = kTracerHalfWidth;
+    if (critState == 1) {
+      halfWidth = kTracerHalfWidth * 2.4f;
+      if (team == kTeamRed) rgb = kColorCritRed;
+      else if (team == kTeamBlue) rgb = kColorCritBlue;
+    } else if (critState == 2) {
+      halfWidth = kTracerHalfWidth * 1.6f;
+      rgb = kColorMiniCritGold;
+    }
 
     BulletTracerSegment segment{};
     segment.start[0] = event.origin.x;
@@ -159,7 +196,7 @@ std::vector<BulletTracerSegment> buildBulletTracerSegments(
     segment.color[2] = rgb[2];
     segment.color[3] = kAlphaStart * fade;
     segment.endAlpha = kAlphaEnd * fade;
-    segment.halfWidth = kTracerHalfWidth;
+    segment.halfWidth = halfWidth;
     segments.push_back(segment);
     ++localStats.segmentsEmitted;
   }

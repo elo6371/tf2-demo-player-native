@@ -233,6 +233,8 @@ struct BspDynamicBrushModel {
   float dmodelOrigin[3] = {0.0f, 0.0f, 0.0f}; // dmodel_t::origin (lump 14 +24..+35)
   float entityOrigin[3] = {0.0f, 0.0f, 0.0f}; // lump 0 entity origin keyvalue
   bool hasEntityOrigin = false;
+  float entityAngles[3] = {0.0f, 0.0f, 0.0f}; // lump 0 entity angles keyvalue
+  bool hasEntityAngles = false;
 };
 
 

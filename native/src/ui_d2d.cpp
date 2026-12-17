@@ -10,6 +10,7 @@
 
 #include "ui_strings.h"
 #include "ui_d2d.h"
+#include "ui_christmas_decor.h"
 #include "map_overview.h"
 
 #include <d2d1_1.h>
@@ -167,26 +168,7 @@ std::uint32_t UiColor::rgb() const {
 }
 
 std::uint32_t uiPaletteRgb(UiPalette token) {
-  switch (token) {
-    case UiPalette::Background: return 0x2B2725u;
-    case UiPalette::Panel: return 0x36302Cu;
-    case UiPalette::Highlight: return 0x463E38u;
-    case UiPalette::Text: return 0xEBE2CAu;
-    case UiPalette::Red: return 0xBD3B3Bu;
-    case UiPalette::Blu: return 0x5B7A8Cu;
-    case UiPalette::Accent: return 0xCF6A32u;
-    case UiPalette::Bad: return 0xFF4B3Eu;
-    case UiPalette::Muted: return 0x8F8576u;
-    case UiPalette::Line: return 0x5A5048u;
-    case UiPalette::StatsPaper: return 0x36302Cu;
-    case UiPalette::StatsStripe: return 0x463E38u;
-    case UiPalette::StatsInk: return 0xEBE2CAu;
-    case UiPalette::StatsRule: return 0x5A5048u;
-    case UiPalette::StatsBlu: return 0x537987u;
-    case UiPalette::StatsRed: return 0xA05749u;
-    case UiPalette::StatsWhite: return 0xFFFFFFu;
-    default: return 0x000000u;
-  }
+  return uiThemePaletteRgb(uiTheme(), token);
 }
 
 UiColor uiPaletteColor(UiPalette token) {
@@ -243,22 +225,28 @@ StartupLayout computeStartupLayout(unsigned clientWidth, unsigned clientHeight,
   StartupLayout layout;
   if (clientWidth == 0u || clientHeight == 0u) return layout;
   const float baseScale = dpiScale > 0.0f ? dpiScale : 1.0f;
-  const float fitWidth = static_cast<float>(clientWidth) / kStartupDesignWidth;
-  const float fitHeight = static_cast<float>(clientHeight) / kStartupDesignHeight;
+  const bool xmas = uiTheme() == UiTheme::Christmas;
+  const float xmasMargin = xmas ? (11.0f * baseScale) : 0.0f;
+  const float availW = (std::max)(1.0f, static_cast<float>(clientWidth) - 2.0f * xmasMargin);
+  const float availH = (std::max)(1.0f, static_cast<float>(clientHeight) - 2.0f * xmasMargin);
+  const float fitWidth = availW / kStartupDesignWidth;
+  const float fitHeight = availH / kStartupDesignHeight;
   const float scale = (std::min)(baseScale, (std::min)(fitWidth, fitHeight));
   if (!(scale > 0.0f) || !std::isfinite(scale)) return layout;
 
   const float contentWidth = kStartupDesignWidth * scale;
   const float contentHeight = kStartupDesignHeight * scale;
   UiRectF origin;
-  origin.x = (static_cast<float>(clientWidth) - contentWidth) * 0.5f;
-  origin.y = (static_cast<float>(clientHeight) - contentHeight) * 0.5f;
+  origin.x = xmasMargin + (availW - contentWidth) * 0.5f;
+  origin.y = xmasMargin + (availH - contentHeight) * 0.5f;
 
   layout.scale = scale;
   layout.background = UiRectF{0.0f, 0.0f, static_cast<float>(clientWidth),
     static_cast<float>(clientHeight)};
-  layout.brand = place(origin, scale, 24.0f, 14.0f, 560.0f, 44.0f);
-  layout.tagline = place(origin, scale, 24.0f, 58.0f, 560.0f, 20.0f);
+  const float xmasBrandShift = xmas ? 36.0f : 0.0f;
+  layout.brand = place(origin, scale, 24.0f + xmasBrandShift, 14.0f, 560.0f - xmasBrandShift, 44.0f);
+  layout.tagline = place(origin, scale, 24.0f + xmasBrandShift, 58.0f, 560.0f - xmasBrandShift, 20.0f);
+  layout.themeButton = place(origin, scale, 738.0f, 22.0f, 94.0f, 28.0f);
   layout.languageButton = place(origin, scale, 840.0f, 22.0f, 76.0f, 28.0f);
   layout.leftColumn = place(origin, scale, 24.0f, 96.0f, 440.0f, 494.0f);
   layout.rightColumn = place(origin, scale, 488.0f, 96.0f, 428.0f, 494.0f);
@@ -547,6 +535,15 @@ std::wstring anomalyKindLabel(int kind) {
     case 2: return uiText(UiTextId::AnomalyTurn);
     case 3: return uiText(UiTextId::AnomalyFastFire);
     case 4: return uiText(UiTextId::AnomalyPitch);
+    case 5: return L"pSilent 静默自瞄";
+    case 6: return L"Aimbot 暴力锁头";
+    case 7: return L"Triggerbot 自动扳机";
+    case 8: return L"Bhop 连跳脚本";
+    case 9: return L"Wallhack 透视预瞄";
+    case 10: return L"Crit-Hack 暴击操纵";
+    case 11: return L"FakeLag 假卡回溯";
+    case 12: return L"Anti-Backstab 反背刺";
+    case 13: return L"Spinbot 陀螺反自瞄";
     default: return uiText(UiTextId::PanelClassUnknown);
   }
 }
@@ -554,10 +551,19 @@ std::wstring anomalyKindLabel(int kind) {
 UiPalette anomalyKindPalette(int kind) {
   switch (kind) {
     case 1: return UiPalette::Accent;
-    case 2: return UiPalette::Text;
+    case 2:
+    case 9: return UiPalette::Text;
+    case 7:
+    case 8: return UiPalette::Accent;
     case 0:
     case 3:
-    case 4: return UiPalette::Bad;
+    case 4:
+    case 5:
+    case 6:
+    case 10:
+    case 11:
+    case 12:
+    case 13: return UiPalette::Bad;
     default: return UiPalette::Muted;
   }
 }
@@ -602,6 +608,8 @@ std::vector<AnomalyRowView> buildAnomalyRows(const std::vector<UiResultRow>& row
     AnomalyRowView view;
     view.sourceIndex = static_cast<int>(index);
     view.kind = row.kind;
+    view.severity = row.severity;
+    view.confidence = row.confidence;
     view.startTick = row.startTick;
     view.endTick = row.endTick;
     view.durationTicks = row.durationTicks;
@@ -610,6 +618,7 @@ std::vector<AnomalyRowView> buildAnomalyRows(const std::vector<UiResultRow>& row
     view.startSeconds = static_cast<double>(row.startTick) / tickRate;
     view.durationSeconds = static_cast<double>(row.durationTicks) / tickRate;
     view.type = anomalyKindLabel(row.kind);
+    if (!row.contextTag.empty()) view.tag = widenUtf8(row.contextTag);
     view.player = L"—";
     if (row.entity >= 0) {
       for (const UiPlayerName& name : names) {
@@ -629,6 +638,28 @@ std::vector<AnomalyRowView> buildAnomalyRows(const std::vector<UiResultRow>& row
       return left.sourceIndex < right.sourceIndex;
     });
   return filterAnomalyRows(out, filter);
+}
+
+std::vector<AnomalyRowView> buildAnomalyRowsForReview(const std::vector<UiResultRow>& rows,
+    const std::vector<UiPlayerName>& names, AnomalyFilter filter,
+    AnomalySeverityFilter severityFilter, std::int32_t playerEntityFilter,
+    bool hideLowByDefault) {
+  std::vector<AnomalyRowView> base = buildAnomalyRows(rows, names, filter);
+  std::vector<AnomalyRowView> out;
+  out.reserve(base.size());
+  for (const AnomalyRowView& row : base) {
+    if (playerEntityFilter >= 0 && row.entity != playerEntityFilter) continue;
+    if (severityFilter == AnomalySeverityFilter::HighOnly && row.severity < 2) continue;
+    if (severityFilter == AnomalySeverityFilter::MediumAndHigh && row.severity < 1) continue;
+    if (hideLowByDefault && severityFilter == AnomalySeverityFilter::All && row.severity == 0) continue;
+    out.push_back(row);
+  }
+  std::stable_sort(out.begin(), out.end(), [](const AnomalyRowView& left, const AnomalyRowView& right) {
+    if (left.severity != right.severity) return left.severity > right.severity;
+    if (left.confidence != right.confidence) return left.confidence > right.confidence;
+    return left.startTick < right.startTick;
+  });
+  return out;
 }
 
 AnomalyListLayout computeAnomalyListLayout(const StartupLayout& layout,
@@ -727,14 +758,23 @@ WorkspaceLayout computeWorkspaceLayout(unsigned clientWidth, unsigned clientHeig
   const float scale = (dpiScale > 0.0f && std::isfinite(dpiScale)) ? dpiScale : 1.0f;
   const float width = static_cast<float>(clientWidth);
   const float height = static_cast<float>(clientHeight);
-  const float barHeight = (std::min)(44.0f * scale, height);
+  const bool xmas = uiTheme() == UiTheme::Christmas;
+  const float xmasRim = xmas ? (10.0f * scale) : 0.0f;
+  const float frameLeft = xmasRim;
+  const float frameTop = xmasRim;
+  const float frameW = (std::max)(0.0f, width - 2.0f * xmasRim);
+  const float frameH = (std::max)(0.0f, height - 2.0f * xmasRim);
+  const float barHeight = (std::min)(44.0f * scale, frameH);
   layout.scale = scale;
   layout.client = UiRectF{0.0f, 0.0f, width, height};
-  layout.topBar = UiRectF{0.0f, 0.0f, width, barHeight};
+  layout.topBar = UiRectF{frameLeft, frameTop, frameW, barHeight};
   const float pad = 16.0f * scale;
-  const float innerWidth = (std::max)(0.0f, width - 2.0f * pad);
+  const float xmasLogoPad = xmas ? (34.0f * scale) : 0.0f;
+  const float leftPad = frameLeft + pad + xmasLogoPad;
+  const float rightEdge = frameLeft + frameW - pad;
+  const float innerWidth = (std::max)(0.0f, rightEdge - leftPad);
   const float textHeight = (std::min)(24.0f * scale, barHeight - 8.0f * scale);
-  const float textY = (barHeight - textHeight) * 0.5f;
+  const float textY = frameTop + (barHeight - textHeight) * 0.5f;
   // Step 5: the launcher button owns the right end of the bar and the text row is
   // measured against what is left, so the button can never cover the hint.
   const float buttonWidth = (std::min)(kWorkspaceReturnButtonWidth * scale, innerWidth);
@@ -744,28 +784,33 @@ WorkspaceLayout computeWorkspaceLayout(unsigned clientWidth, unsigned clientHeig
   const float controlsWidth = innerWidth >= 530.0f * scale ? 228.0f * scale : 0.0f;
   const float outlineWidth = innerWidth >= 360.0f * scale ? 76.0f * scale : 0.0f;
   const float damageWidth = innerWidth >= 440.0f * scale ? 100.0f * scale : 0.0f;
-  const float viewControlsWidth = innerWidth >= 860.0f * scale ? 296.0f * scale
-    : innerWidth >= 720.0f * scale ? 208.0f * scale : 0.0f;
+  const bool themeInBar = innerWidth >= 820.0f * scale;
+  const float themeWidth = themeInBar ? 68.0f * scale : 0.0f;
+  const float viewControlsWidth = (innerWidth >= 760.0f * scale ? 304.0f * scale
+    : innerWidth >= 680.0f * scale ? 208.0f * scale : 0.0f) + themeWidth;
   const float textAreaWidth = (std::max)(0.0f,
     innerWidth - buttonWidth - buttonGap - controlsWidth - outlineWidth - damageWidth
       - viewControlsWidth - launcherWidth - buttonGap);
-  const float toolsLeft = pad + textAreaWidth + controlsWidth;
+  const float toolsLeft = leftPad + textAreaWidth + controlsWidth;
   if (viewControlsWidth > 0.0f) {
     const float left = toolsLeft + outlineWidth + damageWidth;
     layout.mapButton = {left, textY, 76.0f * scale, textHeight};
     layout.splitButton = {left + 80.0f * scale, textY, 68.0f * scale, textHeight};
-    const bool statsInBar = viewControlsWidth > 208.0f * scale;
-    if (statsInBar) layout.matchStatsButton = {left + 152.0f * scale, textY, 84.0f * scale, textHeight};
-    layout.workspaceSettingsButton = {left + (statsInBar ? 240.0f : 152.0f) * scale,
-      textY, 52.0f * scale, textHeight};
+    const bool statsInBar = (viewControlsWidth - themeWidth) > 208.0f * scale;
+    if (statsInBar) layout.matchStatsButton = {left + 152.0f * scale, textY, 92.0f * scale, textHeight};
+    const float settingsX = left + (statsInBar ? 248.0f : 152.0f) * scale;
+    layout.workspaceSettingsButton = {settingsX, textY, 52.0f * scale, textHeight};
+    if (themeInBar) {
+      layout.themeButton = {settingsX + 56.0f * scale, textY, 64.0f * scale, textHeight};
+    }
   }
   const float titleWidth = (std::min)(textAreaWidth, 176.0f * scale);
   const float statusWidth = (std::min)(textAreaWidth - titleWidth, 110.0f * scale);
   const float hintWidth = (std::max)(0.0f, textAreaWidth - titleWidth - statusWidth);
-  layout.title = UiRectF{pad, textY, titleWidth, textHeight};
-  layout.status = UiRectF{pad + titleWidth, textY, statusWidth, textHeight};
-  layout.hint = UiRectF{pad + titleWidth + statusWidth, textY, hintWidth, textHeight};
-  layout.launcherButton = {width - pad - launcherWidth, textY, launcherWidth, textHeight};
+  layout.title = UiRectF{leftPad, textY, titleWidth, textHeight};
+  layout.status = UiRectF{leftPad + titleWidth, textY, statusWidth, textHeight};
+  layout.hint = UiRectF{leftPad + titleWidth + statusWidth, textY, hintWidth, textHeight};
+  layout.launcherButton = {rightEdge - launcherWidth, textY, launcherWidth, textHeight};
   layout.returnButton = UiRectF{layout.launcherButton.x - buttonGap - buttonWidth, textY, buttonWidth,
     textHeight};
   if (outlineWidth > 0.0f) {
@@ -796,28 +841,29 @@ WorkspaceLayout computeWorkspaceLayout(unsigned clientWidth, unsigned clientHeig
   // the player column takes the right edge for the panel height it needs. Both
   // give way on a short client rather than overlapping the bar or each other, and
   // a rect that cannot be placed stays invalid so the painter skips it.
-  const float stripHeight = height - kTimelineStripMargin * scale - barHeight
+  const float frameBottom = frameTop + frameH;
+  const float stripHeight = frameH - kTimelineStripMargin * scale - barHeight
     >= (kTimelineStripHeight + 32.0f) * scale ? kTimelineStripHeight * scale : 0.0f;
   const float bannerHeight = kTimelineReviewBarHeight * scale;
-  const float panelWidth = clampWorkspacePanelWidth(playerPanelWidth, scale, width);
-  const float viewportWidth = width - panelWidth;
-  const float bottom = height - kTimelineStripMargin * scale;
+  const float panelWidth = clampWorkspacePanelWidth(playerPanelWidth, scale, frameW);
+  const float viewportWidth = frameW - panelWidth;
+  const float bottom = frameBottom - kTimelineStripMargin * scale;
   const float stripTop = bottom - stripHeight;
-  const bool timelineControlsFit = stripHeight > 0 && width >= 480.0f * scale
+  const bool timelineControlsFit = stripHeight > 0 && frameW >= 480.0f * scale
     && stripTop - 62.0f * scale >= layout.topBar.bottom();
   const float transportTop = stripTop - (timelineControlsFit ? 62.0f : 32.0f) * scale;
   const float bannerTop = transportTop - bannerHeight - kTimelineReviewBarGap * scale;
   if (stripTop >= layout.topBar.bottom()) {
-    layout.strip = UiRectF{kTimelineStripMargin * scale, stripTop,
-      (std::max)(0.0f, width - 2.0f * kTimelineStripMargin * scale), stripHeight};
+    layout.strip = UiRectF{frameLeft + kTimelineStripMargin * scale, stripTop,
+      (std::max)(0.0f, frameW - 2.0f * kTimelineStripMargin * scale), stripHeight};
   }
   if (analysisVisible && layout.strip.valid() && bannerTop >= layout.topBar.bottom()) {
-    layout.reviewBar = UiRectF{kTimelineStripMargin * scale, bannerTop,
-      (std::max)(0.0f, width - 2.0f * kTimelineStripMargin * scale), bannerHeight};
+    layout.reviewBar = UiRectF{frameLeft + kTimelineStripMargin * scale, bannerTop,
+      (std::max)(0.0f, frameW - 2.0f * kTimelineStripMargin * scale), bannerHeight};
   }
   if (transportTop >= layout.topBar.bottom()) {
-    const float margin = kTimelineStripMargin * scale;
-    layout.transport = UiRectF{0.0f, transportTop, width, stripTop - transportTop};
+    const float margin = frameLeft + kTimelineStripMargin * scale;
+    layout.transport = UiRectF{frameLeft, transportTop, frameW, stripTop - transportTop};
     const float buttonTop = transportTop + 3.0f * scale;
     const float buttonHeight = 26.0f * scale;
     if (timelineControlsFit) {
@@ -828,7 +874,7 @@ WorkspaceLayout computeWorkspaceLayout(unsigned clientWidth, unsigned clientHeig
       layout.timelineMode = {margin + 192.0f * scale, y, 54.0f * scale, 20.0f * scale};
       layout.returnToPlayhead = {margin + 248.0f * scale, y, 24.0f * scale, 20.0f * scale};
       const float overviewLeft = margin + 278.0f * scale;
-      layout.transportTime = {width - margin - 116.0f * scale, y, 54.0f * scale, 20.0f * scale};
+      layout.transportTime = {frameLeft + frameW - kTimelineStripMargin * scale - 116.0f * scale, y, 54.0f * scale, 20.0f * scale};
       layout.transportTick = {layout.transportTime.right() + 4.0f * scale, y, 58.0f * scale, 20.0f * scale};
       layout.overview = {overviewLeft, y, layout.transportTime.x - overviewLeft - 4.0f * scale, 20.0f * scale};
     }
@@ -844,7 +890,7 @@ WorkspaceLayout computeWorkspaceLayout(unsigned clientWidth, unsigned clientHeig
     constexpr float kVolumeControlsWidth = 154.0f;
     constexpr float kCameraControlsWidth = 228.0f;
     const float controlGap = 8.0f * scale;
-    float controlRight = width - margin;
+    float controlRight = frameLeft + frameW - kTimelineStripMargin * scale;
     constexpr float kBroadcastWidth = 86.0f;
     constexpr float kSpeedWidth = 2.0f * kWorkspaceSpeedButtonWidth
       + kWorkspaceSpeedReadoutWidth + 2.0f * kWorkspaceSpeedGap;
@@ -907,15 +953,26 @@ WorkspaceLayout computeWorkspaceLayout(unsigned clientWidth, unsigned clientHeig
   }
   const float panelTop = layout.topBar.bottom();
   const float panelBottom = layout.transport.valid() ? layout.transport.y
-    : (layout.strip.valid() ? layout.strip.y : height);
+    : (layout.strip.valid() ? layout.strip.y : frameBottom);
   const float panelHeight = (std::max)(0.0f, panelBottom - panelTop);
   if (panelWidth > 0.0f && panelHeight > 0.0f) {
-    layout.playerPanel = UiRectF{viewportWidth, panelTop, panelWidth, panelHeight};
-    layout.viewport = UiRectF{0.0f, panelTop, viewportWidth, panelHeight};
+    layout.playerPanel = UiRectF{frameLeft + viewportWidth, panelTop, panelWidth, panelHeight};
+    layout.viewport = UiRectF{frameLeft, panelTop, viewportWidth, panelHeight};
     if (layout.reviewBar.valid()) layout.reviewBar.w = layout.viewport.right() - layout.reviewBar.x;
     if (!layout.matchStatsButton.valid()) {
-      layout.matchStatsButton = {width - 90.0f * scale, panelTop + 5.0f * scale,
+      layout.matchStatsButton = {frameLeft + frameW - 90.0f * scale, panelTop + 5.0f * scale,
         82.0f * scale, 20.0f * scale};
+    }
+    if (!layout.themeButton.valid() && layout.playerPanel.w >= 170.0f * scale) {
+      const bool statsInPanel = layout.matchStatsButton.valid()
+        && layout.matchStatsButton.y >= panelTop;
+      const float btnW = 60.0f * scale;
+      const float btnX = statsInPanel
+        ? (layout.matchStatsButton.x - btnW - 6.0f * scale)
+        : (layout.playerPanel.right() - btnW - 8.0f * scale);
+      if (btnX >= layout.playerPanel.x + 74.0f * scale) {
+        layout.themeButton = {btnX, panelTop + 5.0f * scale, btnW, 20.0f * scale};
+      }
     }
     if (analysisVisible && !resultsOpen && layout.playerPanel.h >= 240.0f * scale) {
       const float anomalyHeight = (std::min)(layout.playerPanel.h * 0.38f, 210.0f * scale);
@@ -957,6 +1014,7 @@ void composeWorkspace(const D2dWorkspaceInput& input, const WorkspaceLayout& lay
   model.broadcastEnabled = input.broadcastEnabled;
   model.mapOpen = input.mapOpen;
   model.splitEnabled = input.splitEnabled;
+  model.splitPopout = input.splitPopout;
   model.splitFraction = input.splitFraction;
   model.players = input.players;
   const auto teamOrder = [](int team) { return team == 2 ? 0 : team == 3 ? 1 : 2; };
@@ -974,6 +1032,7 @@ void composeWorkspace(const D2dWorkspaceInput& input, const WorkspaceLayout& lay
   model.povRecorderEntity = input.povRecorderEntity;
   model.povRecorderName = input.povRecorderName;
   model.povTargetLeftPvs = input.povTargetLeftPvs;
+  model.povHeldTargetDead = input.povHeldTargetDead;
   model.povHeldTargetName = input.povHeldTargetName;
   model.povBannerElapsedMs = input.povBannerElapsedMs;
   model.serverToEntryOffset = 0;
@@ -1329,7 +1388,8 @@ static bool computePovBannerRects(const WorkspaceLayout& layout,
   outShowBtn = showImportant && model.povRecorderEntity > 0;
   const float btnW = outShowBtn ? 148.0f * scale : 0.0f;
   const float maxW = (std::max)(260.0f * scale, layout.viewport.w - 32.0f * scale);
-  const float pillW = (std::min)(maxW, (outShowBtn ? 520.0f : 380.0f) * scale);
+  const float basePillW = model.povTargetLeftPvs ? 660.0f : (outShowBtn ? 540.0f : 380.0f);
+  const float pillW = (std::min)(maxW, basePillW * scale);
   const float pillH = 28.0f * scale;
   outPill = UiRectF{
     layout.viewport.x + (layout.viewport.w - pillW) * 0.5f,
@@ -1391,6 +1451,10 @@ D2dWorkspaceHit hitTestWorkspace(const WorkspaceLayout& layout,
   }
   if (layout.mapButton.contains(x, y)) {
     hit.kind = D2dWorkspaceHitKind::MapButton;
+    return hit;
+  }
+  if (layout.themeButton.contains(x, y)) {
+    hit.kind = D2dWorkspaceHitKind::ThemeButton;
     return hit;
   }
   if (layout.workspaceSettingsButton.contains(x, y)) {
@@ -1489,6 +1553,10 @@ StartupHit hitTestStartup(const StartupLayout& layout, std::size_t recentCount,
     float x, float y) {
   StartupHit hit;
   if (!layout.valid) return hit;
+  if (layout.themeButton.contains(x, y)) {
+    hit.kind = StartupHitKind::ThemeButton;
+    return hit;
+  }
   if (layout.languageButton.contains(x, y)) {
     hit.kind = StartupHitKind::LanguageButton;
     return hit;
@@ -1582,6 +1650,21 @@ struct D2dShellRuntime::Impl {
 
   int matchStatsScroll = 0;
   POINT matchStatsPointer{-1, -1};
+  struct MatchStatsHitTarget {
+    UiRectF rect;
+    std::int32_t userId = 0;
+    bool isAnomalyBadge = false;
+  };
+  std::vector<std::int32_t> expandedMatchPlayers;
+  std::vector<MatchStatsHitTarget> matchStatsHits;
+  bool isPlayerExpanded(std::int32_t userId) const {
+    return std::find(expandedMatchPlayers.begin(), expandedMatchPlayers.end(), userId) != expandedMatchPlayers.end();
+  }
+  void togglePlayerExpanded(std::int32_t userId) {
+    const auto it = std::find(expandedMatchPlayers.begin(), expandedMatchPlayers.end(), userId);
+    if (it != expandedMatchPlayers.end()) expandedMatchPlayers.erase(it);
+    else expandedMatchPlayers.push_back(userId);
+  }
   // Task A: the live player-column width in DIPs and the splitter drag state
   // (screen-space anchor, so a DPI change mid-drag cannot scale the delta twice).
   float playerPanelWidthDip = kWorkspacePlayerPanelWidth;
@@ -1603,6 +1686,10 @@ struct D2dShellRuntime::Impl {
   ComPtr<ID2D1DeviceContext> context;
   ComPtr<IDWriteFactory5> dwrite;
   ComPtr<ID2D1SolidColorBrush> brushes[static_cast<int>(UiPalette::Count)];
+  UiTheme appliedBrushTheme = UiTheme::Original;
+  UiTheme appliedStatsBrushTheme = UiTheme::Original;
+  bool xmasTimerActive = false;
+  static constexpr UINT_PTR kXmasTwinkleTimerId = 0x54463258u;
   // The palette brushes are one per token and never change colour. The timeline
   // composer hands out arbitrary RGBA (team red, warning amber, per-shape alpha),
   // so it gets one extra brush that is recoloured per primitive instead of a
@@ -1626,14 +1713,62 @@ struct D2dShellRuntime::Impl {
   ComPtr<IDWriteInlineObject> ellipsis[static_cast<int>(FontSlot::Count)];
   float formatScale = -1.0f;
   struct TextLayoutEntry {
-    FontSlot slot;
+    IDWriteTextFormat* format = nullptr;
+    IDWriteInlineObject* sign = nullptr;
     std::wstring value;
-    float width;
-    float height;
-    DWRITE_TEXT_ALIGNMENT alignment;
+    float width = 0.0f;
+    float height = 0.0f;
+    DWRITE_TEXT_ALIGNMENT alignment = DWRITE_TEXT_ALIGNMENT_LEADING;
     ComPtr<IDWriteTextLayout> layout;
   };
+  static constexpr std::size_t kTextLayoutCacheSize = 1024u;
   mutable std::vector<TextLayoutEntry> textLayouts;
+  IDWriteTextLayout* cachedTextLayout(IDWriteTextFormat* format, IDWriteInlineObject* sign,
+      const std::wstring& value, float width, float height,
+      DWRITE_TEXT_ALIGNMENT alignment) const {
+    if (!dwrite || !format || value.empty()) return nullptr;
+    if (textLayouts.size() != kTextLayoutCacheSize) {
+      textLayouts.assign(kTextLayoutCacheSize, TextLayoutEntry{});
+    }
+    std::size_t h = reinterpret_cast<std::uintptr_t>(format) >> 4;
+    h ^= (reinterpret_cast<std::uintptr_t>(sign) >> 4) * 2654435761u;
+    std::uint32_t wb = 0, hb = 0;
+    std::memcpy(&wb, &width, sizeof(wb));
+    std::memcpy(&hb, &height, sizeof(hb));
+    h ^= static_cast<std::size_t>(wb) * 40503u;
+    h ^= static_cast<std::size_t>(hb) * 1140071481u;
+    h ^= static_cast<std::size_t>(alignment) * 16777619u;
+    for (wchar_t ch : value) {
+      h = (h * 1315423911u) ^ static_cast<std::size_t>(ch);
+    }
+    auto& entry = textLayouts[h & (kTextLayoutCacheSize - 1u)];
+    if (entry.layout && entry.format == format && entry.sign == sign
+        && entry.width == width && entry.height == height
+        && entry.alignment == alignment && entry.value == value) {
+      return entry.layout.Get();
+    }
+    ComPtr<IDWriteTextLayout> layout;
+    if (FAILED(dwrite->CreateTextLayout(value.c_str(),
+          static_cast<UINT32>(value.size()), format, width, height,
+          layout.GetAddressOf())) || !layout) {
+      return nullptr;
+    }
+    layout->SetTextAlignment(alignment);
+    layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    if (sign) {
+      DWRITE_TRIMMING trimming{};
+      trimming.granularity = DWRITE_TRIMMING_GRANULARITY_CHARACTER;
+      layout->SetTrimming(&trimming, sign);
+    }
+    entry.format = format;
+    entry.sign = sign;
+    entry.value = value;
+    entry.width = width;
+    entry.height = height;
+    entry.alignment = alignment;
+    entry.layout = std::move(layout);
+    return entry.layout.Get();
+  }
   // The timeline composer states its own label size per shape (11 px today, in
   // device pixels, matching what the HUD draws). Reusing the palette slots would
   // silently restyle the tracks, so sizes outside the slots are built on demand
@@ -1647,6 +1782,7 @@ struct D2dShellRuntime::Impl {
   ID3D11Device* boundDevice = nullptr;
   IDXGISwapChain* boundSwapChain = nullptr;
   ComPtr<ID2D1Bitmap1> targetBitmap;
+  bool showHotkeyCheatsheet = false;
   bool initialised = false;
 
   void noteError(const wchar_t* text) {
@@ -1894,6 +2030,7 @@ struct D2dShellRuntime::Impl {
           dashedStroke.GetAddressOf()))) {
       dashedStroke.Reset();
     }
+    appliedBrushTheme = uiTheme();
     boundDevice = d3dDevice;
     boundSwapChain = swapChain;
     initialised = true;
@@ -1922,6 +2059,39 @@ struct D2dShellRuntime::Impl {
       return false;
     }
     return true;
+  }
+
+  void syncBrushesForTheme() {
+    const UiTheme current = uiTheme();
+    if (appliedBrushTheme != current) {
+      for (int index = 0; index < static_cast<int>(UiPalette::Count); ++index) {
+        if (brushes[index]) {
+          brushes[index]->SetColor(paletteBrush(static_cast<UiPalette>(index)));
+        }
+      }
+      appliedBrushTheme = current;
+    }
+    if (appliedStatsBrushTheme != current) {
+      for (int index = 0; index < static_cast<int>(UiPalette::Count); ++index) {
+        if (statsBrushes[index]) {
+          statsBrushes[index]->SetColor(paletteBrush(static_cast<UiPalette>(index)));
+        }
+      }
+      appliedStatsBrushTheme = current;
+    }
+  }
+
+  void syncChristmasTimer(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    const bool want = (uiTheme() == UiTheme::Christmas && stage == ShellStage::Startup);
+    if (want && !xmasTimerActive) {
+      if (SetTimer(hwnd, kXmasTwinkleTimerId, 120u, nullptr) != 0) {
+        xmasTimerActive = true;
+      }
+    } else if (!want && xmasTimerActive) {
+      KillTimer(hwnd, kXmasTwinkleTimerId);
+      xmasTimerActive = false;
+    }
   }
 
   ID2D1SolidColorBrush* brush(UiPalette token) const {
@@ -1960,32 +2130,10 @@ struct D2dShellRuntime::Impl {
   void text(FontSlot slot, const std::wstring& value, const UiRectF& rect,
       UiPalette token, DWRITE_TEXT_ALIGNMENT alignment) const {
     if (!drawTarget() || !dwrite || value.empty() || !rect.valid()) return;
-    IDWriteTextFormat* format = formatFor(slot);
-    if (!format) return;
-    auto found = std::find_if(textLayouts.begin(), textLayouts.end(), [&](const auto& entry) {
-      return entry.slot == slot && entry.width == rect.w && entry.height == rect.h
-        && entry.alignment == alignment && entry.value == value;
-    });
-    if (found == textLayouts.end()) {
-      ComPtr<IDWriteTextLayout> layout;
-      if (FAILED(dwrite->CreateTextLayout(value.c_str(),
-            static_cast<UINT32>(value.size()), format, rect.w, rect.h,
-            layout.GetAddressOf())) || !layout) {
-        return;
-      }
-      layout->SetTextAlignment(alignment);
-      layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-      if (IDWriteInlineObject* sign = signFor(slot)) {
-        DWRITE_TRIMMING trimming{};
-        trimming.granularity = DWRITE_TRIMMING_GRANULARITY_CHARACTER;
-        layout->SetTrimming(&trimming, sign);
-      }
-      constexpr std::size_t maxCachedLayouts = 128;
-      if (textLayouts.size() >= maxCachedLayouts) textLayouts.erase(textLayouts.begin());
-      textLayouts.push_back({slot, value, rect.w, rect.h, alignment, std::move(layout)});
-      found = textLayouts.end() - 1;
-    }
-    drawTarget()->DrawTextLayout(D2D1::Point2F(rect.x, rect.y), found->layout.Get(),
+    IDWriteTextLayout* layout = cachedTextLayout(
+      formatFor(slot), signFor(slot), value, rect.w, rect.h, alignment);
+    if (!layout) return;
+    drawTarget()->DrawTextLayout(D2D1::Point2F(rect.x, rect.y), layout,
       brush(token), D2D1_DRAW_TEXT_OPTIONS_CLIP);
   }
 
@@ -2058,36 +2206,24 @@ struct D2dShellRuntime::Impl {
   void textSized(const std::wstring& value, const UiRectF& rect, float pixelSize,
       const float colour[4], DWRITE_TEXT_ALIGNMENT alignment) {
     if (!drawTarget() || !dwrite || value.empty() || !rect.valid()) return;
-    IDWriteTextFormat* format = sizedFormatFor(pixelSize);
     auto* activeScratch = rgbBrush(colour);
-    if (!format || !activeScratch) return;
-    ComPtr<IDWriteTextLayout> layout;
-    if (FAILED(dwrite->CreateTextLayout(value.c_str(),
-          static_cast<UINT32>(value.size()), format, rect.w, rect.h,
-          layout.GetAddressOf())) || !layout) {
-      return;
-    }
-    layout->SetTextAlignment(alignment);
-    layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    drawTarget()->DrawTextLayout(D2D1::Point2F(rect.x, rect.y), layout.Get(),
+    if (!activeScratch) return;
+    IDWriteTextLayout* layout = cachedTextLayout(
+      sizedFormatFor(pixelSize), nullptr, value, rect.w, rect.h, alignment);
+    if (!layout) return;
+    drawTarget()->DrawTextLayout(D2D1::Point2F(rect.x, rect.y), layout,
       activeScratch, D2D1_DRAW_TEXT_OPTIONS_CLIP);
   }
 
   void textRgb(FontSlot slot, const std::wstring& value, const UiRectF& rect,
       const float colour[4], DWRITE_TEXT_ALIGNMENT alignment) const {
     if (!drawTarget() || !dwrite || value.empty() || !rect.valid()) return;
-    IDWriteTextFormat* format = formatFor(slot);
     auto* activeScratch = rgbBrush(colour);
-    if (!format || !activeScratch) return;
-    ComPtr<IDWriteTextLayout> layout;
-    if (FAILED(dwrite->CreateTextLayout(value.c_str(),
-          static_cast<UINT32>(value.size()), format, rect.w, rect.h,
-          layout.GetAddressOf())) || !layout) {
-      return;
-    }
-    layout->SetTextAlignment(alignment);
-    layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    drawTarget()->DrawTextLayout(D2D1::Point2F(rect.x, rect.y), layout.Get(),
+    if (!activeScratch) return;
+    IDWriteTextLayout* layout = cachedTextLayout(
+      formatFor(slot), nullptr, value, rect.w, rect.h, alignment);
+    if (!layout) return;
+    drawTarget()->DrawTextLayout(D2D1::Point2F(rect.x, rect.y), layout,
       activeScratch, D2D1_DRAW_TEXT_OPTIONS_CLIP);
   }
 
@@ -2099,7 +2235,18 @@ struct D2dShellRuntime::Impl {
     // Backdrop ------------------------------------------------------------
     fill(layout.background, UiPalette::Background);
 
+    if (layout.themeButton.valid()) {
+      const UiTheme activeTheme = uiTheme();
+      const std::wstring themeLabel = uiEnglish()
+        ? (std::wstring(L"Theme: ") + uiThemeName(activeTheme, true))
+        : (std::wstring(L"\u4e3b\u9898:") + uiThemeName(activeTheme, false));
+      fill(layout.themeButton, state.hoverTheme ? UiPalette::Highlight : UiPalette::Panel);
+      stroke(layout.themeButton, UiPalette::Accent, state.hoverTheme ? 1.5f : 1.0f, false);
+      text(FontSlot::Small, themeLabel, layout.themeButton,
+        UiPalette::Text, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
     fill(layout.languageButton, UiPalette::Panel);
+    stroke(layout.languageButton, UiPalette::Line, 1.0f, false);
     text(FontSlot::Small, uiText(UiTextId::LanguageSwitch), layout.languageButton,
       UiPalette::Text, DWRITE_TEXT_ALIGNMENT_CENTER);
 
@@ -2440,9 +2587,10 @@ struct D2dShellRuntime::Impl {
       }
       const UiRectF mark{row.x + 2.0f * scale, row.y + 4.0f * scale,
         3.0f * scale, row.h - 8.0f * scale};
-      const bool outOfPvs = player.alive && !player.inPvs;
+      const bool outOfPvs = model.isPovDemo && player.alive && !player.inPvs;
       if (outOfPvs) {
-        const float dimRow[4]{0.08f, 0.09f, 0.11f, 0.35f};
+        const float v = uiThemeIsDark(uiTheme()) ? 0.08f : 0.84f;
+        const float dimRow[4]{v, v + 0.01f, v + 0.03f, 0.35f};
         fillRgb({row.x, row.y, row.w, row.h}, dimRow);
       }
       fillRgb(mark, team);
@@ -2462,7 +2610,9 @@ struct D2dShellRuntime::Impl {
         DWRITE_TEXT_ALIGNMENT_LEADING);
       if (outOfPvs) {
         const UiRectF badgeRect{row.x + row.w - 94.0f * scale, row.y, 48.0f * scale, row.h};
-        const float amber[4]{0.96f, 0.62f, 0.04f, 0.90f};
+        const bool darkTheme = uiThemeIsDark(uiTheme());
+        const float amber[4]{darkTheme ? 0.96f : 0.74f, darkTheme ? 0.62f : 0.40f,
+          darkTheme ? 0.04f : 0.02f, darkTheme ? 0.92f : 0.96f};
         textRgb(FontSlot::Small, uiEnglish() ? L"[OOV]" : L"[\u89c6\u91ce\u5916]",
           badgeRect, amber, DWRITE_TEXT_ALIGNMENT_TRAILING);
       }
@@ -2500,13 +2650,33 @@ struct D2dShellRuntime::Impl {
       const DemoMatchStats& stats) {
     const auto visible = static_cast<std::size_t>((std::max)(0.0f,
       std::floor((host.h - 112.0f * scale) / (24.0f * scale))));
-    const std::size_t count = stats.players.size() + 6
+    std::size_t extra = 0;
+    for (const auto& player : stats.players) {
+      if (!isPlayerExpanded(player.userId)) continue;
+      for (std::size_t cls = 1; cls < player.classes.size(); ++cls) {
+        const auto& detail = player.classes[cls];
+        if (!(detail.playedTicks || detail.kills || detail.assists || detail.deaths || detail.damage || detail.shots)) continue;
+        ++extra;
+        std::size_t aimCount = 0;
+        for (const auto& w : detail.weapons) {
+          if (w.aimTracked && w.shots > 0) ++aimCount;
+        }
+        if (aimCount > 0) extra += 1 + aimCount;
+      }
+    }
+    std::size_t medicRows = 0;
+    for (const auto& p : stats.players) {
+      if (p.healing > 0 || p.ubers > 0 || p.drops > 0) ++medicRows;
+    }
+    const std::size_t count = stats.players.size() + extra + 6
+      + (medicRows > 0 ? medicRows + 2 : 0)
       + (stats.rounds.empty() ? 0 : stats.rounds.size() + 2);
     return count > visible ? count - visible : 0;
   }
 
   void drawMatchStats(const UiRectF& host, float scale, const DemoMatchStats& stats,
       const std::wstring& map, const std::wstring& duration, double secondsPerTick = 1.0 / kResultTickRate) {
+    matchStatsHits.clear();
     const float margin = 12.0f * scale;
     const UiRectF panel{host.x + margin, host.y + margin, host.w - 2.0f * margin,
       host.h - 2.0f * margin};
@@ -2606,6 +2776,12 @@ struct D2dShellRuntime::Impl {
         x += cellWidth;
       }
     };
+    const auto currentRowRect = [&](std::size_t targetRowIndex) -> UiRectF {
+      if (targetRowIndex < first) return {};
+      const float y = tableTop + static_cast<float>(targetRowIndex - first) * rowHeight;
+      if (y + rowHeight > tableBottom) return {};
+      return {left, y, width, rowHeight};
+    };
     const auto heading = [&](const wchar_t* titleText) {
       row(std::array<std::wstring, 1>{titleText}, std::array<float, 1>{1.0f}, true,
         UiPalette::StatsPaper, 0);
@@ -2619,9 +2795,9 @@ struct D2dShellRuntime::Impl {
     const auto teamName = [](std::int32_t team) {
       return team == 3 ? L"BLU" : team == 2 ? L"RED" : L"—";
     };
-    constexpr std::array<float, 16> playerWidths{0.06f, 0.16f, 0.12f,
-      0.045f, 0.045f, 0.045f, 0.065f, 0.06f, 0.06f, 0.055f,
-      0.065f, 0.06f, 0.04f, 0.04f, 0.04f, 0.045f};
+    constexpr std::array<float, 18> playerWidths{0.050f, 0.140f, 0.095f,
+      0.040f, 0.040f, 0.040f, 0.058f, 0.055f, 0.052f, 0.048f,
+      0.058f, 0.054f, 0.036f, 0.036f, 0.036f, 0.054f, 0.062f, 0.046f};
     const double matchMinutes = stats.durationTicks * secondsPerTick / 60.0;
     const auto perMinute = [&](std::uint64_t value) -> std::wstring {
       if (!stats.damageRecorded || matchMinutes <= 0.0) return L"—";
@@ -2634,17 +2810,89 @@ struct D2dShellRuntime::Impl {
       return value;
     };
     heading(uiText(UiTextId::PlayerStats));
-    row(std::array<std::wstring, 16>{uiText(UiTextId::PanelColTeam), uiText(UiTextId::PanelColPlayer), uiText(UiTextId::PanelColClass),
-      L"K", L"A", L"D", L"DA", L"DA/M", L"KA/D", L"K/D", L"DT", L"DT/M", L"HP", L"HS", L"AS", L"CAP"}, playerWidths, true);
+    row(std::array<std::wstring, 18>{uiText(UiTextId::PanelColTeam), uiText(UiTextId::PanelColPlayer), uiText(UiTextId::PanelColClass),
+      L"K", L"A", L"D", L"DA", L"DA/M", L"KA/D", L"K/D", L"DT", L"DT/M", L"HP", L"BS", L"HS", L"HR", L"Acc%", L"CAP"}, playerWidths, true);
     std::array<DemoMatchPlayerStats, 2> totals{};
     for (const auto& player : stats.players) {
-      row(std::array<std::wstring, 16>{teamName(player.team), widenUtf8(player.name), L"",
+      std::wstring accText = L"—";
+      if (player.shots > 0) {
+        accText = std::to_wstring(std::llround(100.0 * static_cast<double>(player.hits) / static_cast<double>(player.shots))) + L"%";
+        if (player.povInViewOnly) accText += L"*";
+        if (player.hasHighAccuracyAnomaly) accText += L"!";
+      }
+      const std::size_t playerRowIdx = rowIndex;
+      row(std::array<std::wstring, 18>{teamName(player.team), widenUtf8(player.name), L"",
         std::to_wstring(player.kills), std::to_wstring(player.assists), std::to_wstring(player.deaths),
         number(stats.damageRecorded, player.damage), perMinute(player.damage),
         ratio(player.kills + player.assists, player.deaths), ratio(player.kills, player.deaths),
         number(stats.damageRecorded, player.damageTaken), perMinute(player.damageTaken),
-        number(stats.pickupsRecorded, player.healthPacks), number(stats.customKillsRecorded, player.headshots),
-        L"—", number(stats.capturesRecorded, player.captures)}, playerWidths, false, teamColor(player.team), 1, &player);
+        number(stats.pickupsRecorded, player.healthPacks),
+        number(stats.customKillsRecorded, player.backstabs),
+        number(stats.customKillsRecorded, player.headshots),
+        number(stats.healingRecorded, player.healingReceived),
+        accText, number(stats.capturesRecorded, player.captures)}, playerWidths, false, teamColor(player.team), 1, &player);
+      const UiRectF pRect = currentRowRect(playerRowIdx);
+      if (pRect.valid()) {
+        matchStatsHits.push_back({pRect, player.userId, false});
+      }
+      if (isPlayerExpanded(player.userId)) {
+        for (std::size_t cls = 1; cls < player.classes.size(); ++cls) {
+          const auto& detail = player.classes[cls];
+          if (!(detail.playedTicks || detail.kills || detail.assists || detail.deaths || detail.damage || detail.shots)) continue;
+          const std::wstring clsTitle = L"  " + std::wstring(kPlayerClassNames[cls]) + L" · "
+            + formatDuration(static_cast<float>(detail.playedTicks * secondsPerTick));
+          const std::wstring clsAcc = detail.shots > 0
+            ? std::to_wstring(std::llround(100.0 * static_cast<double>(detail.hits) / static_cast<double>(detail.shots))) + L"%"
+            : L"—";
+          constexpr std::array<float, 5> clsWidths{0.34f, 0.16f, 0.16f, 0.18f, 0.16f};
+          row(std::array<std::wstring, 5>{clsTitle,
+            L"K " + std::to_wstring(detail.kills),
+            L"A/D " + std::to_wstring(detail.assists) + L"/" + std::to_wstring(detail.deaths),
+            L"DA " + number(stats.damageRecorded, detail.damage),
+            clsAcc}, clsWidths, true, UiPalette::StatsPaper, 0);
+          std::vector<const DemoMatchWeaponStats*> aimWeapons;
+          for (const auto& w : detail.weapons) {
+            if (w.aimTracked && w.shots > 0) aimWeapons.push_back(&w);
+          }
+          if (!aimWeapons.empty()) {
+            constexpr std::array<float, 5> wWidths{0.34f, 0.14f, 0.16f, 0.18f, 0.18f};
+            row(std::array<std::wstring, 5>{
+              std::wstring(L"    ") + uiText(UiTextId::Weapon), uiText(UiTextId::OverlayKillLabel),
+              uiText(UiTextId::Damage), uiEnglish() ? L"Hits/Shots" : L"命中/开火",
+              uiText(UiTextId::Accuracy)}, wWidths, true, UiPalette::StatsPaper, 0);
+            for (const auto* w : aimWeapons) {
+              std::wstring wName = L"    " + widenUtf8(w->name);
+              if (w->headshots > 0) wName += L" (HS " + std::to_wstring(w->headshots) + L")";
+              const double accPct = 100.0 * static_cast<double>(w->hits) / static_cast<double>(w->shots);
+              std::wstring wAcc = std::to_wstring(std::llround(accPct)) + L"%";
+              if (player.povInViewOnly) {
+                wAcc += uiEnglish() ? L" (PVS)" : L" 仅视野内样本";
+              }
+              const std::size_t wRowIdx = rowIndex;
+              row(std::array<std::wstring, 5>{
+                wName, std::to_wstring(w->kills), number(stats.damageRecorded, w->damage),
+                std::to_wstring(w->hits) + L" / " + std::to_wstring(w->shots), wAcc},
+                wWidths, false, UiPalette::StatsPaper, 0);
+              const UiRectF wRect = currentRowRect(wRowIdx);
+              if (wRect.valid()) {
+                const float accX = wRect.x + wRect.w * (wWidths[0] + wWidths[1] + wWidths[2] + wWidths[3]);
+                const float accW = wRect.w * wWidths[4];
+                const float barW = (std::max)(0.0f, (std::min)(1.0f, static_cast<float>(accPct / 100.0))) * (accW - 8.0f * scale);
+                fill({accX + 4.0f * scale, wRect.bottom() - 3.0f * scale, barW, 2.0f * scale},
+                  w->highAccuracyAnomaly ? UiPalette::Bad : UiPalette::Accent);
+                if (w->highAccuracyAnomaly) {
+                  const float badgeSize = 14.0f * scale;
+                  const UiRectF badge{wRect.right() - badgeSize - 4.0f * scale,
+                    wRect.y + (wRect.h - badgeSize) * 0.5f, badgeSize, badgeSize};
+                  fill(badge, UiPalette::Bad);
+                  text(FontSlot::Small, L"!", badge, UiPalette::StatsWhite, DWRITE_TEXT_ALIGNMENT_CENTER);
+                  matchStatsHits.push_back({badge, player.userId, true});
+                }
+              }
+            }
+          }
+        }
+      }
       if (player.team == 2 || player.team == 3) {
         auto& total = totals[player.team - 2];
         total.kills += player.kills;
@@ -2653,18 +2901,41 @@ struct D2dShellRuntime::Impl {
         total.damage += player.damage;
         total.damageTaken += player.damageTaken;
         total.healing += player.healing;
+        total.ubers += player.ubers;
+        total.drops += player.drops;
       }
     }
     heading(uiText(UiTextId::TeamSummary));
-    constexpr std::array<float, 7> teamWidths{0.16f, 0.12f, 0.12f, 0.12f, 0.16f, 0.16f, 0.16f};
-    row(std::array<std::wstring, 7>{uiText(UiTextId::PanelColTeam), uiText(UiTextId::OverlayKillLabel), uiText(UiTextId::Assists), uiText(UiTextId::Deaths), uiText(UiTextId::Damage), uiText(UiTextId::DamageTaken), uiText(UiTextId::Healing)},
+    constexpr std::array<float, 9> teamWidths{0.12f, 0.10f, 0.10f, 0.10f, 0.14f, 0.14f, 0.14f, 0.08f, 0.08f};
+    row(std::array<std::wstring, 9>{uiText(UiTextId::PanelColTeam), uiText(UiTextId::OverlayKillLabel), uiText(UiTextId::Assists), uiText(UiTextId::Deaths), uiText(UiTextId::Damage), uiText(UiTextId::DamageTaken), uiText(UiTextId::Healing), L"Ubers", L"Drops"},
       teamWidths, true, UiPalette::StatsPaper, teamWidths.size());
     for (const int team : {3, 2}) {
       const auto& total = totals[team - 2];
-      row(std::array<std::wstring, 7>{teamName(team), std::to_wstring(total.kills),
+      row(std::array<std::wstring, 9>{teamName(team), std::to_wstring(total.kills),
         std::to_wstring(total.assists), std::to_wstring(total.deaths),
         number(stats.damageRecorded, total.damage), number(stats.damageRecorded, total.damageTaken),
-        number(stats.healingRecorded, total.healing)}, teamWidths, false, teamColor(team), teamWidths.size());
+        number(stats.healingRecorded, total.healing),
+        number(stats.ubersRecorded, total.ubers), number(stats.ubersRecorded, total.drops)},
+        teamWidths, false, teamColor(team), teamWidths.size());
+    }
+    std::vector<const DemoMatchPlayerStats*> medics;
+    for (const auto& p : stats.players) {
+      if (p.healing > 0 || p.ubers > 0 || p.drops > 0) medics.push_back(&p);
+    }
+    if (!medics.empty()) {
+      heading(uiEnglish() ? L"Medic Stats (logs.tf)" : L"医生治疗统计 (logs.tf)");
+      constexpr std::array<float, 7> medWidths{0.08f, 0.24f, 0.16f, 0.16f, 0.12f, 0.12f, 0.12f};
+      row(std::array<std::wstring, 7>{uiText(UiTextId::PanelColTeam), uiText(UiTextId::PanelColPlayer),
+        uiText(UiTextId::Healing), L"Heal/M", L"Ubers", L"Drops", uiText(UiTextId::Deaths)},
+        medWidths, true, UiPalette::StatsPaper, 1);
+      for (const auto* med : medics) {
+        const std::wstring healPerMin = (stats.healingRecorded && matchMinutes > 0.0)
+          ? std::to_wstring(std::llround(med->healing / matchMinutes)) : L"—";
+        row(std::array<std::wstring, 7>{teamName(med->team), widenUtf8(med->name),
+          number(stats.healingRecorded, med->healing), healPerMin,
+          number(stats.ubersRecorded, med->ubers), number(stats.ubersRecorded, med->drops),
+          std::to_wstring(med->deaths)}, medWidths, false, teamColor(med->team), 1);
+      }
     }
     if (!stats.rounds.empty()) {
       heading(uiText(UiTextId::Rounds));
@@ -2731,7 +3002,10 @@ struct D2dShellRuntime::Impl {
           detailRow(4.0f + static_cast<float>(index), std::array<std::wstring, 4>{
             weapon.name.empty() ? uiText(UiTextId::WeaponNumber) + std::to_wstring(weapon.weaponId) : widenUtf8(weapon.name),
             withShare(weapon.kills, hovered->kills),
-            stats.damageRecorded ? withShare(weapon.damage, hovered->damage) : L"—", L"—"}, weaponWidths, false);
+            stats.damageRecorded ? withShare(weapon.damage, hovered->damage) : L"—",
+            (weapon.aimTracked && weapon.shots > 0)
+              ? (std::to_wstring(std::llround(100.0 * static_cast<double>(weapon.hits) / static_cast<double>(weapon.shots))) + L"%")
+              : std::wstring(L"—")}, weaponWidths, false);
         }
       }
     }
@@ -2760,20 +3034,39 @@ struct D2dShellRuntime::Impl {
     if (!layout.transportTime.valid()) {
       text(FontSlot::Small, clock, layout.status, UiPalette::Muted, DWRITE_TEXT_ALIGNMENT_LEADING);
     }
+    const auto hoverBar = [&](const UiRectF& r) {
+      return workspaceTimelinePointer.x >= 0 && r.contains(static_cast<float>(workspaceTimelinePointer.x), static_cast<float>(workspaceTimelinePointer.y));
+    };
     if (layout.mapButton.valid() && callbacks.toggleMap) {
-      fill(layout.mapButton, model.mapOpen ? UiPalette::Highlight : UiPalette::Panel);
+      const bool hv = hoverBar(layout.mapButton);
+      fill(layout.mapButton, model.mapOpen ? UiPalette::Accent : (hv ? UiPalette::Highlight : UiPalette::Panel));
+      stroke(layout.mapButton, hv || model.mapOpen ? UiPalette::Accent : UiPalette::Line, 1.0f, false);
       text(FontSlot::Small, uiText(UiTextId::Map), layout.mapButton, UiPalette::Text, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
     if (layout.splitButton.valid() && callbacks.toggleSplit) {
-      fill(layout.splitButton, model.splitEnabled ? UiPalette::Highlight : UiPalette::Panel);
+      const bool hv = hoverBar(layout.splitButton);
+      const bool splitActive = model.splitEnabled || model.splitPopout;
+      fill(layout.splitButton, splitActive ? UiPalette::Accent : (hv ? UiPalette::Highlight : UiPalette::Panel));
+      stroke(layout.splitButton, hv || splitActive ? UiPalette::Accent : UiPalette::Line, 1.0f, false);
       text(FontSlot::Small, uiText(UiTextId::SplitPanes), layout.splitButton, UiPalette::Text, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
     if (layout.workspaceSettingsButton.valid() && callbacks.openWorkspaceSettings) {
-      fill(layout.workspaceSettingsButton, UiPalette::Panel);
+      const bool hv = hoverBar(layout.workspaceSettingsButton);
+      fill(layout.workspaceSettingsButton, hv ? UiPalette::Highlight : UiPalette::Panel);
+      stroke(layout.workspaceSettingsButton, hv ? UiPalette::Accent : UiPalette::Line, 1.0f, false);
       text(FontSlot::Small, uiText(UiTextId::ToolSettings), layout.workspaceSettingsButton, UiPalette::Text,
         DWRITE_TEXT_ALIGNMENT_CENTER);
     }
-    if (model.splitEnabled && layout.viewport.valid()) {
+    if (layout.themeButton.valid() && (callbacks.setTheme || callbacks.openThemeMenu)) {
+      const bool hv = hoverBar(layout.themeButton);
+      const UiTheme activeTheme = uiTheme();
+      const std::wstring themeLabel = uiThemeName(activeTheme, uiEnglish());
+      fill(layout.themeButton, hv ? UiPalette::Highlight : UiPalette::Panel);
+      stroke(layout.themeButton, UiPalette::Accent, 1.0f, false);
+      text(FontSlot::Small, themeLabel, layout.themeButton, UiPalette::Text,
+        DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+    if (model.splitEnabled && !model.splitPopout && layout.viewport.valid()) {
       const float x = std::floor(layout.viewport.x + layout.viewport.w * model.splitFraction);
       line(x, layout.viewport.y, x, layout.viewport.bottom(), UiPalette::Line, 2.0f * layout.scale);
     }
@@ -2808,11 +3101,19 @@ struct D2dShellRuntime::Impl {
             dotColor);
           const std::wstring recName = widenUtf8(model.povRecorderName.empty()
             ? ("#" + std::to_string(model.povRecorderEntity)) : model.povRecorderName);
+          const std::wstring targetName = widenUtf8(model.povHeldTargetName.empty()
+            ? ("#" + std::to_string(model.followedEntity)) : model.povHeldTargetName);
           std::wstring bannerText;
           if (model.povTargetLeftPvs) {
-            bannerText = uiEnglish()
-              ? L"Target left recorder PVS, view held"
-              : L"\u76ee\u6807\u5df2\u79bb\u5f00\u5f55\u5236\u89c6\u91ce\uff0c\u89c6\u89d2\u5df2\u6682\u505c";
+            if (model.povHeldTargetDead) {
+              bannerText = uiEnglish()
+                ? (L"Player [" + targetName + L"] died out of PVS (resumes after respawn & re-entry)")
+                : (L"\u73a9\u5bb6 [" + targetName + L"] \u5df2\u9635\u4ea1\uff08\u91cd\u751f\u5e76\u91cd\u5165\u89c6\u91ce\u540e\u81ea\u52a8\u6062\u590d\u8ddf\u968f\uff09");
+            } else {
+              bannerText = uiEnglish()
+                ? (L"Player [" + targetName + L"] left recorder PVS, view held (resumes on re-entry)")
+                : (L"\u73a9\u5bb6 [" + targetName + L"] \u5df2\u79bb\u51fa\u5f55\u5236\u8005\u89c6\u91ce\uff0c\u955c\u5934\u5df2\u505c\u5728\u6700\u540e\u4f4d\u7f6e\uff08\u91cd\u65b0\u51fa\u73b0\u540e\u81ea\u52a8\u6062\u590d\u8ddf\u968f\uff09");
+            }
           } else if (viewingOther) {
             bannerText = uiEnglish()
               ? (L"Viewing via " + recName + L" POV \u00b7 Out-of-PVS hidden")
@@ -2843,9 +3144,10 @@ struct D2dShellRuntime::Impl {
     }
     drawPlayerPanel(layout, model);
     if (callbacks.matchStats && callbacks.matchStats(callbacks.user)) {
-      fill(layout.matchStatsButton, matchStatsWindow ? UiPalette::Highlight : UiPalette::Line);
-      text(FontSlot::Small, uiText(UiTextId::MatchStats), layout.matchStatsButton, UiPalette::Text,
-        DWRITE_TEXT_ALIGNMENT_CENTER);
+      fill(layout.matchStatsButton, matchStatsWindow ? UiPalette::Accent : UiPalette::Panel);
+      stroke(layout.matchStatsButton, UiPalette::Accent, 1.5f, false);
+      text(FontSlot::Small, uiText(UiTextId::MatchStats), layout.matchStatsButton,
+        matchStatsWindow ? UiPalette::StatsWhite : UiPalette::Accent, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
     if (layout.anomalyPanel.valid()) {
       const float scale = layout.scale;
@@ -2996,20 +3298,24 @@ struct D2dShellRuntime::Impl {
       const wchar_t* labels[] = {uiText(UiTextId::StatusCamFirstPerson), uiText(UiTextId::StatusCamThirdPerson), uiText(UiTextId::StatusCamFreeLook)};
       for (int index = 0; index < 3; ++index) {
         const auto& button = layout.cameraButtons[index];
-        fill(button, index == static_cast<int>(model.cameraMode) ? UiPalette::Accent : UiPalette::Panel);
-        stroke(button, UiPalette::Line, 1.0f, false);
+        const bool active = index == static_cast<int>(model.cameraMode);
+        const bool hv = hoverBar(button);
+        fill(button, active ? UiPalette::Accent : (hv ? UiPalette::Highlight : UiPalette::Panel));
+        stroke(button, active || hv ? UiPalette::Accent : UiPalette::Line, 1.0f, false);
         text(FontSlot::Small, labels[index], button, UiPalette::Text, DWRITE_TEXT_ALIGNMENT_CENTER);
       }
     }
     if (layout.outlineButton.valid()) {
-      fill(layout.outlineButton, model.outlineEnabled ? UiPalette::Highlight : UiPalette::Panel);
-      stroke(layout.outlineButton, UiPalette::Line, 1.0f, false);
+      const bool hv = hoverBar(layout.outlineButton);
+      fill(layout.outlineButton, model.outlineEnabled ? UiPalette::Accent : (hv ? UiPalette::Highlight : UiPalette::Panel));
+      stroke(layout.outlineButton, hv || model.outlineEnabled ? UiPalette::Accent : UiPalette::Line, 1.0f, false);
       text(FontSlot::Small, uiText(UiTextId::Outline), layout.outlineButton,
         UiPalette::Text, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
     if (layout.damageModeButton.valid()) {
-      fill(layout.damageModeButton, UiPalette::Panel);
-      stroke(layout.damageModeButton, UiPalette::Line, 1.0f, false);
+      const bool hv = hoverBar(layout.damageModeButton);
+      fill(layout.damageModeButton, hv ? UiPalette::Highlight : UiPalette::Panel);
+      stroke(layout.damageModeButton, hv ? UiPalette::Accent : UiPalette::Line, 1.0f, false);
       text(FontSlot::Small, uiText(UiTextId::Display),
         layout.damageModeButton, UiPalette::Text, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
@@ -3159,7 +3465,9 @@ struct D2dShellRuntime::Impl {
         releaseStatsTarget();
         return;
       }
+      appliedStatsBrushTheme = uiTheme();
     }
+    syncBrushesForTheme();
     const auto snapshot = callbacks.snapshot(callbacks.user);
     if (!fontsLoaded) {
       fontRoot = snapshot.tfRoot.wstring();
@@ -3223,6 +3531,32 @@ struct D2dShellRuntime::Impl {
         self->matchStatsScroll - 3 * (GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA));
       InvalidateRect(popup, nullptr, FALSE);
       return 0;
+    case WM_LBUTTONUP: {
+      const float scale = static_cast<float>(GetDpiForWindow(popup)) / 96.0f;
+      const float x = static_cast<float>(static_cast<short>(LOWORD(lp))) / (scale > 0.0f ? scale : 1.0f);
+      const float y = static_cast<float>(static_cast<short>(HIWORD(lp))) / (scale > 0.0f ? scale : 1.0f);
+      for (auto it = self->matchStatsHits.rbegin(); it != self->matchStatsHits.rend(); ++it) {
+        if (!it->rect.contains(x, y)) continue;
+        if (it->isAnomalyBadge) {
+          self->resultsOpen = true;
+          self->workspaceAnomalyScroll = 0;
+          if (!self->workspaceModel.visibleAnomalies.empty()
+              && self->callbacks.activateAnomaly) {
+            self->callbacks.activateAnomaly(self->callbacks.user, 0);
+          }
+          const HWND owner = GetWindow(popup, GW_OWNER);
+          if (owner) {
+            InvalidateRect(owner, nullptr, FALSE);
+            SetForegroundWindow(owner);
+          }
+        } else {
+          self->togglePlayerExpanded(it->userId);
+          InvalidateRect(popup, nullptr, FALSE);
+        }
+        return 0;
+      }
+      break;
+    }
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:
       if ((lp & (1u << 30)) == 0u && (wp == VK_ESCAPE || self->isMatchStatsKey(wp))) {
@@ -3266,12 +3600,14 @@ struct D2dShellRuntime::Impl {
     const int width = (std::min)(MulDiv(940, dpi, 96), static_cast<int>(area.right - area.left));
     const int height = (std::min)(MulDiv(590, dpi, 96), static_cast<int>(area.bottom - area.top));
     matchStatsScroll = 0;
+    expandedMatchPlayers.clear();
     matchStatsPointer = {-1, -1};
     matchStatsWindow = CreateWindowExW(WS_EX_TOOLWINDOW, className, uiText(UiTextId::MatchStats),
       WS_OVERLAPPEDWINDOW, area.left + (area.right - area.left - width) / 2,
       area.top + (area.bottom - area.top - height) / 2, width, height,
       owner, nullptr, instance, this);
     if (matchStatsWindow) {
+      applyWindowThemeChrome(matchStatsWindow, uiTheme());
       ShowWindow(matchStatsWindow, SW_SHOW);
       InvalidateRect(owner, nullptr, FALSE);
     }
@@ -3377,6 +3713,8 @@ struct D2dShellRuntime::Impl {
       }
     }
 
+    syncBrushesForTheme();
+    syncChristmasTimer(window);
     context->SetTarget(targetBitmap.Get());
     context->BeginDraw();
     context->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -3384,8 +3722,56 @@ struct D2dShellRuntime::Impl {
     if (stage == ShellStage::Startup) {
       drawFrame(view, layout, interaction, scale, allRows, shownRows, filter,
         anomalyScroll);
+      if (uiTheme() == UiTheme::Christmas && scratch) {
+        drawChristmasFairyLightsFrame(context.Get(), scratch.Get(),
+          static_cast<float>(width), static_cast<float>(height), scale, true);
+        drawChristmasCartoonTf2Logo(context.Get(), scratch.Get(),
+          26.0f * scale, 30.0f * scale, 15.0f * scale);
+      }
     } else {
+      if (uiTheme() == UiTheme::Christmas) {
+        const float rim = 10.0f * scale;
+        const float fw = static_cast<float>(width);
+        const float fh = static_cast<float>(height);
+        fill({0.0f, 0.0f, fw, rim}, UiPalette::Background);
+        fill({0.0f, fh - rim, fw, rim}, UiPalette::Background);
+        fill({0.0f, rim, rim, (std::max)(0.0f, fh - 2.0f * rim)}, UiPalette::Background);
+        fill({fw - rim, rim, rim, (std::max)(0.0f, fh - 2.0f * rim)}, UiPalette::Background);
+      }
       drawWorkspace(snapshot, workspace, model);
+      if (uiTheme() == UiTheme::Christmas && scratch) {
+        drawChristmasFairyLightsFrame(context.Get(), scratch.Get(),
+          static_cast<float>(width), static_cast<float>(height), scale, true);
+        drawChristmasCartoonTf2Logo(context.Get(), scratch.Get(),
+          26.0f * scale, 30.0f * scale, 15.0f * scale);
+      }
+      if (showHotkeyCheatsheet && scratch && formats[0]) {
+        const float cardW = 360.0f;
+        const float cardH = 262.0f;
+        const float cx = (std::max)(16.0f, (static_cast<float>(width) - cardW) * 0.5f);
+        const float cy = (std::max)(56.0f, (static_cast<float>(height) - cardH) * 0.5f);
+        const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(cx, cy, cx + cardW, cy + cardH), 10.0f, 10.0f);
+        const D2D1_COLOR_F cardBg = paletteBrush(UiPalette::Panel);
+        const D2D1_COLOR_F cardBorder = paletteBrush(UiPalette::Accent);
+        const D2D1_COLOR_F cardText = paletteBrush(UiPalette::Text);
+        scratch->SetColor(D2D1::ColorF(cardBg.r, cardBg.g, cardBg.b, 0.95f));
+        context->FillRoundedRectangle(rr, scratch.Get());
+        scratch->SetColor(D2D1::ColorF(cardBorder.r, cardBorder.g, cardBorder.b, 0.90f));
+        context->DrawRoundedRectangle(rr, scratch.Get(), 1.5f);
+        scratch->SetColor(cardText);
+        const wchar_t* helpText =
+          L"快捷键速查 (按 H / ? 或 Esc 关闭)\n\n"
+          L"Space          播放 / 暂停\n"
+          L"← / →          单 Tick 步进 (Shift: ±1 秒)\n"
+          L"[ / ] / PgUpDn 上一条 / 下一条异常帧\n"
+          L"F12            进入 / 退出异常复查模式\n"
+          L"F11 / Esc      全屏切换 / 退出全屏\n"
+          L"M / Ctrl+M     小地图开关 / 静音\n"
+          L"X              透视描边开关\n"
+          L"鼠标滚轮       时间轴缩放";
+        context->DrawText(helpText, static_cast<UINT32>(wcslen(helpText)), formats[0].Get(),
+          D2D1::RectF(cx + 18.0f, cy + 16.0f, cx + cardW - 18.0f, cy + cardH - 14.0f), scratch.Get());
+      }
       workspaceModel = std::move(model);
     }
     const HRESULT result = context->EndDraw();
@@ -3402,10 +3788,6 @@ struct D2dShellRuntime::Impl {
       }
       return false;
     }
-    if (FAILED(result)) {
-      noteError(L"EndDraw failed");
-      return false;
-    }
     ++frames;
     return true;
   }
@@ -3415,6 +3797,10 @@ D2dShellRuntime::D2dShellRuntime() : impl_(new Impl()) {}
 
 D2dShellRuntime::~D2dShellRuntime() {
   if (impl_) {
+    if (impl_->xmasTimerActive && impl_->window && IsWindow(impl_->window)) {
+      KillTimer(impl_->window, Impl::kXmasTwinkleTimerId);
+      impl_->xmasTimerActive = false;
+    }
     impl_->closeMatchStats();
     impl_->releaseGraphics();
     delete impl_;
@@ -3426,6 +3812,7 @@ bool D2dShellRuntime::enable(const D2dRuntimeCallbacks& callbacks, HWND window) 
   if (!impl_ || !callbacks.snapshot) return false;
   impl_->callbacks = callbacks;
   if (callbacks.getEnglish) setUiEnglish(callbacks.getEnglish(callbacks.user));
+  if (callbacks.getTheme) setUiTheme(callbacks.getTheme(callbacks.user));
   impl_->timelineFollow = callbacks.timelineFollow;
   impl_->timelineLength = callbacks.timelineWindowTicks;
   impl_->window = window;
@@ -3435,6 +3822,10 @@ bool D2dShellRuntime::enable(const D2dRuntimeCallbacks& callbacks, HWND window) 
 
 void D2dShellRuntime::disable() {
   if (!impl_) return;
+  if (impl_->xmasTimerActive && impl_->window && IsWindow(impl_->window)) {
+    KillTimer(impl_->window, Impl::kXmasTwinkleTimerId);
+    impl_->xmasTimerActive = false;
+  }
   impl_->closeMatchStats();
   impl_->enabled = false;
   impl_->mouseTracking = false;
@@ -3880,6 +4271,26 @@ bool D2dShellRuntime::handleMessage(HWND window, UINT message, WPARAM wParam,
     const float clickY = static_cast<float>(static_cast<short>(HIWORD(lParam)));
     const D2dWorkspaceHit hit = hitTestWorkspace(workspaceLayout,
       impl_->workspaceModel, clickX, clickY);
+    if ((message == WM_RBUTTONDOWN || message == WM_RBUTTONUP)
+        && hit.kind == D2dWorkspaceHitKind::SplitButton && impl_->callbacks.openSplitMenu) {
+      if (message == WM_RBUTTONUP) {
+        impl_->callbacks.openSplitMenu(impl_->callbacks.user, window);
+        InvalidateRect(window, nullptr, FALSE);
+      }
+      return true;
+    }
+    if ((message == WM_RBUTTONDOWN || message == WM_RBUTTONUP)
+        && hit.kind == D2dWorkspaceHitKind::ThemeButton && impl_->callbacks.openThemeMenu) {
+      if (message == WM_RBUTTONUP) {
+        impl_->callbacks.openThemeMenu(impl_->callbacks.user, window);
+        if (impl_->matchStatsWindow) {
+          applyWindowThemeChrome(impl_->matchStatsWindow, uiTheme());
+          InvalidateRect(impl_->matchStatsWindow, nullptr, FALSE);
+        }
+        InvalidateRect(window, nullptr, FALSE);
+      }
+      return true;
+    }
     if (message == WM_LBUTTONDOWN) {
       if (hit.kind == D2dWorkspaceHitKind::PanelSplitter) {
         impl_->splitterDragging = true;
@@ -3893,6 +4304,7 @@ bool D2dShellRuntime::handleMessage(HWND window, UINT message, WPARAM wParam,
       }
       impl_->pressWorkspaceViewControl = hit.kind == D2dWorkspaceHitKind::MapButton
         || hit.kind == D2dWorkspaceHitKind::SplitButton
+        || hit.kind == D2dWorkspaceHitKind::ThemeButton
         || hit.kind == D2dWorkspaceHitKind::WorkspaceSettingsButton
         || hit.kind == D2dWorkspaceHitKind::LauncherButton
         ? hit.kind : D2dWorkspaceHitKind::None;
@@ -3967,6 +4379,13 @@ bool D2dShellRuntime::handleMessage(HWND window, UINT message, WPARAM wParam,
           impl_->callbacks.toggleMap(impl_->callbacks.user);
         } else if (hit.kind == D2dWorkspaceHitKind::SplitButton && impl_->callbacks.toggleSplit) {
           impl_->callbacks.toggleSplit(impl_->callbacks.user);
+        } else if (hit.kind == D2dWorkspaceHitKind::ThemeButton
+                   && impl_->callbacks.setTheme) {
+          impl_->callbacks.setTheme(impl_->callbacks.user, nextUiTheme(uiTheme()));
+          if (impl_->matchStatsWindow) {
+            applyWindowThemeChrome(impl_->matchStatsWindow, uiTheme());
+            InvalidateRect(impl_->matchStatsWindow, nullptr, FALSE);
+          }
         } else if (hit.kind == D2dWorkspaceHitKind::WorkspaceSettingsButton
                    && impl_->callbacks.openWorkspaceSettings) {
           impl_->callbacks.openWorkspaceSettings(impl_->callbacks.user, window);
@@ -4166,6 +4585,7 @@ bool D2dShellRuntime::handleMessage(HWND window, UINT message, WPARAM wParam,
       const AnomalyPanelHit panel = anomalyHit();
       impl_->interaction.hoverOpen = hit.kind == StartupHitKind::OpenButton;
       impl_->interaction.hoverDrop = hit.kind == StartupHitKind::DropZone;
+      impl_->interaction.hoverTheme = hit.kind == StartupHitKind::ThemeButton;
       impl_->interaction.hoverRecent =
         hit.kind == StartupHitKind::RecentRow ? hit.index : -1;
       impl_->interaction.hoverAnomalyRow =
@@ -4181,6 +4601,7 @@ bool D2dShellRuntime::handleMessage(HWND window, UINT message, WPARAM wParam,
       impl_->mouseTracking = false;
       impl_->interaction.hoverOpen = false;
       impl_->interaction.hoverDrop = false;
+      impl_->interaction.hoverTheme = false;
       impl_->interaction.hoverRecent = -1;
       impl_->interaction.hoverAnomalyRow = -1;
       impl_->interaction.hoverFilter = -1;
@@ -4222,6 +4643,30 @@ bool D2dShellRuntime::handleMessage(HWND window, UINT message, WPARAM wParam,
       InvalidateRect(window, nullptr, FALSE);
       return true;
     }
+    case WM_TIMER: {
+      if (wParam == Impl::kXmasTwinkleTimerId) {
+        if (uiTheme() == UiTheme::Christmas && impl_->stage == ShellStage::Startup) {
+          InvalidateRect(window, nullptr, FALSE);
+        } else {
+          impl_->syncChristmasTimer(window);
+        }
+        return true;
+      }
+      return false;
+    }
+    case WM_RBUTTONUP: {
+      const StartupHit hit = hitTestStartup(layout, view.recent.size(), x, y);
+      if (hit.kind == StartupHitKind::ThemeButton && impl_->callbacks.openThemeMenu) {
+        impl_->callbacks.openThemeMenu(impl_->callbacks.user, window);
+        if (impl_->matchStatsWindow) {
+          applyWindowThemeChrome(impl_->matchStatsWindow, uiTheme());
+          InvalidateRect(impl_->matchStatsWindow, nullptr, FALSE);
+        }
+        InvalidateRect(window, nullptr, FALSE);
+        return true;
+      }
+      return false;
+    }
     case WM_LBUTTONUP: {
       // Read the press state and hit-test BEFORE ReleaseCapture: losing the
       // capture sends WM_CAPTURECHANGED straight back into this window, and the
@@ -4229,6 +4674,16 @@ bool D2dShellRuntime::handleMessage(HWND window, UINT message, WPARAM wParam,
       // click look like a press on nothing.
       const StartupHit hit = hitTestStartup(layout, view.recent.size(), x, y);
       const AnomalyPanelHit panel = anomalyHit();
+      if (hit.kind == StartupHitKind::ThemeButton && impl_->callbacks.setTheme) {
+        if (GetCapture() == window) ReleaseCapture();
+        impl_->callbacks.setTheme(impl_->callbacks.user, nextUiTheme(uiTheme()));
+        if (impl_->matchStatsWindow) {
+          applyWindowThemeChrome(impl_->matchStatsWindow, uiTheme());
+          InvalidateRect(impl_->matchStatsWindow, nullptr, FALSE);
+        }
+        InvalidateRect(window, nullptr, FALSE);
+        return true;
+      }
       if (hit.kind == StartupHitKind::LanguageButton && impl_->callbacks.setEnglish) {
         impl_->callbacks.setEnglish(impl_->callbacks.user, !uiEnglish());
         if (impl_->matchStatsWindow) InvalidateRect(impl_->matchStatsWindow, nullptr, FALSE);

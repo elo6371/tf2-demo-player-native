@@ -1,5 +1,6 @@
 #pragma once
 
+#include "animation_binding.h"
 #include "demo_header.h"
 #include "model_loader.h"
 #include "viewmodel.h"
@@ -129,6 +130,16 @@ struct EntityPackedFields {
   std::int64_t spectateLifeState = 0;
   bool hasSpectateTeam = false;
   std::int64_t spectateTeam = 0;
+
+  // SM-5: cached ranked slots for buildInstances / weapon lookup
+  bool hasEffects = false;
+  std::int64_t effects = 0;
+  bool hasRenderMode = false;
+  std::int64_t renderMode = 0;
+  bool hasMoveParent = false;
+  std::int64_t moveParent = 0;
+  bool hasActiveWeapon = false;
+  std::int64_t activeWeapon = 0;
 };
 
 class EntityFieldCache final {
@@ -396,6 +407,22 @@ ViewModelWeaponBodyLookup findViewModelWeaponBodyInput(
   const std::string& armModelPath,
   const std::unordered_map<std::uint16_t, std::string>& modelPrecache);
 
+// T6.12: Synthesizes a first-person ViewModel lookup for a non-recorder player
+// (in POV or STV demos) from their m_iClass and m_hActiveWeapon.
+const char* classFirstPersonArmsModelPath(std::int64_t tfClass);
+
+ViewModelEntityLookup synthesizeViewModelForPlayer(
+  const std::vector<EntityState>& statesByIndex,
+  const std::vector<ServerClassSchema>& classSchemas,
+  std::uint32_t playerEntityIndex);
+
+ViewModelWeaponBodyLookup findPlayerActiveWeaponBodyInput(
+  const std::vector<EntityState>& statesByIndex,
+  const std::vector<ServerClassSchema>& classSchemas,
+  int playerEntityIndex,
+  const std::string& armModelPath,
+  const std::unordered_map<std::uint16_t, std::string>& modelPrecache);
+
 // Why a player's held weapon could not be named. A separate partition from
 // ViewModelWeaponBodyRefusal on purpose: that one starts from a ViewModel
 // entity and treats the arms composite as a failure to refuse, while this one
@@ -554,6 +581,36 @@ std::uint32_t hashEntityModelInstanceRows(const EntityModelInstanceRows& rows);
 // attachments and absent/cyclic parents are refused rather than drawn at a
 // compiled map origin. The matrix is unscaled, in Source map units.
 bool resolveEntityWorldMatrix(const std::vector<EntityState>& statesByIndex,
-  std::size_t entityIndex, std::array<float, 12>& matrix, std::string& error);
+                              std::size_t entityIndex,
+                              std::array<float, 12>& matrix,
+                              std::string& error,
+                              bool enforceRenderVisibility = false);
+
+// T3.2: Engineer building construction unfold (m_bBuilding / m_flPercentageConstructed)
+// and level 1/2/3 upgrade sequence transition interpolation reset.
+struct BuildingAnimationInput {
+  bool isBuilding = false;
+  bool hasPercentageConstructed = false;
+  float percentageConstructed = 0.0f;
+  std::int64_t upgradeLevel = 1;
+  std::int64_t modelIndex = -1;
+  std::int32_t sequence = -1;
+};
+
+struct BuildingTransitionState {
+  bool initialized = false;
+  std::int64_t lastUpgradeLevel = 1;
+  std::int64_t lastModelIndex = -1;
+  bool lastBuilding = false;
+  std::int32_t lastSequence = -1;
+  AnimationSequenceTransition transition;
+};
+
+bool applyBuildingConstructionCycle(const BuildingAnimationInput& input,
+  AnimationSampleRequest& request);
+bool shouldResetBuildingTransition(const BuildingTransitionState& state,
+  const BuildingAnimationInput& input);
+bool syncBuildingTransition(BuildingTransitionState& state,
+  const BuildingAnimationInput& input);
 
 } // namespace tf2::native

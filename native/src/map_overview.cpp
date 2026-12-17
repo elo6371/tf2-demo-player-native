@@ -45,6 +45,7 @@ constexpr int kTeamRow = 30;
 constexpr int kIcon = 16;            // class chip, pixels
 constexpr int kIconGrid = 8;         // VTF downsample grid (2 px cells)
 constexpr int kBadgeH = 9;           // LEGACY badge strip above the map rect
+constexpr int kTitleBar = 22;          // centered large-map title bar height
 
 struct Rgb { float r, g, b; };
 constexpr Rgb kTeamRed{0.72f, 0.23f, 0.25f};
@@ -485,9 +486,10 @@ LayoutPanel placeMinimap(int clientW, int clientH, const RECT& sceneViewport) {
   // at the top-right; new pin: y = clientH - kMargin - side. Same 12px margin.
   panel.x = centered ? sceneViewport.left + (sceneWidth - side) / 2 : clientW - kMargin - side;
   panel.y = centered ? sceneViewport.top + (sceneHeight - side) / 2 : clientH - kMargin - side;
+  const int titleBar = centered ? kTitleBar : 0;
   panel.mapX = panel.x + kBorder + kMapInset;
-  panel.mapY = panel.y + kBorder + kMapInset;
-  panel.mapSide = side - 2 * (kBorder + kMapInset);
+  panel.mapY = panel.y + kBorder + kMapInset + titleBar;
+  panel.mapSide = side - 2 * (kBorder + kMapInset) - titleBar;
   panel.valid = panel.mapSide > 0;
   panel.reason = panel.valid ? "ok" : "map-area-empty";
   return panel;
@@ -584,8 +586,22 @@ OverviewInput mapOverviewBuildInput(const std::vector<EntityState>& states,
   }
   const DemoRecordingClassification recording = classifyDemoRecording({}, summary);
   updateDeathTable(summary, input.serverTick);
+  std::size_t maxClassId = 0;
+  for (const ServerClassSchema& schema : summary.serverClassSchemas) {
+    if (static_cast<std::size_t>(schema.id) + 1u > maxClassId) maxClassId = static_cast<std::size_t>(schema.id) + 1u;
+  }
+  std::vector<std::uint8_t> playerClassMask(maxClassId, 0u);
+  for (const ServerClassSchema& schema : summary.serverClassSchemas) {
+    if (schema.name.empty() || schema.name.find("Player") != std::string::npos) {
+      playerClassMask[schema.id] = 1u;
+    }
+  }
   for (std::size_t index = 1; index < states.size(); ++index) {
     const EntityState& state = states[index];
+    if (state.properties.empty()) continue;
+    if (maxClassId > 0 && state.classId >= 0
+        && static_cast<std::size_t>(state.classId) < maxClassId
+        && playerClassMask[static_cast<std::size_t>(state.classId)] == 0u) continue;
     std::int32_t team = 0;
     if (!readInt(state, "m_iTeamNum", team)) continue;
     if (team != 2 && team != 3) continue;
@@ -746,6 +762,17 @@ OverviewDraw mapOverviewCompose(HWND window, const OverviewInput& input,
     appendRect(out, static_cast<float>(panel.x + kBorder), static_cast<float>(panel.y + kBorder),
       static_cast<float>(panel.side - 2 * kBorder),
       static_cast<float>(panel.side - 2 * kBorder), kImageBg);
+    if (centered) {
+      const int titleX = panel.x + kBorder;
+      const int titleY = panel.y + kBorder;
+      const int titleW = panel.side - 2 * kBorder;
+      appendRect(out, static_cast<float>(titleX), static_cast<float>(titleY),
+        static_cast<float>(titleW), static_cast<float>(kTitleBar), kPanelBg, 0.92f);
+      const std::string title = asciiProject(
+        input.mapName.empty() ? std::string("MAP OVERVIEW") : input.mapName, 48);
+      appendText(out, static_cast<float>(titleX + 8),
+        static_cast<float>(titleY + (kTitleBar - 8) / 2), title, kText);
+    }
     // The basemap view is the only source of the image AND of the mapping, so
     // 'the picture' and 'where the players are' can never disagree: both come
     // out of the same boundary extents (map_basemap.h:12-22, mapview.js).
@@ -851,27 +878,43 @@ OverviewDraw mapOverviewCompose(HWND window, const OverviewInput& input,
           // text is "LEGACY MAP" (the gate greps for it in the pixel probe and
           // in this trace flag), drawn on a scrim so it survives a light map.
           draw.basemapLegacyBadge = true;
-          appendRect(out, static_cast<float>(draw.imageX), static_cast<float>(draw.imageY),
+          const int badgeX = (view.ready && draw.textureW > 0) ? draw.textureX : draw.imageX;
+          const int badgeY = (view.ready && draw.textureH > 0) ? draw.textureY : draw.imageY;
+          appendRect(out, static_cast<float>(badgeX), static_cast<float>(badgeY),
             static_cast<float>(10 * 8 + 8), static_cast<float>(kBadgeH), kScrim, 0.85f);
-          appendText(out, static_cast<float>(draw.imageX + 4),
-            static_cast<float>(draw.imageY + 1), "LEGACY MAP", kWarn);
+          appendText(out, static_cast<float>(badgeX + 4),
+            static_cast<float>(badgeY + 1), "LEGACY MAP", kWarn);
         }
         // ------------------------------------------------------- player icons
+        const bool useTextureRect = view.ready && draw.textureW > 0 && draw.textureH > 0;
+        const int clipX = useTextureRect ? draw.textureX : draw.imageX;
+        const int clipY = useTextureRect ? draw.textureY : draw.imageY;
+        const int clipW = useTextureRect ? draw.textureW : draw.imageW;
+        const int clipH = useTextureRect ? draw.textureH : draw.imageH;
         for (const OverviewPlayer* player : visible) {
           if (!player->inPvs) { ++draw.iconsSkipped; continue; }
           if (!player->alive) { ++draw.iconsSkipped; ++draw.iconsDead; continue; }
           if (!player->positionKnown) { ++draw.iconsSkipped; ++draw.iconsNoPosition; continue; }
-          const double px = static_cast<double>(player->x) * fit + draw.offsetX;
-          const double py = draw.offsetY - static_cast<double>(player->y) * fit;
-          const double localX = px - static_cast<double>(panel.mapX);
-          const double localY = py - static_cast<double>(panel.mapY);
-          if (localX < 0.0 || localY < 0.0 || localX > areaSide || localY > areaSide) {
+          double px = 0.0;
+          double py = 0.0;
+          if (useTextureRect) {
+            const double u = (static_cast<double>(player->x) - view.bounds.minX) / worldW;
+            const double v = (view.bounds.maxY - static_cast<double>(player->y)) / worldH;
+            px = static_cast<double>(draw.textureX) + u * static_cast<double>(draw.textureW);
+            py = static_cast<double>(draw.textureY) + v * static_cast<double>(draw.textureH);
+          } else {
+            px = static_cast<double>(player->x) * fit + draw.offsetX;
+            py = draw.offsetY - static_cast<double>(player->y) * fit;
+          }
+          if (px < static_cast<double>(clipX) || py < static_cast<double>(clipY)
+              || px > static_cast<double>(clipX + clipW)
+              || py > static_cast<double>(clipY + clipH)) {
             ++draw.iconsSkipped;
             ++draw.iconsOffMap;
             continue;
           }
-          const int centreX = panel.mapX + static_cast<int>(localX + 0.5);
-          const int centreY = panel.mapY + static_cast<int>(localY + 0.5);
+          const int centreX = static_cast<int>(std::lround(px));
+          const int centreY = static_cast<int>(std::lround(py));
           const Rgb& team = player->team == 2 ? kTeamRed : kTeamBlu;
           appendRect(out, static_cast<float>(centreX - kIcon / 2),
             static_cast<float>(centreY - kIcon / 2),

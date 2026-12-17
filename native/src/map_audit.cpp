@@ -166,10 +166,25 @@ bool buildBspAutoBasemapRaster(const BspMap& map,
   }
   if (!outBounds.valid) return false;
 
-  constexpr int kSize = 512;
-  outWidth = kSize;
-  outHeight = kSize;
-  outRgba.assign(static_cast<std::size_t>(kSize) * static_cast<std::size_t>(kSize) * 4u, 0u);
+  const double worldW = outBounds.width();
+  const double worldH = outBounds.height();
+  if (!(worldW > 0.0) || !(worldH > 0.0)) return false;
+
+  constexpr int kMaxDim = 512;
+  constexpr int kMinDim = 64;
+  if (worldW >= worldH) {
+    outWidth = kMaxDim;
+    outHeight = std::clamp(
+      static_cast<int>(std::lround(static_cast<double>(kMaxDim) * (worldH / worldW))),
+      kMinDim, kMaxDim);
+  } else {
+    outHeight = kMaxDim;
+    outWidth = std::clamp(
+      static_cast<int>(std::lround(static_cast<double>(kMaxDim) * (worldW / worldH))),
+      kMinDim, kMaxDim);
+  }
+  outRgba.assign(
+    static_cast<std::size_t>(outWidth) * static_cast<std::size_t>(outHeight) * 4u, 0u);
   for (std::size_t i = 0; i < outRgba.size(); i += 4u) {
     outRgba[i + 0] = 18u;
     outRgba[i + 1] = 21u;
@@ -178,10 +193,11 @@ bool buildBspAutoBasemapRaster(const BspMap& map,
   }
 
   // Faint tactical grid lines every 64 pixels.
-  for (int y = 0; y < kSize; ++y) {
-    for (int x = 0; x < kSize; ++x) {
+  for (int y = 0; y < outHeight; ++y) {
+    for (int x = 0; x < outWidth; ++x) {
       if ((x % 64 == 0) || (y % 64 == 0)) {
-        const std::size_t off = (static_cast<std::size_t>(y) * kSize + x) * 4u;
+        const std::size_t off = (static_cast<std::size_t>(y) * static_cast<std::size_t>(outWidth)
+          + static_cast<std::size_t>(x)) * 4u;
         outRgba[off + 0] = 26u;
         outRgba[off + 1] = 31u;
         outRgba[off + 2] = 40u;
@@ -210,14 +226,17 @@ bool buildBspAutoBasemapRaster(const BspMap& map,
       const std::uint8_t cr = static_cast<std::uint8_t>(48 + normZ * 42);
       const std::uint8_t cg = static_cast<std::uint8_t>(55 + normZ * 46);
       const std::uint8_t cb = static_cast<std::uint8_t>(68 + normZ * 50);
-      rasterizeTriangleTopDown(outRgba, kSize, kSize, outBounds,
+      rasterizeTriangleTopDown(outRgba, outWidth, outHeight, outBounds,
         t->ax, t->ay, t->bx, t->by, t->cx, t->cy, cr, cg, cb);
     }
   } else {
     // Draw a subtle inset playable bounding box when floor triangles are absent.
-    for (int y = 24; y < kSize - 24; ++y) {
-      for (int x = 24; x < kSize - 24; ++x) {
-        const std::size_t off = (static_cast<std::size_t>(y) * kSize + x) * 4u;
+    const int insetX = std::min(24, outWidth / 4);
+    const int insetY = std::min(24, outHeight / 4);
+    for (int y = insetY; y < outHeight - insetY; ++y) {
+      for (int x = insetX; x < outWidth - insetX; ++x) {
+        const std::size_t off = (static_cast<std::size_t>(y) * static_cast<std::size_t>(outWidth)
+          + static_cast<std::size_t>(x)) * 4u;
         outRgba[off + 0] = 38u;
         outRgba[off + 1] = 44u;
         outRgba[off + 2] = 56u;

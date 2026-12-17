@@ -68,6 +68,8 @@ constexpr std::size_t kMaxAnomalyLines = 64;
 
 constexpr float kBandColour[4] = {0.09f, 0.10f, 0.13f, 0.76f};
 constexpr float kBandAltColour[4] = {0.14f, 0.15f, 0.19f, 0.76f};
+constexpr float kAnomalyMediumColour[4] = {0.95f, 0.58f, 0.15f, 0.92f};
+constexpr float kAnomalyLowColour[4] = {0.95f, 0.84f, 0.22f, 0.88f};
 constexpr float kTrackBaseColour[4] = {0.05f, 0.06f, 0.08f, 0.82f};
 constexpr float kWinGreyColour[4] = {0.55f, 0.56f, 0.58f, 1.0f};
 constexpr float kUnknownTeamTickColour[4] = {0.72f, 0.72f, 0.70f, 0.85f};
@@ -285,12 +287,15 @@ TimelineHudStrip composeTimelineStrip(const MatchTimelineReport& report,
       ++strip.anomalyBlocks;
       // TL-2: qualified player anomaly moments draw a downward top triangle on the lane
       // plus any span bar when the merged moment spans multiple ticks.
+      const float* sevCol = anomaly.severity >= 2
+          ? kAnomalyBlockColour
+          : (anomaly.severity == 1 ? kAnomalyMediumColour : kAnomalyLowColour);
       const float triW = 6.0f;
       const float triX = std::clamp(markX - triW * 0.5f, strip.trackX0, strip.trackX1 - triW);
-      addTriangle(strip, triX, strip.anomalyLaneY, triW, kAnomalyLaneHeight, kAnomalyBlockColour);
+      addTriangle(strip, triX, strip.anomalyLaneY, triW, kAnomalyLaneHeight, sevCol);
       if (clampedW > kAnomalyBlockMinWidth) {
         addRect(strip, markX, strip.anomalyLaneY + kAnomalyLaneHeight - 2.0f, clampedW, 2.0f,
-                kAnomalyBlockColour);
+                sevCol);
       }
     }
     strip.marks.push_back(mark);

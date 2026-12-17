@@ -128,6 +128,8 @@ bool openShortcutSettings(HWND owner, KeyBindTable& display, KeyBindTable& camer
                           Renderer* renderer, NativeUiController* ui);
 bool fullscreenMinimapEnabled();
 unsigned hitFeedbackVolume();
+void setSettingsLiveFrameMs(double ms);
+bool openWorkspaceDisplayPanel(HWND owner, Renderer* renderer, int& deathViewMode, bool& stackDamageNumbers);
 
 // True on non-repeat Ctrl+, (VK_OEM_COMMA with Ctrl and without Alt/Shift).
 bool isSettingsPanelOpenHotkey(WPARAM wParam, LPARAM lParam);

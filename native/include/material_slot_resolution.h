@@ -91,6 +91,13 @@ inline std::uint32_t selectableSkinFamilyCount(const ModelMetadata::SkinFamilyTa
   return count < kMaxSelectedSkinFamilies ? count : kMaxSelectedSkinFamilies;
 }
 
+constexpr std::uint32_t kMaxWeaponSkinFamilies = 16;
+inline std::uint32_t selectableWeaponSkinFamilyCount(const ModelMetadata::SkinFamilyTable& skinFamilies) {
+  const std::uint32_t count = skinFamilies.skinFamilyCount > 0
+    ? skinFamilies.skinFamilyCount : 1u;
+  return count < kMaxWeaponSkinFamilies ? count : kMaxWeaponSkinFamilies;
+}
+
 // `read` returns the bytes of a resource path, empty when the path does not
 // exist. Both callers already have such a lookup (AssetRoot / AssetStoreChain).
 template <typename Reader>

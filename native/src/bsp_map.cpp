@@ -936,6 +936,9 @@ bool BspParser::parse(const std::vector<std::uint8_t>& bytes, BspMap& map,
   std::vector<std::array<float, 3>> modelOrigin(modelCount,
     std::array<float, 3>{{0.0f, 0.0f, 0.0f}});
   std::vector<char> modelHasOrigin(modelCount, 0);
+  std::vector<std::array<float, 3>> modelAngles(modelCount,
+    std::array<float, 3>{{0.0f, 0.0f, 0.0f}});
+  std::vector<char> modelHasAngles(modelCount, 0);
   // D-14: which entity named each dmodel. -1 is "no entity did" -- worldspawn,
   // or a dmodel the entity lump never mentions -- and a refused model's row
   // carries this ordinal so the reader can find the entity in lump 0 directly.
@@ -950,6 +953,21 @@ bool BspParser::parse(const std::vector<std::uint8_t>& bytes, BspMap& map,
     if (entity.hasOrigin) {
       modelOrigin[static_cast<std::size_t>(index)] = entity.origin;
       modelHasOrigin[static_cast<std::size_t>(index)] = 1;
+    }
+    if (!entity.angles.empty()) {
+      const char* p = entity.angles.c_str();
+      char* end = nullptr;
+      float pyr[3] = {0.0f, 0.0f, 0.0f};
+      bool ok = true;
+      for (int k = 0; k < 3 && ok; ++k) {
+        pyr[k] = std::strtof(p, &end);
+        ok = end != p && std::isfinite(pyr[k]);
+        p = end;
+      }
+      if (ok) {
+        modelAngles[static_cast<std::size_t>(index)] = {pyr[0], pyr[1], pyr[2]};
+        modelHasAngles[static_cast<std::size_t>(index)] = 1;
+      }
     }
   }
   // "Cannot move on its own" is the whole test. func_wall_toggle is left out on
@@ -1056,6 +1074,12 @@ bool BspParser::parse(const std::vector<std::uint8_t>& bytes, BspMap& map,
         dynamic.entityOrigin[0] = modelOrigin[index][0];
         dynamic.entityOrigin[1] = modelOrigin[index][1];
         dynamic.entityOrigin[2] = modelOrigin[index][2];
+      }
+      if (modelHasAngles[index] != 0) {
+        dynamic.hasEntityAngles = true;
+        dynamic.entityAngles[0] = modelAngles[index][0];
+        dynamic.entityAngles[1] = modelAngles[index][1];
+        dynamic.entityAngles[2] = modelAngles[index][2];
       }
       map.dynamicBrushModels.push_back(dynamic);
     } else {
@@ -1993,7 +2017,7 @@ bool BspParser::parse(const std::vector<std::uint8_t>& bytes, BspMap& map,
               if (!std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(vz) || !std::isfinite(dist) || std::fabs(dist) > 4096.0f) { finite = false; break; }
               grid[index] = {flat.x + vx * dist, flat.y + vy * dist, flat.z + vz * dist};
               if (std::isfinite(alpha)) {
-                gridAlpha[index] = std::clamp(alpha, 0.0f, 1.0f);
+                gridAlpha[index] = std::clamp(alpha / 255.0f, 0.0f, 1.0f);
               }
             }
           }

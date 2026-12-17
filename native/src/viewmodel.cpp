@@ -329,6 +329,7 @@ ViewModelRequest buildRequest(const AssetRoot& root, const std::string& path,
 
   fillResources(inspection, request.resources);
   request.bones = inspection.metadata.bones;
+  request.bodyParts = inspection.metadata.bodyParts;
   request.skinFamilies = inspection.metadata.skinFamilies;
   request.sequenceLabels.reserve(inspection.metadata.sequences.size());
   for (const auto& sequence : inspection.metadata.sequences) request.sequenceLabels.push_back(sequence.label);
@@ -453,7 +454,8 @@ const char* viewModelAnimationStatusName(ViewModelAnimationStatus status) {
 ViewModelAnimationOutcome resolveViewModelAnimationInput(
     const ViewModelAnimationInput& input, const ViewModelRequest& drawn,
     const AnimationBinding* drawnBinding, const AnimationSampleRequest& timing,
-    double fractionalServerTick) {
+    double fractionalServerTick,
+    AnimationSequenceTransition* transition, double demoSeconds) {
   ViewModelAnimationOutcome outcome;
   if (drawn.status != ViewModelStatus::Ok) {
     // Nothing was drawn, so there is no sequence table to be inside or outside
@@ -577,7 +579,7 @@ ViewModelAnimationOutcome resolveViewModelAnimationInput(
       }
     }
   }
-  const AnimationSampleResult sampled = buildAnimationSkinMatrices(drawnBinding, request);
+  const AnimationSampleResult sampled = buildAnimationSkinMatrices(drawnBinding, request, transition, demoSeconds);
   outcome.sequenceLabel = sampled.sequenceLabel;
   outcome.frame = sampled.frame;
   outcome.frameCount = sampled.frameCount;

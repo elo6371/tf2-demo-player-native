@@ -928,10 +928,10 @@ void fixtureArrayProperty() {
   const EntityPropertyValue& pose = it->second;
   check(pose.type == SendPropType::Array, "array prop: value type is Array");
   check(pose.intValue == 8, "array prop: element count == 8");
-  check(pose.arrayElements.size() == 8, "array prop: all 8 element values stored");
-  for (std::size_t i = 0; i < pose.arrayElements.size() && i < 8u; ++i) {
+  check(pose.arrayElements().size() == 8, "array prop: all 8 element values stored");
+  for (std::size_t i = 0; i < pose.arrayElements().size() && i < 8u; ++i) {
     const float expected = static_cast<float>(raw[i]) / 255.0f;
-    check(std::fabs(pose.arrayElements[i].x - expected) <= 1e-6f,
+    check(std::fabs(pose.arrayElements()[i].x - expected) <= 1e-6f,
           std::string("array prop: element ") + std::to_string(i) + " scaled into 0..1");
   }
 }

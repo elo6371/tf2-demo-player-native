@@ -21,6 +21,10 @@
 #include <unordered_set>
 
 #include "demo_header_internal.h"
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
 
 namespace tf2::native {
 
@@ -165,27 +169,18 @@ namespace {
 
 } // namespace
 
-bool decodeDemoMessageStream(const std::vector<std::uint8_t>& payload,
-                             std::size_t payloadBits,
-                             std::int32_t entryTick,
-                             std::int32_t initialNetworkTick,
-                             DemoNetworkSummary& summary,
-                             DemoMessageStreamResult& result,
-                             std::uint32_t packetOrdinal) {
+bool decodeDemoMessageStreamSpan(const std::uint8_t* payloadData,
+                                 std::size_t payloadBytes,
+                                 std::size_t payloadBits,
+                                 std::int32_t entryTick,
+                                 std::int32_t initialNetworkTick,
+                                 DemoNetworkSummary& summary,
+                                 DemoMessageStreamResult& result,
+                                 std::uint32_t packetOrdinal) {
   result = {};
   const auto firstSound = summary.decodedSoundEvents.size();
-  // F0-a: the reason is deliberately NOT reset per stream. The packet that sets a
-  // budget reason is not always the last one, so clearing here erased the reason
-  // before any caller could read it; it is reset once per scan instead.
-  std::vector<std::uint8_t> trimmed;
-  const std::vector<std::uint8_t>* source = &payload;
-  if (payloadBits < payload.size() * 8u) {
-    // Trailing bits inside the last retained byte are still readable, exactly
-    // as they are on the real demo path where the entry length is byte-aligned.
-    trimmed.assign(payload.begin(), payload.begin() + static_cast<std::ptrdiff_t>((payloadBits + 7u) / 8u));
-    source = &trimmed;
-  }
-  MessageBits bits(*source);
+  const std::size_t byteLen = payloadBits < payloadBytes * 8u ? (payloadBits + 7u) / 8u : payloadBytes;
+  MessageBits bits(payloadData, byteLen);
   std::int32_t networkTick = initialNetworkTick >= 0 ? initialNetworkTick : entryTick;
   bool sawNetTick = false;
   const bool prof = g_scanBreakdown.enabled;
@@ -271,61 +266,24 @@ bool decodeDemoMessageStream(const std::vector<std::uint8_t>& payload,
   return true;
 }
 
-bool scanKnownDemoMessages(const std::filesystem::path& path, const DemoIndex& index,
-    DemoNetworkSummary& summary, const std::function<bool(unsigned)>& progress) {
+namespace {
+
+void resetSummaryForScan(DemoNetworkSummary& summary) {
   const int networkProtocol = summary.networkProtocol;
-  // A zero here means the caller forgot to copy header.networkProtocol in.
-  // Decoding with protocol 0 silently takes the wrong branch in
-  // svc_CreateStringTable (a 20-bit length field instead of a varint) and
-  // produces a plausible-looking but wrong summary. entity_model_probe did
-  // exactly that and reported requests=0 out of 673 references; refusing turns a
-  // silent wrong reading into a loud failure.
-  if (networkProtocol <= 0) return false;
-  // T53: the retention limits are CONFIGURATION, not scan output, so they survive
-  // the reset below. Without this the caller's `measureAppendCost` and
-  // `maxSamples` were silently thrown away before the first packet was read --
-  // which is exactly how the append cost read "NOT MEASURED" on a run that had
-  // asked for the measurement. Zero-value limits (a caller that set nothing) still
-  // resolve to the struct's own defaults, so the reset stays the default path.
   const ProjectileTrackLimits projectileTrackLimits = summary.projectileTrackLimits;
   const bool captureProjectileModels = summary.captureProjectileModels;
   const bool capturePlayerVisibility = summary.capturePlayerVisibility;
   const bool captureRenderTrack = summary.captureRenderTrack;
   const bool capturePlayerStance = summary.capturePlayerStance;
   const bool captureViewModelSequences = summary.captureViewModelSequences;
-  // N12-C: same rule, same reason, for the camera retention's limits. A caller
-  // that sets enabled/maxSamples expects to keep them across this reset, and a
-  // reset that dropped them would report zero rows on the run that asked for
-  // them -- which reads exactly like "there was nothing to retain".
   const CameraTrackLimits cameraTrackLimits = summary.cameraTrackLimits;
-  // CA-02a: same rule, same reason, for the entity transform retention. A caller that
-  // sets enabled/maxSamples/minTickStride expects to keep them across this reset; a
-  // dropped `enabled` would report zero rows on the run that asked for them.
   const EntityTransformLimits entityTransformLimits = summary.entityTransformLimits;
   const EntityHistoryLimits entityHistoryLimits = summary.entityHistoryLimits;
-  // D84-3/X1: same rule, same reason, for the travelled-distance retention. A caller that
-  // arms `enabled`/`maxSamples`/`maxStrideUnits` expects to keep them across this reset; a
-  // dropped `enabled` would report zero rows on the run that asked for them, which reads
-  // exactly like "there was nothing to retain".
   const TravelledTrackLimits travelledTrackLimits = summary.travelledTrackLimits;
-  // CA-01: dormancy is off by default, and the flag is configuration too. CA-02a tags
-  // rows with CA-01's bit, so a caller that armed the transform track also sets this
-  // before the scan -- and the same reset would otherwise silently disarm it.
   const bool entityDormantEnabled = summary.entityDormantEnabled;
-  // CA-02b: the "off was chosen" marker is configuration too; dropping it across
-  // the reset would let the late safety net re-arm dormancy mid-scan.
   const bool entityDormantSuppressed = summary.entityDormantSuppressed;
-  // task-35: the audit capture is a caller-owned pointer, so it survives the reset
-  // for the same reason the retention limits above do. Without this the caller
-  // would feed a capture the summary no longer points at and every hook would be
-  // a null test for the rest of the scan.
+  const bool analysisOnlyMode = summary.analysisOnlyMode;
   DemoTickAuditCapture* const tickAuditCapture = summary.tickAuditCapture;
-  // task-40: same rule again for the wearable slot-lifetime capture. It is a
-  // caller-owned pointer, and it MUST survive this reset for exactly the reason
-  // the audit capture does -- without it the caller arms a capture the scan then
-  // forgets, every Enter/Delete hook is a null test, and the attribution table
-  // reports "generation unknown" for every wearable on a run that asked for the
-  // generations. That failure is silent and looks like a demo with no data.
   WearableSlotCapture* const wearableSlotCapture = summary.wearableSlotCapture;
   summary = {};
   setParserBudgetRejectReason(nullptr);
@@ -341,22 +299,68 @@ bool scanKnownDemoMessages(const std::filesystem::path& path, const DemoIndex& i
   summary.travelledTrackLimits = travelledTrackLimits;
   summary.entityDormantEnabled = entityDormantEnabled;
   summary.entityDormantSuppressed = entityDormantSuppressed;
+  summary.analysisOnlyMode = analysisOnlyMode;
   summary.tickAuditCapture = tickAuditCapture;
   summary.wearableSlotCapture = wearableSlotCapture;
   summary.networkProtocol = networkProtocol;
-  if (index.entries.empty()) return false;
   summary.entityClassByIndex.assign(2048u, -1);
   summary.entityStates.assign(2048u, EntityState{});
-  std::vector<char> fileIoBuffer(512u * 1024u);
+}
+
+bool decodeDemoMessageStream(const std::vector<std::uint8_t>& payload,
+                             std::size_t payloadBits,
+                             std::int32_t entryTick,
+                             std::int32_t initialNetworkTick,
+                             DemoNetworkSummary& summary,
+                             DemoMessageStreamResult& result,
+                             std::uint32_t packetOrdinal) {
+  return decodeDemoMessageStreamSpan(payload.data(), payload.size(), payloadBits,
+                                     entryTick, initialNetworkTick, summary, result, packetOrdinal);
+}
+
+struct MappedDemoView {
+  HANDLE file = INVALID_HANDLE_VALUE;
+  HANDLE mapping = nullptr;
+  const std::uint8_t* data = nullptr;
+  std::uint64_t size = 0;
+
+  explicit MappedDemoView(const std::filesystem::path& p) {
+    file = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER li{};
+    if (!GetFileSizeEx(file, &li) || li.QuadPart <= 0) return;
+    size = static_cast<std::uint64_t>(li.QuadPart);
+    mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!mapping) return;
+    void* view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+    if (view) data = static_cast<const std::uint8_t*>(view);
+  }
+  ~MappedDemoView() {
+    if (data) UnmapViewOfFile(data);
+    if (mapping) CloseHandle(mapping);
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+  }
+  bool valid() const { return data != nullptr && size > 0; }
+};
+
+bool scanDemoEntryRange(const std::filesystem::path& path, const DemoIndex& index,
+    DemoNetworkSummary& summary, std::size_t startEntry, std::uint32_t maxDataPackets,
+    ProgressiveScanCursor& cursor, const std::function<bool(unsigned)>& progress) {
+  if (index.entries.empty()) return false;
+  MappedDemoView mapped(path);
+  std::vector<char> fileIoBuffer;
   std::ifstream file;
-  file.rdbuf()->pubsetbuf(fileIoBuffer.data(), static_cast<std::streamsize>(fileIoBuffer.size()));
-  file.open(path, std::ios::binary);
-  if (!file) return false;
+  if (!mapped.valid()) {
+    fileIoBuffer.resize(512u * 1024u);
+    file.rdbuf()->pubsetbuf(fileIoBuffer.data(), static_cast<std::streamsize>(fileIoBuffer.size()));
+    file.open(path, std::ios::binary);
+    if (!file) return false;
+  }
   std::uint64_t fileCursor = 0;
   const auto seekTo = [&](std::uint64_t offset) -> bool {
     if (fileCursor == offset) return true;
     if (offset > fileCursor && offset - fileCursor <= 16u) {
-      // Skip the command prefix without invalidating the sequential read buffer.
       const auto skip = static_cast<std::streamsize>(offset - fileCursor);
       file.ignore(skip);
       if (file.gcount() != skip) return false;
@@ -365,6 +369,15 @@ bool scanKnownDemoMessages(const std::filesystem::path& path, const DemoIndex& i
     }
     if (!file) return false;
     fileCursor = offset;
+    return true;
+  };
+  const auto mapEntrySpan = [&](const DemoIndexEntry& target, std::size_t maxBytes, const std::uint8_t*& ptr, std::size_t& sz) -> bool {
+    ptr = nullptr;
+    sz = 0;
+    if (!mapped.valid() || target.payloadSize == 0 || target.payloadSize > maxBytes
+        || target.payloadOffset > mapped.size || target.payloadSize > mapped.size - target.payloadOffset) return false;
+    ptr = mapped.data + target.payloadOffset;
+    sz = target.payloadSize;
     return true;
   };
   const auto readEntrySeq = [&](const DemoIndexEntry& target, std::vector<std::uint8_t>& out, std::size_t maxBytes) -> bool {
@@ -383,12 +396,11 @@ bool scanKnownDemoMessages(const std::filesystem::path& path, const DemoIndex& i
     return true;
   };
   std::vector<std::uint8_t> payload;
-  g_scanBreakdown = ScanBreakdown{};
-  g_scanBreakdown.enabled = scanProfileEnvEnabled();
   const bool prof = g_scanBreakdown.enabled;
-  demoEntityResetScanProfile(prof);
-  unsigned lastProgress = 0;
-  for (std::size_t entryIndex = 0; entryIndex < index.entries.size(); ++entryIndex) {
+  unsigned lastProgress = startEntry == 0 ? 0u
+    : static_cast<unsigned>(100.0 * static_cast<double>(startEntry) / static_cast<double>(index.entries.size()));
+  std::size_t entryIndex = startEntry;
+  for (; entryIndex < index.entries.size(); ++entryIndex) {
     if (progress && entryIndex % 256u == 0u) {
       const auto percent = static_cast<unsigned>(100.0 * static_cast<double>(entryIndex)
         / static_cast<double>(index.entries.size()));
@@ -399,18 +411,30 @@ bool scanKnownDemoMessages(const std::filesystem::path& path, const DemoIndex& i
     }
     const DemoIndexEntry& entry = index.entries[entryIndex];
     if (entry.command == 6) {
-      std::vector<std::uint8_t> dataTablePayload;
-      if (!readEntrySeq(entry, dataTablePayload, 128u * 1024u * 1024u)) {
-        ++summary.malformedPackets;
-      } else {
-        MessageBits dataTableBits(dataTablePayload);
+      const std::uint8_t* dtPtr = nullptr;
+      std::size_t dtSz = 0;
+      if (mapEntrySpan(entry, 128u * 1024u * 1024u, dtPtr, dtSz)) {
+        MessageBits dataTableBits(dtPtr, dtSz);
         if (!readDataTableBody(dataTableBits, summary)) ++summary.malformedPackets;
+      } else {
+        std::vector<std::uint8_t> dataTablePayload;
+        if (!readEntrySeq(entry, dataTablePayload, 128u * 1024u * 1024u)) {
+          ++summary.malformedPackets;
+        } else {
+          MessageBits dataTableBits(dataTablePayload);
+          if (!readDataTableBody(dataTableBits, summary)) ++summary.malformedPackets;
+        }
       }
       continue;
     }
     if (entry.command == 8) {
       std::vector<std::uint8_t> stringTablesPayload;
-      if (!readEntrySeq(entry, stringTablesPayload, 128u * 1024u * 1024u)
+      const std::uint8_t* stPtr = nullptr;
+      std::size_t stSz = 0;
+      if (mapEntrySpan(entry, 128u * 1024u * 1024u, stPtr, stSz)) {
+        stringTablesPayload.assign(stPtr, stPtr + stSz);
+        if (!readDemoStringTablesPayload(stringTablesPayload, summary, entry.tick)) ++summary.malformedPackets;
+      } else if (!readEntrySeq(entry, stringTablesPayload, 128u * 1024u * 1024u)
           || !readDemoStringTablesPayload(stringTablesPayload, summary, entry.tick)) {
         ++summary.malformedPackets;
       }
@@ -421,23 +445,28 @@ bool scanKnownDemoMessages(const std::filesystem::path& path, const DemoIndex& i
     if (entry.command == 2) {
       if (summary.firstDataEntryTick < 0) summary.firstDataEntryTick = entry.tick;
       summary.lastDataEntryTick = entry.tick;
+      ++cursor.dataPacketsScanned;
     }
     const auto ioStart = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (entry.payloadOffset >= 88) {
-      // Command 1/2 carries 76B cmdInfo + 12B seq/length directly before payloadOffset;
-      // reading all 88B sequentially lets us advance right onto payloadOffset with 0 extra seeks.
-      std::uint8_t headerBlock[88] = {};
       const std::uint64_t headerStart = entry.payloadOffset - 88u;
-      if (seekTo(headerStart) && readExact(file, headerBlock, sizeof(headerBlock))) {
-        fileCursor += sizeof(headerBlock);
+      const std::uint8_t* hdrPtr = nullptr;
+      std::uint8_t headerBlock[88] = {};
+      if (mapped.valid() && headerStart + 88u <= mapped.size) {
+        hdrPtr = mapped.data + headerStart;
+      } else if (!mapped.valid()) {
+        if (seekTo(headerStart) && readExact(file, headerBlock, sizeof(headerBlock))) {
+          fileCursor += sizeof(headerBlock);
+          hdrPtr = headerBlock;
+        } else {
+          fileCursor = std::numeric_limits<std::uint64_t>::max();
+        }
+      }
+      if (hdrPtr) {
         DemoViewSample sample;
-        if (parseDemoCmdInfo(headerBlock, 76u, sample)) {
+        if (parseDemoCmdInfo(hdrPtr, 76u, sample)) {
           sample.tick = entry.tick;
           sample.fromSignon = entry.command == 1;
-          // T63-F1: keep the pre-fix assembly here (signon samples included) so
-          // viewSamplesOutOfOrder measures the defect, then partition after the
-          // scan. Pushing them in and dropping them later is what makes the
-          // pre-repair reading honest.
           if (sample.fromSignon) ++summary.signonViewSamples;
           if (summary.viewSamples.size() >= kMaxViewSamples) {
             ++summary.viewSamplesDropped;
@@ -445,33 +474,30 @@ bool scanKnownDemoMessages(const std::filesystem::path& path, const DemoIndex& i
             summary.viewSamples.push_back(sample);
           }
         }
-      } else {
-        fileCursor = std::numeric_limits<std::uint64_t>::max();
       }
     }
-    // Reuse normal packet storage without retaining an oversized allocation
-    // from a single packet for the rest of the scan.
-    if (payload.capacity() > 1024u * 1024u) std::vector<std::uint8_t>{}.swap(payload);
-    if (!readEntrySeq(entry, payload, 128u * 1024u * 1024u)) { ++summary.malformedPackets; continue; }
+    const std::uint8_t* pktPtr = nullptr;
+    std::size_t pktSz = 0;
+    if (mapped.valid()) {
+      if (!mapEntrySpan(entry, 128u * 1024u * 1024u, pktPtr, pktSz)) { ++summary.malformedPackets; continue; }
+    } else {
+      if (payload.capacity() > 1024u * 1024u) std::vector<std::uint8_t>{}.swap(payload);
+      if (!readEntrySeq(entry, payload, 128u * 1024u * 1024u)) { ++summary.malformedPackets; continue; }
+      pktPtr = payload.data();
+      pktSz = payload.size();
+    }
     if (prof) {
       g_scanBreakdown.ioMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ioStart).count();
     }
-    // N12-C: the camera capture is per-packet scratch, and readPacketEntities runs
-    // inside decodeDemoMessageStream below. Reset it at the packet boundary so a
-    // packet that carries no svc_PacketEntities reads the live table instead of
-    // inheriting the previous packet's capture.
     resetCameraCaptureForPacket(summary);
-    // task-35: packet boundary for the tick audit. beginPacket runs before the
-    // decode so the capture knows the tick in force; endPacket runs after it so
-    // a packet that carried svc_NetTick stamps the resolved tick.
     if (summary.tickAuditCapture != nullptr) {
       summary.tickAuditCapture->beginPacket(entry.tick, entry.command, summary.lastNetworkTick);
     }
     const auto streamStart = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     DemoMessageStreamResult stream;
-    const bool streamOk = decodeDemoMessageStream(payload, payload.size() * 8u, entry.tick,
-                                                  summary.lastNetworkTick, summary, stream,
-                                                  static_cast<std::uint32_t>(entryIndex));
+    const bool streamOk = decodeDemoMessageStreamSpan(pktPtr, pktSz, pktSz * 8u, entry.tick,
+                                                      summary.lastNetworkTick, summary, stream,
+                                                      static_cast<std::uint32_t>(entryIndex));
     ++summary.packetsScanned;
     const auto auditStart = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (prof) {
@@ -485,23 +511,10 @@ bool scanKnownDemoMessages(const std::filesystem::path& path, const DemoIndex& i
     }
     if (!streamOk || !stream.packetValid || !stream.decodedAny) ++summary.malformedPackets;
     if (entry.command == 2) {
-      // T63-F1: the row is indexed by PLAYBACK tick, not by packet ordinal.
-      // Data entry tick == firstDataEntryTick + playback tick, so the packet
-      // recorded at this entry lands on row (entry.tick - firstDataEntryTick).
-      // Indexing by packet ordinal instead slides by one for every dropped
-      // packet: S1 drops 22 and S5 drops 4348, so ordinal 20000 is not
-      // playback 20000 on either.
       const bool tickKnown = streamOk && stream.finalNetworkTickKnown;
-      // F0-a (QA1B-03): entry.tick is a raw int32 with no relation to
-      // header.ticks, and the row it names sizes three vectors -- at 0x7fffffff
-      // that is ~12.9 GB from a 1 KB file. Widen before subtracting, because
-      // entry.tick - firstDataEntryTick overflows int32 on its own.
       const std::int64_t playbackIndex =
           static_cast<std::int64_t>(entry.tick) - static_cast<std::int64_t>(summary.firstDataEntryTick);
       if (playbackIndex >= kMaxPlaybackRows) {
-        // Beyond the cap is a corrupt entry, not a long demo: count it and keep
-        // scanning instead of sizing three vectors for it. First rejection wins,
-        // so a later bad packet cannot rewrite what the probe asserts.
         if (parserBudgetRejectReason() == nullptr) setParserBudgetRejectReason("playback-row-cap");
         ++summary.malformedPackets;
       } else if (playbackIndex >= 0) {
@@ -519,25 +532,35 @@ bool scanKnownDemoMessages(const std::filesystem::path& path, const DemoIndex& i
           ++summary.serverTickKnownCount;
           if (summary.firstDataNetTick < 0) summary.firstDataNetTick = stream.finalNetworkTick;
         }
-        // N12-C: stamp this packet's camera row HERE, next to the write of the
-        // value the row is indexed by. The row's tick is stream.finalNetworkTick,
-        // the same value packetServerTicks[row] just received, so a playback
-        // position and a row name the same tick by equality. Stamping anywhere
-        // else would be a second derivation of that tick, and a second derivation
-        // is a second chance to disagree with the clock.
         stampCameraTickRow(summary, stream, row, tickKnown);
       }
       if (stream.sawNetTick) ++summary.packetsWithOwnNetTick;
       if (summary.firstDataPacketOwnNetTick < 0) {
         summary.firstDataPacketOwnNetTick = stream.sawNetTick ? 1 : 0;
       }
+      if (maxDataPackets > 0 && summary.packetEntitiesCount > 0 && cursor.dataPacketsScanned >= maxDataPackets) {
+        cursor.nextEntryIndex = entryIndex + 1u;
+        cursor.phase1EndEntryIndex = entryIndex + 1u;
+        cursor.phase1Complete = true;
+        cursor.fullComplete = (cursor.nextEntryIndex >= index.entries.size());
+        return true;
+      }
     }
   }
+  cursor.nextEntryIndex = entryIndex;
+  cursor.fullComplete = true;
+  if (!cursor.phase1Complete) {
+    cursor.phase1EndEntryIndex = entryIndex;
+    cursor.phase1Complete = true;
+  }
+  return summary.packetsScanned > 0;
+}
+
+}  // namespace
+
+void finalizeDemoNetworkSummary(DemoNetworkSummary& summary) {
+  const bool prof = g_scanBreakdown.enabled;
   const auto postStart = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-  // T63-F1: a playback tick whose packet was dropped still renders. Its row
-  // holds the tick of the last recorded packet at or before it -- the same
-  // at-or-before rule the entity query uses. That is a hold, not an invented
-  // number: packetServerTickOwn[row] is 1 only where a packet exists.
   for (std::size_t i = 1; i < summary.packetServerTicks.size(); ++i) {
     if (summary.packetServerTickOwn[i] != 0) continue;
     if (summary.packetServerTickKnown[i - 1] != 0) {
@@ -546,8 +569,6 @@ bool scanKnownDemoMessages(const std::filesystem::path& path, const DemoIndex& i
       ++summary.serverTickHeldCount;
     }
   }
-  // Gaps are measured between consecutive RECORDED packets only; a held row
-  // repeats the previous tick and would otherwise read as a stall.
   std::int32_t previousRecordedTick = -1;
   for (std::size_t i = 0; i < summary.packetServerTicks.size(); ++i) {
     if (summary.packetServerTickOwn[i] == 0 || summary.packetServerTickKnown[i] == 0) continue;
@@ -558,15 +579,9 @@ bool scanKnownDemoMessages(const std::filesystem::path& path, const DemoIndex& i
     }
     previousRecordedTick = summary.packetServerTicks[i];
   }
-  // T63-F1 diagnosis: count adjacent non-increasing ticks in the sample order
-  // as assembled. upper_bound in findObserverViewAtOrBeforeTick requires
-  // strictly increasing input, so a non-zero reading here is a precondition
-  // violation, not a style detail. Measured before any repair.
   for (std::size_t i = 1; i < summary.viewSamples.size(); ++i) {
     if (summary.viewSamples[i].tick <= summary.viewSamples[i - 1].tick) ++summary.viewSamplesOutOfOrder;
   }
-  // T63-F1 fix: partition anything that is not a data-packet cmdinfo sample out
-  // of the data sequence, then check the sequence the query actually consumes.
   auto& viewSamples = summary.viewSamples;
   std::size_t dataCount = 0;
   for (const auto& sample : viewSamples) {
@@ -578,8 +593,6 @@ bool scanKnownDemoMessages(const std::filesystem::path& path, const DemoIndex& i
     }
   }
   viewSamples.resize(dataCount);
-  // POV recordings can interleave cmdinfo ticks. Preserve packet order for
-  // equal ticks so the last sample at each tick still wins.
   std::stable_sort(viewSamples.begin(), viewSamples.end(),
       [](const DemoViewSample& a, const DemoViewSample& b) { return a.tick < b.tick; });
   std::size_t kept = 0;
@@ -631,6 +644,42 @@ bool scanKnownDemoMessages(const std::filesystem::path& path, const DemoIndex& i
       g_scanBreakdown.auditEndMs, g_scanBreakdown.postMs);
     demoEntityPrintScanProfile();
   }
+}
+
+bool scanKnownDemoMessagesPhase1(const std::filesystem::path& path, const DemoIndex& index,
+    DemoNetworkSummary& summary, ProgressiveScanCursor& cursor,
+    std::uint32_t maxDataPackets, const std::function<bool(unsigned)>& progress) {
+  if (summary.networkProtocol <= 0) return false;
+  cursor = {};
+  resetSummaryForScan(summary);
+  g_scanBreakdown = ScanBreakdown{};
+  g_scanBreakdown.enabled = scanProfileEnvEnabled();
+  demoEntityResetScanProfile(g_scanBreakdown.enabled);
+  return scanDemoEntryRange(path, index, summary, 0u, maxDataPackets, cursor, progress);
+}
+
+bool scanKnownDemoMessagesPhase2(const std::filesystem::path& path, const DemoIndex& index,
+    DemoNetworkSummary& summary, ProgressiveScanCursor& cursor,
+    const std::function<bool(unsigned)>& progress) {
+  if (!cursor.fullComplete) {
+    if (!scanDemoEntryRange(path, index, summary, cursor.nextEntryIndex, 0u, cursor, progress)) {
+      return false;
+    }
+  }
+  finalizeDemoNetworkSummary(summary);
+  return summary.packetsScanned > 0 && (!progress || progress(100));
+}
+
+bool scanKnownDemoMessages(const std::filesystem::path& path, const DemoIndex& index,
+    DemoNetworkSummary& summary, const std::function<bool(unsigned)>& progress) {
+  if (summary.networkProtocol <= 0) return false;
+  ProgressiveScanCursor cursor;
+  resetSummaryForScan(summary);
+  g_scanBreakdown = ScanBreakdown{};
+  g_scanBreakdown.enabled = scanProfileEnvEnabled();
+  demoEntityResetScanProfile(g_scanBreakdown.enabled);
+  if (!scanDemoEntryRange(path, index, summary, 0u, 0u, cursor, progress)) return false;
+  finalizeDemoNetworkSummary(summary);
   return summary.packetsScanned > 0 && (!progress || progress(100));
 }
 

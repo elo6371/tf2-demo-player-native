@@ -1,11 +1,13 @@
 #include "ui_shell.h"
 
 #include "ini_section.h"
+#include "mod_textures.h"
 #include "ui_strings.h"
 
 #include <commctrl.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <iterator>
@@ -1224,6 +1226,62 @@ void pushOverlayText(std::vector<UiShellOverlayShape>& out, float x, float y, fl
   out.push_back(std::move(shape));
 }
 
+void pushOverlayCircle(std::vector<UiShellOverlayShape>& out, float cx, float cy, float rx, float ry,
+    float r, float g, float b, float a) {
+  if (rx <= 0.0f || ry <= 0.0f || a <= 0.005f) return;
+  UiShellOverlayShape shape;
+  shape.isCircle = true;
+  shape.x = cx - rx;
+  shape.y = cy - ry;
+  shape.w = rx * 2.0f;
+  shape.h = ry * 2.0f;
+  shape.colour[0] = r;
+  shape.colour[1] = g;
+  shape.colour[2] = b;
+  shape.colour[3] = a;
+  shape.filled = true;
+  out.push_back(std::move(shape));
+}
+
+void pushOverlayImage(std::vector<UiShellOverlayShape>& out, float x, float y, float w, float h,
+    const float uv[4], float a) {
+  if (w <= 0.0f || h <= 0.0f || a <= 0.005f) return;
+  UiShellOverlayShape shape;
+  shape.isImage = true;
+  shape.x = x;
+  shape.y = y;
+  shape.w = w;
+  shape.h = h;
+  for (int i = 0; i < 4; ++i) shape.uv[i] = uv[i];
+  shape.colour[0] = 1.0f;
+  shape.colour[1] = 1.0f;
+  shape.colour[2] = 1.0f;
+  shape.colour[3] = a;
+  shape.filled = true;
+  out.push_back(std::move(shape));
+}
+
+float estimateUtf8TextWidth(const std::string& text, float fontPx) {
+  float units = 0.0f;
+  for (std::size_t i = 0; i < text.size();) {
+    const unsigned char c = static_cast<unsigned char>(text[i]);
+    if (c < 0x80) {
+      units += (c == ' ') ? 0.30f : 0.54f;
+      ++i;
+    } else if ((c & 0xE0) == 0xC0) {
+      units += 0.72f;
+      i += 2;
+    } else if ((c & 0xF0) == 0xE0) {
+      units += 1.00f;
+      i += 3;
+    } else {
+      units += 1.00f;
+      i += 4;
+    }
+  }
+  return units * fontPx;
+}
+
 void teamRgb(std::int32_t team, float& r, float& g, float& b) {
   const COLORREF colour = uiShellTeamColour(team);
   r = static_cast<float>(GetRValue(colour)) / 255.0f;
@@ -1252,18 +1310,29 @@ float computeUiShellBarAlpha(std::uint64_t idleMs, bool paused, bool pinnedVisib
 std::vector<UiShellKillfeedEntry> buildUiShellKillfeedRows(
     const MatchTimelineReport& timeline,
     std::int32_t playbackTick,
-    double tickRate) {
+    double tickRate,
+    std::int32_t observedEntity,
+    std::int32_t recorderEntity,
+    const ModTextureIndex* modTextures) {
   constexpr double kKillfeedTtlSeconds = 6.0;
-  constexpr double kKillfeedFadeSeconds = 0.5;
-  constexpr std::size_t kMaxKillfeedRows = 5;
+  constexpr double kKillfeedHighlightTtlSeconds = 10.0;
+  constexpr double kKillfeedFadeSeconds = 0.6;
+  constexpr std::size_t kMaxKillfeedRows = 6;
 
   const double rate = tickRate > 1.0 ? tickRate : 66.6667;
   std::vector<UiShellKillfeedEntry> active;
-  for (std::size_t i = timeline.kills.size(); i > 0 && active.size() < kMaxKillfeedRows; --i) {
-    const MatchTimelineKill& kill = timeline.kills[i - 1];
-    if (kill.playbackTick > playbackTick) continue;
+
+  const auto consider = [&](const MatchTimelineKill& kill) {
+    if (kill.playbackTick > playbackTick) return;
+    if (kill.silentKill) return;
     const double age = static_cast<double>(playbackTick - kill.playbackTick) / rate;
-    if (age > kKillfeedTtlSeconds) continue;
+    const bool involvesObserved = observedEntity >= 1 &&
+        (kill.attackerEntity == observedEntity || kill.victimEntity == observedEntity);
+    const bool involvesRecorder = recorderEntity >= 1 &&
+        (kill.attackerEntity == recorderEntity || kill.victimEntity == recorderEntity);
+    const bool highlighted = involvesObserved || involvesRecorder;
+    const double ttl = highlighted ? kKillfeedHighlightTtlSeconds : kKillfeedTtlSeconds;
+    if (age > ttl) return;
     UiShellKillfeedEntry row;
     row.playbackTick = kill.playbackTick;
     row.attackerTeam = kill.attackerTeam;
@@ -1271,16 +1340,166 @@ std::vector<UiShellKillfeedEntry> buildUiShellKillfeedRows(
     row.attackerName = kill.attackerName;
     row.victimName = kill.victimName;
     row.weapon = kill.weapon;
+    row.weaponRaw = kill.weaponRaw;
+    row.customKill = kill.customKill;
+    row.highlighted = highlighted;
+    row.crit = kill.crit;
+    row.miniCrit = kill.miniCrit;
+    row.isObject = kill.isObject;
+    row.objectType = kill.objectType;
+    row.attackerEntity = kill.attackerEntity;
+    row.victimEntity = kill.victimEntity;
+    row.assisterTeam = kill.assisterTeam;
+    row.assisterName = kill.assisterName;
+    if (modTextures != nullptr && !modTextures->empty()) {
+      row.iconKey = resolveKillIconKey(kill.weaponRaw, kill.weapon, kill.customKill, *modTextures);
+    } else {
+      row.iconKey = "skull";
+    }
     row.ageSeconds = static_cast<float>(age);
-    if (age <= (kKillfeedTtlSeconds - kKillfeedFadeSeconds)) {
+    if (age <= (ttl - kKillfeedFadeSeconds)) {
       row.alpha = 1.0f;
     } else {
-      const double rem = (std::max)(0.0, kKillfeedTtlSeconds - age);
+      const double rem = (std::max)(0.0, ttl - age);
       row.alpha = static_cast<float>(rem / kKillfeedFadeSeconds);
     }
     active.push_back(std::move(row));
+  };
+
+  for (std::size_t i = timeline.kills.size(); i > 0; --i) {
+    consider(timeline.kills[i - 1]);
   }
+  for (std::size_t i = timeline.objectKills.size(); i > 0; --i) {
+    consider(timeline.objectKills[i - 1]);
+  }
+  std::stable_sort(active.begin(), active.end(),
+      [](const UiShellKillfeedEntry& a, const UiShellKillfeedEntry& b) {
+        return a.playbackTick > b.playbackTick;
+      });
+  if (active.size() > kMaxKillfeedRows) active.resize(kMaxKillfeedRows);
   return active;
+}
+
+void appendUiShellKillfeedShapes(
+    std::vector<UiShellOverlayShape>& out,
+    const std::vector<UiShellKillfeedEntry>& rows,
+    const UiShellKillfeedLayout& layout,
+    const KillIconAtlas* atlas) {
+  if (rows.empty()) return;
+  const float s = (std::max)(0.5f, layout.scale);
+  const float rowH = std::round(28.0f * s);
+  const float rowGap = std::round(4.0f * s);
+  const float fontPx = std::round(14.0f * s);
+  const float padX = std::round(10.0f * s);
+  const float gap = std::round(6.0f * s);
+  const float maxNameW = std::round(160.0f * s);
+  const float iconTargetH = std::round(22.0f * s);
+  const float rightEdge = (layout.avoidLeft > 0.0f)
+      ? (std::min)(layout.anchorRight, layout.avoidLeft - std::round(12.0f * s))
+      : layout.anchorRight;
+  const float maxAvailW = (std::max)(120.0f * s, rightEdge - layout.minLeft);
+
+  const auto teamTextColour = [](std::int32_t team, bool highlighted) -> std::array<float, 3> {
+    if (highlighted) {
+      if (team == 2) return {0.722f, 0.220f, 0.231f};
+      if (team == 3) return {0.231f, 0.431f, 0.722f};
+      return {0.16f, 0.14f, 0.12f};
+    }
+    if (team == 2) return {1.0f, 0.290f, 0.290f};
+    if (team == 3) return {0.600f, 0.800f, 1.0f};
+    return {0.92f, 0.92f, 0.92f};
+  };
+
+  float y = layout.startY;
+  for (const auto& row : rows) {
+    const float a = row.alpha;
+    const std::string attacker = row.attackerName.empty() ? std::string{} : row.attackerName;
+    const std::string assister = row.assisterName;
+    const std::string victim = row.victimName.empty() ? std::string("?") : row.victimName;
+    const float attackerW = attacker.empty()
+        ? 0.0f : (std::min)(maxNameW, estimateUtf8TextWidth(attacker, fontPx));
+    const float plusW = (!attacker.empty() && !assister.empty())
+        ? estimateUtf8TextWidth(" + ", fontPx) : 0.0f;
+    const float assisterW = (!attacker.empty() && !assister.empty())
+        ? (std::min)(maxNameW, estimateUtf8TextWidth(assister, fontPx)) : 0.0f;
+    const KillIconAtlasSlot* slot = (atlas != nullptr && !atlas->empty())
+        ? atlas->findSlot(row.iconKey, row.highlighted) : nullptr;
+    const std::string fallbackTag = row.weapon.empty()
+        ? uiTextUtf8(UiTextId::OverlayKillLabel) : row.weapon;
+    float iconW = 0.0f;
+    if (slot != nullptr && slot->srcH > 0) {
+      iconW = std::clamp(iconTargetH * static_cast<float>(slot->srcW) / static_cast<float>(slot->srcH),
+          18.0f * s, 72.0f * s);
+    } else {
+      iconW = (std::min)(96.0f * s, estimateUtf8TextWidth(fallbackTag, fontPx * 0.9f));
+    }
+    const float victimW = (std::min)(maxNameW, estimateUtf8TextWidth(victim, fontPx));
+    float totalW = padX * 2.0f + iconW + gap + victimW;
+    if (!attacker.empty()) {
+      totalW += attackerW + plusW + assisterW + gap;
+    }
+    totalW = (std::min)(totalW, maxAvailW);
+    const float rx = rightEdge - totalW;
+
+    const float bgR = row.highlighted ? 0.922f : 0.157f;
+    const float bgG = row.highlighted ? 0.886f : 0.141f;
+    const float bgB = row.highlighted ? 0.792f : 0.129f;
+    const float bgA = (row.highlighted ? 0.94f : 0.82f) * a;
+    const float corner = std::round(3.0f * s);
+    pushOverlayRect(out, rx + corner, y, totalW - corner * 2.0f, rowH, bgR, bgG, bgB, bgA);
+    pushOverlayRect(out, rx, y + corner, corner, rowH - corner * 2.0f, bgR, bgG, bgB, bgA);
+    pushOverlayRect(out, rx + totalW - corner, y + corner, corner, rowH - corner * 2.0f, bgR, bgG, bgB, bgA);
+
+    float cursorX = rx + padX;
+    const float textY = y + (rowH - fontPx) * 0.5f;
+    if (!attacker.empty()) {
+      const auto ac = teamTextColour(row.attackerTeam, row.highlighted);
+      pushOverlayText(out, cursorX, textY, fontPx, attacker,
+          ac[0], ac[1], ac[2], a, UiShellOverlayAlign::Left, maxNameW);
+      cursorX += attackerW;
+      if (!assister.empty()) {
+        const float pc = row.highlighted ? 0.35f : 0.70f;
+        pushOverlayText(out, cursorX, textY, fontPx, " + ",
+            pc, pc, pc, a, UiShellOverlayAlign::Left, plusW + 4.0f);
+        cursorX += plusW;
+        const auto asc = teamTextColour(row.assisterTeam > 0 ? row.assisterTeam : row.attackerTeam,
+            row.highlighted);
+        pushOverlayText(out, cursorX, textY, fontPx, assister,
+            asc[0], asc[1], asc[2], a, UiShellOverlayAlign::Left, maxNameW);
+        cursorX += assisterW;
+      }
+      cursorX += gap;
+    }
+
+    if (row.crit) {
+      const float glowCx = cursorX + iconW * 0.5f;
+      const float glowCy = y + rowH * 0.5f;
+      const float glowRx = iconW * 0.65f;
+      const float glowRy = rowH * 0.42f;
+      const float boost = row.highlighted ? 1.25f : 1.0f;
+      pushOverlayCircle(out, glowCx, glowCy, glowRx, glowRy,
+          1.0f, 0.125f, 0.125f, (std::min)(0.95f, 0.20f * boost * a));
+      pushOverlayCircle(out, glowCx, glowCy, glowRx * 0.72f, glowRy * 0.72f,
+          1.0f, 0.125f, 0.125f, (std::min)(0.95f, 0.32f * boost * a));
+      pushOverlayCircle(out, glowCx, glowCy, glowRx * 0.45f, glowRy * 0.45f,
+          1.0f, 0.18f, 0.18f, (std::min)(0.95f, 0.42f * boost * a));
+    }
+
+    if (slot != nullptr) {
+      const float iconY = y + (rowH - iconTargetH) * 0.5f;
+      pushOverlayImage(out, cursorX, iconY, iconW, iconTargetH, slot->uv, a);
+    } else {
+      const float wc = row.highlighted ? 0.25f : 0.92f;
+      pushOverlayText(out, cursorX, textY, fontPx * 0.9f, fallbackTag,
+          wc, wc, wc, a, UiShellOverlayAlign::Left, iconW);
+    }
+    cursorX += iconW + gap;
+
+    const auto vc = teamTextColour(row.victimTeam, row.highlighted);
+    pushOverlayText(out, cursorX, textY, fontPx, victim,
+        vc[0], vc[1], vc[2], a, UiShellOverlayAlign::Left, maxNameW);
+    y += rowH + rowGap;
+  }
 }
 
 UiShellFullscreenBarLayout layoutUiShellFullscreenBar(int clientW, int clientH) {
@@ -1567,52 +1786,20 @@ UiShellFullscreenOverlayDraw composeUiShellFullscreenOverlay(
     }
   }
 
-  // 2. Top-right killfeed (up to 5 recent kills, 6s TTL).
+  // 2. Top-right killfeed (up to 6 recent kills, 6s/10s TTL, VPK icons, crit glow).
   if (input.timeline) {
-    const auto rows = buildUiShellKillfeedRows(*input.timeline, input.playbackTick, rate);
+    const auto rows = buildUiShellKillfeedRows(*input.timeline, input.playbackTick, rate,
+        input.observedEntity, input.recorderEntity, input.modTextures);
     draw.killfeedCount = rows.size();
-    const float rowH = static_cast<float>(std::lround(24.0 * scale));
-    const float rowGap = static_cast<float>(std::lround(4.0 * scale));
-    const float rowW = std::min(static_cast<float>(input.clientW) - 2.0f * margin,
-      static_cast<float>(std::lround(460.0 * scale)));
-    const float fontPx = static_cast<float>(std::lround(17.0 * scale));
-    const float rightX = static_cast<float>(input.clientW) - margin;
-    float y = headerH + margin * 0.45f;
-
-    for (const auto& row : rows) {
-      const float a = row.alpha;
-      const float rx = rightX - rowW;
-      pushOverlayRect(draw.shapes, rx, y, rowW, rowH, 0.055f, 0.065f, 0.085f, 0.76f * a);
-
-      float ar = 0.8f, ag = 0.8f, ab = 0.8f;
-      teamRgb(row.attackerTeam, ar, ag, ab);
-      pushOverlayRect(draw.shapes, rx, y, 3.0f, rowH, ar, ag, ab, 0.95f * a);
-
-      const std::string attacker = row.attackerName.empty() ? "World" : row.attackerName;
-      const std::string weaponTag = row.weapon.empty()
-        ? uiTextUtf8(UiTextId::OverlayKillLabel)
-        : row.weapon;
-      const std::string victim = row.victimName.empty() ? "?" : row.victimName;
-      const auto nameColour = [](int team) -> std::array<float, 3> {
-        if (team == 2) return {1.0f, 0.48f, 0.44f};
-        if (team == 3) return {0.52f, 0.77f, 1.0f};
-        return {0.92f, 0.92f, 0.92f};
-      };
-      const auto attackerColour = nameColour(row.attackerTeam);
-      const auto victimColour = nameColour(row.victimTeam);
-      const float middle = rx + rowW * 0.5f;
-      const float textY = y + (rowH - fontPx) * 0.5f;
-      const float nameW = rowW * 0.32f;
-      pushOverlayText(draw.shapes, rx + rowW * 0.35f, textY, fontPx, attacker,
-        attackerColour[0], attackerColour[1], attackerColour[2], a,
-        UiShellOverlayAlign::Right, nameW);
-      pushOverlayText(draw.shapes, middle, textY, fontPx, weaponTag,
-        0.95f, 0.90f, 0.80f, a, UiShellOverlayAlign::Center, rowW * 0.27f);
-      pushOverlayText(draw.shapes, rx + rowW * 0.65f, textY, fontPx, victim,
-        victimColour[0], victimColour[1], victimColour[2], a,
-        UiShellOverlayAlign::Left, nameW);
-      y += rowH + rowGap;
-    }
+    const float fs = static_cast<float>(scale);
+    const float broadcastTop = std::round(14.0f * fs) + std::round(44.0f * fs) + 4.0f * fs;
+    UiShellKillfeedLayout kfLayout;
+    kfLayout.anchorRight = static_cast<float>(input.clientW) - margin;
+    kfLayout.startY = (std::max)(headerH, input.broadcastActive ? broadcastTop : 0.0f) + margin * 0.45f;
+    kfLayout.minLeft = margin;
+    kfLayout.avoidLeft = input.killfeedAvoidLeft;
+    kfLayout.scale = fs;
+    appendUiShellKillfeedShapes(draw.shapes, rows, kfLayout, input.killIconAtlas);
   }
 
   // Dual KOTH team countdown clocks placed cleanly under the top scoreboard wings.

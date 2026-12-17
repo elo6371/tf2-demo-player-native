@@ -430,6 +430,8 @@ struct ModelMeshData {
     std::uint32_t firstVertex = 0;
     std::uint32_t vertexCount = 0;
     std::int32_t materialSlot = -1;
+    std::uint32_t bodyPart = 0;
+    std::uint32_t model = 0;
   };
   std::size_t descriptorIndex = 0;
   std::vector<ModelDrawVertex> vertices;

@@ -239,8 +239,11 @@ std::unique_ptr<ItemSchema> ItemSchema::load(const std::filesystem::path& path,
       entry.itemSlot = value(&prefab, "item_slot");
       entry.modelPlayer = value(&prefab, "model_player");
       entry.modelWorld = value(&prefab, "model_world");
+      entry.extraWearable = value(&prefab, "extra_wearable");
+      entry.extraWearableVm = value(&prefab, "extra_wearable_vm");
       entry.prefab = value(&prefab, "prefab");
       collectValues(child(prefab, "model_player_per_class"), entry.modelPlayerPerClass);
+      collectLeaves(child(prefab, "visuals"), {}, entry.visuals);
       schema->prefabs_[prefab.key] = std::move(entry);
     }
   }
@@ -288,9 +291,26 @@ std::unique_ptr<ItemSchema> ItemSchema::load(const std::filesystem::path& path,
     entry.itemSlot = value(&item, "item_slot");
     entry.modelPlayer = value(&item, "model_player");
     entry.modelWorld = value(&item, "model_world");
+    entry.extraWearable = value(&item, "extra_wearable");
+    entry.extraWearableVm = value(&item, "extra_wearable_vm");
     entry.prefab = value(&item, "prefab");
     collectValues(child(item, "model_player_per_class"), entry.modelPlayerPerClass);
     collectLeaves(child(item, "visuals"), {}, entry.visuals);
+    auto readSkin = [](const Node* block) -> int {
+      if (!block) return -1;
+      int s = -1;
+      return parseIndex(value(block, "skin"), s) ? s : -1;
+    };
+    const int baseSkin = readSkin(child(item, "visuals"));
+    entry.skinRed = readSkin(child(item, "visuals_red"));
+    entry.skinBlu = readSkin(child(item, "visuals_blu"));
+    if (entry.skinBlu < 0) entry.skinBlu = readSkin(child(item, "visuals_blue"));
+    if (entry.skinRed < 0) entry.skinRed = baseSkin;
+    if (entry.skinBlu < 0) entry.skinBlu = baseSkin;
+    if (const Node* sa = child(item, "static_attrs")) {
+      int av = 0;
+      if (parseIndex(value(sa, "is australium item"), av) && av != 0) entry.isAustralium = true;
+    }
     entry.hasExplicitModel = !entry.modelPlayer.empty() || !entry.modelWorld.empty()
       || !entry.modelPlayerPerClass.empty();
     schema->entries_[id] = std::move(entry);
@@ -360,6 +380,79 @@ std::vector<PlayerBodygroupRule> ItemSchema::playerBodygroups(int itemDefinition
 const PaintKitEntry* ItemSchema::findPaintKit(int paintKitId) const {
   const auto found = paintKits_.find(paintKitId);
   return found == paintKits_.end() ? nullptr : &found->second;
+}
+
+WeaponVisualExtras ItemSchema::weaponExtras(int itemDefinitionIndex, int team,
+    bool festivized, bool australium) const {
+  WeaponVisualExtras out;
+  const auto found = entries_.find(itemDefinitionIndex);
+  if (found == entries_.end()) {
+    if (australium) {
+      out.isAustralium = true;
+      out.weaponSkinOverride = 8;
+    }
+    return out;
+  }
+  const auto& entry = found->second;
+  out.isAustralium = australium || entry.isAustralium || itemDefinitionIndex == 1071;
+  if (out.isAustralium) {
+    out.weaponSkinOverride = itemDefinitionIndex == 1071 ? 1 : 8;
+  }
+  const int teamSkin = (team == 3) ? entry.skinBlu : entry.skinRed;
+  std::string extraW = entry.extraWearable;
+  std::string extraWVm = entry.extraWearableVm;
+  std::string attached;
+  std::string attachedFestive;
+  auto extractFromVisuals = [&](const std::unordered_map<std::string, std::string>& vis) {
+    if (attached.empty()) {
+      if (const auto it = vis.find("attached_models.0.model"); it != vis.end()) attached = it->second;
+    }
+    if (attachedFestive.empty()) {
+      if (const auto it = vis.find("attached_models_festive.0.model"); it != vis.end()) attachedFestive = it->second;
+    }
+  };
+  extractFromVisuals(entry.visuals);
+  std::vector<std::string> queue;
+  const auto appendPrefabs = [&](const std::string& p) {
+    std::size_t start = 0;
+    while (start < p.size()) {
+      while (start < p.size() && std::isspace(static_cast<unsigned char>(p[start]))) ++start;
+      const auto end = p.find_first_of(" \t\r\n", start);
+      if (start < p.size()) queue.push_back(p.substr(start, end == std::string::npos ? end : end - start));
+      if (end == std::string::npos) break;
+      start = end;
+    }
+  };
+  appendPrefabs(entry.prefab);
+  for (std::size_t i = 0; i < queue.size() && i < 32; ++i) {
+    const auto pit = prefabs_.find(queue[i]);
+    if (pit == prefabs_.end()) continue;
+    if (extraW.empty()) extraW = pit->second.extraWearable;
+    if (extraWVm.empty()) extraWVm = pit->second.extraWearableVm;
+    extractFromVisuals(pit->second.visuals);
+    appendPrefabs(pit->second.prefab);
+  }
+  if (!extraW.empty() || !extraWVm.empty()) {
+    out.isBotkiller = extraW.find("mvm_loot") != std::string::npos
+      || extraWVm.find("mvm_loot") != std::string::npos
+      || extraW.find("fob_") != std::string::npos;
+    out.attachedModel = !extraW.empty() ? extraW : extraWVm;
+    out.attachedModelVm = !extraWVm.empty() ? extraWVm : extraW;
+    if (teamSkin >= 0) out.attachedSkinOverride = teamSkin;
+  } else if (!attached.empty()) {
+    out.isFestive = true;
+    out.attachedModel = attached;
+    out.attachedModelVm = attached;
+    if (teamSkin >= 0) out.attachedSkinOverride = teamSkin;
+  } else if (festivized && !attachedFestive.empty()) {
+    out.isFestive = true;
+    out.attachedModel = attachedFestive;
+    out.attachedModelVm = attachedFestive;
+  }
+  if (out.weaponSkinOverride < 0 && teamSkin >= 0 && !out.isBotkiller && out.attachedModel.empty()) {
+    out.weaponSkinOverride = teamSkin;
+  }
+  return out;
 }
 
 AppearanceResolution ItemSchema::resolveAppearance(int itemDefinitionIndex, int paintKitId, int skin) const {

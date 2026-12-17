@@ -5,6 +5,8 @@
 #include "demo_match_timeline.h"
 #include "timeline_hud.h"
 #include "demo_tick_audit.h"
+#include "native_ui.h"
+#include "collision_world.h"
 #include "gameplay_effects.h"
 // task-39: rankPropertyCandidates is the entity model's own suffix matcher and
 // ordering, exported so a diagnostic prints what the selection rule would pick
@@ -456,6 +458,294 @@ int runPlayerAuditReviewSelfTest() {
     std::cout << " row@" << row.startTick << ":" << static_cast<int>(row.kind);
   }
   std::cout << '\n';
+
+  // ---- T9.1-T9.5 synthetic anomaly & whitelist suite ----
+  bool t9Pass = true;
+  // 1) T9.1 yaw wrap + AuditContextGuard negative fixtures
+  const float yawWrap = AuditContextGuard::normalizeYawDelta(179.0f, -179.0f);
+  if (std::fabs(std::fabs(yawWrap) - 2.0f) > 0.01f) t9Pass = false;
+
+  DemoNetworkSummary negSummary;
+  negSummary.serverClassNames = {"CTFPlayer", "CObjectTeleporter"};
+  negSummary.userInfos.resize(2);
+  negSummary.userInfoSamples = {{0, 0, 101, "scout1"}, {0, 1, 102, "enemy1"}};
+  negSummary.gameEvents.push_back({150, 1, "teamplay_round_start", {}});
+  negSummary.gameEvents.push_back({200, 2, "player_teleported", {{"userid", "101"}}});
+  negSummary.gameEvents.push_back({300, 3, "player_spawn", {{"userid", "101"}}});
+
+  DemoTickAuditCapture negCap;
+  negCap.enableMotionCensus(true);
+  const auto pushNeg = [&](int tick, float x, float y, float z, float yaw, std::uint32_t condEx2) {
+    negCap.beginPacket(tick, 2, tick);
+    EntityPropertyValue v;
+    v.intValue = 0;
+    negCap.observeEntityProperty(negSummary, tick, 1, 0, "m_lifeState", v);
+    v.intValue = 2;
+    negCap.observeEntityProperty(negSummary, tick, 1, 0, "m_iTeamNum", v);
+    v.intValue = condEx2;
+    negCap.observeEntityProperty(negSummary, tick, 1, 0, "m_nPlayerCondEx2", v);
+    v.type = SendPropType::Vector;
+    v.x = x; v.y = y; v.z = z;
+    negCap.observeEntityProperty(negSummary, tick, 1, 0, "m_vecOrigin", v);
+    v.type = SendPropType::Float;
+    v.x = z;
+    negCap.observeEntityProperty(negSummary, tick, 1, 0, "m_vecOrigin[2]", v);
+    v.x = 0.0f;
+    negCap.observeEntityProperty(negSummary, tick, 1, 0, "m_angEyeAngles[0]", v);
+    v.x = yaw;
+    negCap.observeEntityProperty(negSummary, tick, 1, 0, "m_angEyeAngles[1]", v);
+    negCap.endPacket(negSummary, tick, true);
+  };
+  pushNeg(149, 0.0f, 0.0f, 0.0f, 179.0f, 0);
+  pushNeg(150, 900.0f, 0.0f, 0.0f, -179.0f, 0);   // round switch + 2deg yaw wrap
+  pushNeg(199, 900.0f, 0.0f, 0.0f, 0.0f, 0);
+  pushNeg(200, 1800.0f, 0.0f, 0.0f, 180.0f, 0);   // teleporter
+  pushNeg(299, 1800.0f, 0.0f, 0.0f, 0.0f, 0);
+  pushNeg(300, 100.0f, 0.0f, 0.0f, 90.0f, 0);     // respawn
+  pushNeg(400, 100.0f, 0.0f, 0.0f, 0.0f, 1u << 17);
+  pushNeg(401, 250.0f, 0.0f, 100.0f, 0.0f, 1u << 17);  // blast-jump < 256u/tick
+  const auto negRep = detectMotionAnomalies(negCap.packetRows(), negCap.motionCensus(), {}, &negSummary);
+  if (!negRep.anomalies.empty() || negRep.teleports != 0 || negRep.sharpTurns != 0) t9Pass = false;
+
+  // 2) T9.2 Synthetic positive fixtures (Silent Aim, Aim Lock, Triggerbot, Bhop, OOB Pitch)
+  DemoNetworkSummary posSummary;
+  posSummary.serverClassNames = {"CTFPlayer"};
+  posSummary.userInfos.resize(2);
+  posSummary.userInfos[0].entryIndex = 0;
+  posSummary.userInfos[0].entityIndex = 1;
+  posSummary.userInfos[0].userId = 201;
+  posSummary.userInfos[0].name = "cheater";
+  posSummary.userInfos[1].entryIndex = 1;
+  posSummary.userInfos[1].entityIndex = 2;
+  posSummary.userInfos[1].userId = 202;
+  posSummary.userInfos[1].name = "target";
+  posSummary.userInfoSamples = {{0, 0, 201, "cheater"}, {0, 1, 202, "target"}};
+
+  DemoMotionCensus posCensus;
+  const auto addSample = [&](int tick, int ent, float x, float y, float z,
+      float pitch, float yaw, int team, std::uint32_t flags) {
+    DemoMotionTickSample s;
+    s.tick = tick;
+    s.entity = ent;
+    s.x = x; s.y = y; s.z = z;
+    s.pitch = pitch; s.yaw = yaw;
+    s.team = team;
+    s.flags = flags;
+    posCensus.playerSamples.push_back(s);
+  };
+  // Silent aim at tick 502 (snap 118 deg to enemy at (500,0,0), snap back at 503) + hit
+  addSample(500, 1, 0.0f, 0.0f, 0.0f, 0.0f, 118.0f, 2, 1u);
+  addSample(501, 1, 0.0f, 0.0f, 0.0f, 0.0f, 118.0f, 2, 1u);
+  addSample(502, 1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2, 1u);
+  addSample(503, 1, 0.0f, 0.0f, 0.0f, 0.0f, 118.0f, 2, 1u);
+  for (int t = 500; t <= 503; ++t) addSample(t, 2, 500.0f, 0.0f, 0.0f, 0.0f, 180.0f, 3, 1u);
+  posSummary.gameEvents.push_back({502, 1, "player_hurt", {{"attacker", "201"}, {"userid", "202"}, {"crit", "1"}}});
+
+  // AimLock: ticks 600..616 (17 ticks) tracking enemy moving laterally at (500, y)
+  for (int t = 600; t <= 616; ++t) {
+    const float ey = static_cast<float>((t - 600) * 10);
+    const float aimYaw = static_cast<float>(std::atan2(ey, 500.0) * 180.0 / 3.14159265358979323846);
+    addSample(t, 1, 0.0f, 0.0f, 0.0f, 0.0f, aimYaw, 2, 1u);
+    addSample(t, 2, 500.0f, ey, 0.0f, 0.0f, 180.0f, 3, 1u);
+  }
+  posSummary.gameEvents.push_back({610, 2, "player_hurt", {{"attacker", "201"}, {"userid", "202"}}});
+
+  // Triggerbot: 3 instances (ticks 702, 722, 742) where enemy enters crosshair 2 ticks before fire
+  for (int base : {700, 720, 740}) {
+    addSample(base, 1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2, 1u);
+    addSample(base, 2, 500.0f, 60.0f, 0.0f, 0.0f, 180.0f, 3, 1u);
+    addSample(base + 1, 1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2, 1u);
+    addSample(base + 1, 2, 500.0f, 0.0f, 0.0f, 0.0f, 180.0f, 3, 1u);
+    addSample(base + 2, 1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2, 1u);
+    addSample(base + 2, 2, 500.0f, 0.0f, 0.0f, 0.0f, 180.0f, 3, 1u);
+    posCensus.fireBullets.push_back({base + 2, 1, 0.0f, 0.0f, 64.0f, 0.0f, 0.0f});
+  }
+
+  // WallPreAim: ticks 900..1000 (101 ticks > 1.5s) aiming at enemy behind solid wall [200..264], then peek at 1001
+  for (int t = 900; t <= 1000; ++t) {
+    addSample(t, 1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2, 1u);
+    addSample(t, 2, 500.0f, 0.0f, 0.0f, 0.0f, 180.0f, 3, 1u);
+  }
+  addSample(1001, 1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2, 1u);
+  addSample(1001, 2, 180.0f, 0.0f, 0.0f, 0.0f, 180.0f, 3, 1u);
+  posSummary.gameEvents.push_back({1002, 3, "player_hurt", {{"attacker", "201"}, {"userid", "202"}}});
+
+  // Bhop: 8 consecutive perfect hops (FL_ONGROUND 0->1->0 within 1 tick)
+  int bt = 800;
+  for (int hop = 0; hop < 8; ++hop) {
+    addSample(bt, 1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2, 0u);
+    addSample(bt + 1, 1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2, 1u);
+    addSample(bt + 2, 1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2, 0u);
+    bt += 3;
+  }
+
+  CollisionWorld wallWorld;
+  wallWorld.planes.push_back({{1.0f, 0.0f, 0.0f}, 100.0f});
+  wallWorld.boxes.push_back({{200.0f, -128.0f, -128.0f}, {264.0f, 128.0f, 128.0f}, kContentsSolid});
+  wallWorld.brushes.push_back({0, 0, kContentsSolid, 0});
+  wallWorld.leafBrushes.push_back(0);
+  wallWorld.leafs.push_back({0, 0, 1});
+  wallWorld.nodes.push_back({0, {-1, -1}});
+  MotionDetectReport posRep = detectMotionAnomalies({}, posCensus, {}, &posSummary, &wallWorld);
+  filterMotionReview(posRep);
+  const auto hasKind = [&](MotionAnomalyKind k, AnomalySeverity minSev) {
+    return std::any_of(posRep.anomalies.begin(), posRep.anomalies.end(), [&](const MotionAnomaly& a) {
+      return a.kind == k && a.severity >= minSev && a.confidence > 0 && !a.contextTag.empty();
+    });
+  };
+  const bool sawSilent = hasKind(MotionAnomalyKind::SilentAim, AnomalySeverity::High);
+  const bool sawAimLock = hasKind(MotionAnomalyKind::AimLock, AnomalySeverity::High);
+  const bool sawTrigger = hasKind(MotionAnomalyKind::Triggerbot, AnomalySeverity::Medium);
+  const bool sawBhop = hasKind(MotionAnomalyKind::BhopWarp, AnomalySeverity::Medium);
+  const bool sawWall = hasKind(MotionAnomalyKind::WallPreAim, AnomalySeverity::Low);
+  if (!sawSilent || !sawAimLock || !sawTrigger || !sawBhop || !sawWall) t9Pass = false;
+
+  // 3) T9.4 Review Mode seek lead, verdicts, Markdown/JSON export, and 3D overlay
+  const bool seekOk = analysisReviewSeekTick(1000) == 868 && analysisReviewSeekTick(50) == 0;
+  AnomalyReviewSession revSess;
+  revSess.demoName = "synthetic_test.dem";
+  UiMotionAnomaly uiAnom;
+  uiAnom.kind = 5;
+  uiAnom.startTick = 502;
+  uiAnom.endTick = 503;
+  uiAnom.entity = 1;
+  uiAnom.metric = 118.0;
+  uiAnom.severity = 2;
+  uiAnom.confidence = 95;
+  uiAnom.contextTag = "[1t snap | d118deg | HS]";
+  revSess.items.push_back({uiAnom, "cheater", "[U:1:201]", ReviewVerdict::Unreviewed, ""});
+  revSess.setVerdict(0, ReviewVerdict::Confirm, "verified 1t snap");
+  const std::string md = revSess.exportMarkdown();
+  const std::string js = revSess.exportJson();
+  const ReviewOverlayState ov = buildReviewOverlayState(uiAnom, 502, {10.0f, 180.0f, 10.0f});
+  const bool revOk = seekOk && md.find("silent-aim") != std::string::npos
+      && js.find("\"verdict\": \"confirm\"") != std::string::npos
+      && ov.active && ov.hasSilentSnapIndicator && ov.waveform.size() == 31;
+  if (!revOk) t9Pass = false;
+
+  // 4) DET-2 Negative-control regression suite (no false positives on legit play)
+  {
+    DemoMotionCensus fpCensus;
+    const auto addFp = [&](int tick, int ent, float x, float y, float z, float pitch, float yaw, int team) {
+      DemoMotionTickSample s;
+      s.tick = tick; s.entity = ent; s.x = x; s.y = y; s.z = z;
+      s.pitch = pitch; s.yaw = yaw; s.team = team; s.flags = 1u;
+      fpCensus.playerSamples.push_back(s);
+    };
+    // (a) 8 non-consecutive 180-deg turns separated by 10 ticks -> must NOT fire Spinbot
+    for (int t = 100; t <= 200; ++t) {
+      const float yaw = ((t % 10) == 0) ? 180.0f : 0.0f;
+      addFp(t, 1, 0.0f, 0.0f, 0.0f, 0.0f, yaw, 2);
+    }
+    // (b) 3 active flick-shots (player moves crosshair 20deg onto enemy and fires) -> must NOT fire Triggerbot
+    for (int base : {300, 330, 360}) {
+      addFp(base, 1, 0.0f, 0.0f, 0.0f, 0.0f, 20.0f, 2);
+      addFp(base, 2, 500.0f, 0.0f, 0.0f, 0.0f, 180.0f, 3);
+      addFp(base + 1, 1, 0.0f, 0.0f, 0.0f, 0.0f, 10.0f, 2);
+      addFp(base + 1, 2, 500.0f, 0.0f, 0.0f, 0.0f, 180.0f, 3);
+      addFp(base + 2, 1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2);
+      addFp(base + 2, 2, 500.0f, 0.0f, 0.0f, 0.0f, 180.0f, 3);
+      fpCensus.fireBullets.push_back({base + 2, 1, 0.0f, 0.0f, 64.0f, 0.0f, 0.0f});
+    }
+    // (c) Uncorroborated 18-deg mouse jitter with no shot fired -> must NOT fire SilentAim
+    addFp(500, 1, 0.0f, 0.0f, 0.0f, 0.0f, 18.0f, 2);
+    addFp(501, 1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2);
+    addFp(502, 1, 0.0f, 0.0f, 0.0f, 0.0f, 18.0f, 2);
+    for (int t = 500; t <= 502; ++t) addFp(t, 2, 500.0f, 0.0f, 0.0f, 0.0f, 180.0f, 3);
+
+    DemoNetworkSummary fpSum;
+    fpSum.serverClassNames = {"CTFPlayer"};
+    fpSum.userInfos = posSummary.userInfos;
+    fpSum.userInfoSamples = posSummary.userInfoSamples;
+    // Splash/afterburn damage with no bullet fire must NOT fire Triggerbot
+    for (int t : {400, 420, 440}) {
+      fpSum.gameEvents.push_back({t, 1, "player_hurt", {{"attacker", "201"}, {"userid", "202"}}});
+    }
+    MotionDetectReport fpRep = detectMotionAnomalies({}, fpCensus, {}, &fpSum);
+    filterMotionReview(fpRep);
+    if (!fpRep.anomalies.empty()) t9Pass = false;
+  }
+  std::cout << "T9-SYNTHETIC-SUITE=" << (t9Pass ? "PASS" : "FAIL")
+            << " yawWrap=" << yawWrap
+            << " negAnom=" << negRep.anomalies.size()
+            << " silentAim=" << (sawSilent ? 1 : 0)
+            << " aimLock=" << (sawAimLock ? 1 : 0)
+            << " triggerbot=" << (sawTrigger ? 1 : 0)
+            << " bhop=" << (sawBhop ? 1 : 0)
+            << " wall=" << (sawWall ? 1 : 0)
+            << " review=" << (revOk ? 1 : 0) << '\n';
+  return (pass && t9Pass) ? 0 : 1;
+}
+
+int runPlayerAuditReviewCorpus(int argc, wchar_t** argv) {
+  using namespace tf2::native;
+  std::size_t demos = 0;
+  std::size_t totalHigh = 0;
+  bool allOk = true;
+  for (int i = 2; i < argc; ++i) {
+    const std::filesystem::path demoPath(argv[i]);
+    std::ifstream file(demoPath, std::ios::binary | std::ios::ate);
+    if (!file) {
+      std::cout << "player-audit-review: demo=" << demoPath.filename().string()
+                << " error=open_failed\n";
+      allOk = false;
+      continue;
+    }
+    const auto sz = file.tellg();
+    if (sz <= 0) {
+      std::cout << "player-audit-review: demo=" << demoPath.filename().string()
+                << " error=empty_file\n";
+      allOk = false;
+      continue;
+    }
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(sz));
+    file.seekg(0, std::ios::beg);
+    file.read(reinterpret_cast<char*>(bytes.data()), sz);
+    DemoHeader header;
+    DemoIndex index;
+    if (!parseDemoHeader(bytes, header) || !indexDemoCommands(bytes, header, index)) {
+      std::cout << "player-audit-review: demo=" << demoPath.filename().string()
+                << " error=" << (index.error.empty() ? "parse_failed" : index.error) << '\n';
+      allOk = false;
+      continue;
+    }
+    DemoNetworkSummary summary;
+    summary.networkProtocol = header.networkProtocol;
+    DemoTickAuditCapture capture;
+    capture.enableMotionCensus(true);
+    summary.tickAuditCapture = &capture;
+    if (!scanKnownDemoMessages(demoPath, index, summary)) {
+      std::cout << "player-audit-review: demo=" << demoPath.filename().string()
+                << " scanError=scan_failed\n";
+      allOk = false;
+      continue;
+    }
+    const DemoTickAuditReport audit = auditDemoTicks(header, index, &capture);
+    MotionDetectReport report = detectMotionAnomalies(
+        capture.packetRows(), capture.motionCensus(), {}, &summary);
+    addPlayerAuditFindings(report, audit, capture.motionCensus(), summary);
+    filterMotionReview(report);
+    std::size_t high = 0, med = 0, low = 0;
+    for (const auto& a : report.anomalies) {
+      if (a.severity == AnomalySeverity::High) ++high;
+      else if (a.severity == AnomalySeverity::Medium) ++med;
+      else ++low;
+    }
+    totalHigh += high;
+    ++demos;
+    std::cout << "player-audit-review: demo=" << demoPath.filename().string()
+              << " high=" << high << " medium=" << med << " low=" << low
+              << " teleports=" << report.teleports << " sharpTurns=" << report.sharpTurns
+              << " wlRespawn=" << report.whitelistedRespawns
+              << " wlTp=" << report.whitelistedTeleports
+              << " wlRound=" << report.whitelistedRoundSwitches
+              << " wlPvs=" << report.whitelistedPvsOrGaps
+              << " wlBlast=" << report.whitelistedBlastJumps
+              << " wlView=" << report.whitelistedViewSwitches << '\n';
+  }
+  const bool pass = allOk && demos > 0 && totalHigh == 0;
+  std::cout << "PLAYER-AUDIT-REVIEW-CORPUS=" << (pass ? "PASS" : "FAIL")
+            << " demos=" << demos << " high=" << totalHigh << '\n';
   return pass ? 0 : 1;
 }
 
@@ -796,6 +1086,127 @@ const wchar_t* snapshotStatusText(tf2::native::EntitySnapshotQueryStatus value) 
   return L"unknown";
 }
 
+int runAccuracyStatsSelfTest() {
+  int passed = 0;
+  int failed = 0;
+  const auto check = [&](bool cond, const char* name) {
+    if (cond) {
+      ++passed;
+      std::cout << "accuracy_selftest check=" << name << " status=PASS\n";
+    } else {
+      ++failed;
+      std::cout << "accuracy_selftest check=" << name << " status=FAIL\n";
+    }
+  };
+
+  // T10.1: Whitelist vs non-aim excluded weapons
+  check(tf2::native::classifyWeaponAim("CTFScatterGun", 16, -1).aimTracked, "scattergun_tracked");
+  check(tf2::native::classifyWeaponAim("CTFSniperRifle", 17, -1).tracksHeadshots, "sniper_tracks_hs");
+  check(tf2::native::classifyWeaponAim("CTFCrossbow", 73, -1).countsAllyHeals, "crossbow_ally_heals");
+  check(!tf2::native::classifyWeaponAim("CTFFlameThrower", 25, -1).aimTracked, "flamethrower_excluded");
+  check(!tf2::native::classifyWeaponAim("CWeaponMedigun", 50, -1).aimTracked, "medigun_excluded");
+  check(!tf2::native::classifyWeaponAim("CTFPipebombLauncher", 24, -1).aimTracked, "sticky_excluded");
+  check(!tf2::native::classifyWeaponAim("CTFMinigun", 18, -1).aimTracked, "minigun_excluded");
+  check(!tf2::native::classifyWeaponAim("CTFBat", 1, -1).aimTracked, "melee_excluded");
+  check(!tf2::native::classifyWeaponAim("obj_sentrygun", 54, -1).aimTracked, "sentry_excluded");
+  check(!tf2::native::classifyWeaponAim("tf_weapon_builder", 49, -1).aimTracked, "sapper_excluded");
+  check(!tf2::native::classifyWeaponAim("jar", 60, -1).aimTracked, "jarate_excluded");
+
+  // T10.2: round_active gating (0 shots during Setup and Humiliation), multi-pellet cap, self-damage, deduplication
+  tf2::native::DemoNetworkSummary demo;
+  demo.serverInfoHltv = true;
+  demo.userInfos.push_back({0, 1, 101, "ScoutPlayer", "", "", 0, "", false, false, false});
+  demo.userInfos.push_back({1, 2, 102, "SoldierPlayer", "", "", 0, "", false, false, false});
+  demo.userInfos.push_back({2, 3, 103, "MedicPlayer", "", "", 0, "", false, false, false});
+  demo.gameEvents = {
+    {10, 0, "teamplay_round_start", {}},
+    {12, 0, "player_spawn", {{"userid", "101"}, {"class", "1"}, {"team", "2"}}},
+    {12, 0, "player_spawn", {{"userid", "102"}, {"class", "3"}, {"team", "3"}}},
+    {12, 0, "player_spawn", {{"userid", "103"}, {"class", "5"}, {"team", "3"}}},
+    // Setup time hurt (must not count as hit)
+    {20, 0, "player_hurt", {{"userid", "102"}, {"attacker", "101"}, {"damageamount", "30"}, {"weapon", "scattergun"}, {"weaponid", "16"}}},
+    {50, 0, "teamplay_round_active", {}},
+    // Active round: multi-pellet Scattergun hit + self-damage
+    {100, 0, "player_hurt", {{"userid", "102"}, {"attacker", "101"}, {"damageamount", "15"}, {"weapon", "scattergun"}, {"weaponid", "16"}}},
+    {100, 0, "player_hurt", {{"userid", "102"}, {"attacker", "101"}, {"damageamount", "15"}, {"weapon", "scattergun"}, {"weaponid", "16"}}},
+    {101, 0, "player_hurt", {{"userid", "103"}, {"attacker", "101"}, {"damageamount", "15"}, {"weapon", "scattergun"}, {"weaponid", "16"}}},
+    {105, 0, "player_hurt", {{"userid", "101"}, {"attacker", "101"}, {"damageamount", "20"}, {"weapon", "scattergun"}, {"weaponid", "16"}}},
+    // Active round: Rocket splash hitting 2 enemies from 1 projectile
+    {130, 0, "player_hurt", {{"userid", "101"}, {"attacker", "102"}, {"damageamount", "90"}, {"weapon", "tf_projectile_rocket"}, {"weaponid", "22"}}},
+    {130, 0, "player_hurt", {{"userid", "103"}, {"attacker", "102"}, {"damageamount", "60"}, {"weapon", "tf_projectile_rocket"}, {"weaponid", "22"}}},
+    // Active round: Crossbow ally heal
+    {160, 0, "player_healed", {{"healer", "103"}, {"patient", "102"}, {"amount", "75"}}},
+    // Non-aim weapon damage
+    {170, 0, "player_hurt", {{"userid", "101"}, {"attacker", "103"}, {"damageamount", "20"}, {"weapon", "bonesaw"}, {"weaponid", "11"}}},
+    {200, 0, "teamplay_round_win", {{"team", "2"}}},
+    // Humiliation shot/hit (must be excluded)
+    {220, 0, "player_hurt", {{"userid", "102"}, {"attacker", "101"}, {"damageamount", "60"}, {"weapon", "scattergun"}, {"weaponid", "16"}}},
+  };
+  demo.weaponFireEvents = {
+    {20, 0, 1, 0, 16, -1, "CTFScatterGun", 0},   // Setup: excluded
+    {100, 0, 1, 0, 16, -1, "CTFScatterGun", 0},  // Active: coalesces with clip1 below
+    {100, 0, 1, 0, 16, -1, "CTFScatterGun", 1},
+    {120, 130, 2, 50, 22, -1, "CTFProjectile_Rocket", 3},  // Active: 1 rocket
+    {120, 0, 2, 0, -1, -1, "CTFRocketLauncher", 0},        // Coalesces with rocket spawn
+    {155, 160, 3, 51, 73, -1, "CTFProjectile_HealingBolt", 3}, // Active: crossbow
+    {170, 0, 3, 0, 11, -1, "CTFBonesaw", 0},     // Non-aim: excluded
+    {220, 0, 1, 0, 16, -1, "CTFScatterGun", 0},  // Humiliation: excluded
+  };
+  const auto stats = tf2::native::buildDemoMatchStats(demo);
+  bool foundScout = false;
+  bool foundSoldier = false;
+  bool foundMedic = false;
+  for (const auto& p : stats.players) {
+    if (p.userId == 101) {
+      foundScout = true;
+      check(p.shots == 1 && p.hits == 1, "scout_setup_humiliation_excluded_and_pellet_cap");
+    } else if (p.userId == 102) {
+      foundSoldier = true;
+      check(p.shots == 1 && p.hits == 1, "soldier_splash_cap_and_signal_dedup");
+    } else if (p.userId == 103) {
+      foundMedic = true;
+      check(p.shots == 1 && p.hits == 1, "medic_crossbow_heal_hit_and_melee_excluded");
+    }
+    for (const auto& cls : p.classes) {
+      for (const auto& w : cls.weapons) {
+        if (w.aimTracked && w.shots > 0) {
+          check(w.hits <= w.shots, "acc_bounds_0_to_100");
+        }
+        if (w.name == "bonesaw" || w.name == "CTFBonesaw") {
+          check(!w.aimTracked, "non_aim_weapon_marked_false");
+        }
+      }
+    }
+  }
+  check(foundScout && foundSoldier && foundMedic, "all_players_present");
+
+  // High-accuracy anomaly + POV annotation check
+  tf2::native::DemoNetworkSummary povDemo;
+  povDemo.serverInfoHltv = false;
+  povDemo.lastViewEntity = 1;
+  povDemo.userInfos.push_back({0, 1, 201, "PovSniper", "", "", 0, "", false, false, false});
+  povDemo.userInfos.push_back({1, 2, 202, "OtherScout", "", "", 0, "", false, false, false});
+  for (int i = 0; i < 15; ++i) {
+    const std::int32_t t = 100 + i * 20;
+    povDemo.weaponFireEvents.push_back({t, 0, 1, 0, 17, -1, "CTFSniperRifle", 0});
+    if (i < 12) {
+      povDemo.gameEvents.push_back({t, 0, "player_hurt", {{"userid", "202"}, {"attacker", "201"}, {"damageamount", "150"}, {"weapon", "sniperrifle"}, {"weaponid", "17"}}});
+    }
+  }
+  const auto povStats = tf2::native::buildDemoMatchStats(povDemo);
+  bool sniperAnomaly = false;
+  bool otherPovTag = false;
+  for (const auto& p : povStats.players) {
+    if (p.userId == 201) sniperAnomaly = p.hasHighAccuracyAnomaly && !p.povInViewOnly;
+    if (p.userId == 202) otherPovTag = p.povInViewOnly;
+  }
+  check(sniperAnomaly, "sniper_high_acc_anomaly_flagged");
+  check(otherPovTag, "pov_non_recorder_marked_in_view_only");
+
+  std::wcerr << L"accuracy_selftest checks=" << passed << L" failed=" << failed << L"\n";
+  return failed == 0 ? 0 : 1;
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -885,6 +1296,12 @@ int wmain(int argc, wchar_t** argv) {
   }
   if (std::wstring(argv[1]) == L"--player-audit-review-selftest") {
     return runPlayerAuditReviewSelfTest();
+  }
+  if (std::wstring(argv[1]) == L"--player-audit-review" && argc >= 3) {
+    return runPlayerAuditReviewCorpus(argc, argv);
+  }
+  if (argc == 2 && std::wstring(argv[1]) == L"--accuracy-stats") {
+    return runAccuracyStatsSelfTest();
   }
   // task-41: the five attribution fixtures the card requires, run against the
   // real table builder, plus the bone-merge self-test. Both print one line per
@@ -1271,6 +1688,11 @@ int wmain(int argc, wchar_t** argv) {
   // like the other modes.
   bool matchTimeline = false;
   bool matchTimelineKills = false;
+  bool accuracyStats = false;
+  if (scan && firstPath < argc && std::wstring(argv[firstPath]) == L"--accuracy-stats") {
+    accuracyStats = true;
+    ++firstPath;
+  }
   if (scan && firstPath < argc && std::wstring(argv[firstPath]) == L"--match-timeline") {
     matchTimeline = true;
     ++firstPath;
@@ -1675,6 +2097,46 @@ int wmain(int argc, wchar_t** argv) {
           tickAuditText += mtLine;
           tickAuditText += '\n';
         }
+      }
+      if (accuracyStats) {
+        const auto stats = tf2::native::buildDemoMatchStats(summary);
+        std::size_t aimWeapons = 0;
+        std::size_t nonAimWeapons = 0;
+        bool boundsOk = true;
+        for (const auto& p : stats.players) {
+          for (std::size_t cls = 0; cls < p.classes.size(); ++cls) {
+            for (const auto& w : p.classes[cls].weapons) {
+              if (w.aimTracked) {
+                ++aimWeapons;
+                if (w.hits > w.shots) boundsOk = false;
+              } else {
+                ++nonAimWeapons;
+                const auto rule = tf2::native::classifyWeaponAim(w.name, w.weaponId, -1);
+                if (rule.aimTracked) boundsOk = false;
+              }
+              if (w.aimTracked && w.shots > 0) {
+                const double pct = 100.0 * static_cast<double>(w.hits) / static_cast<double>(w.shots);
+                std::ostringstream line;
+                line << "accuracy-weapon player=" << p.userId << " class=" << cls
+                     << " weapon=" << w.name << " shots=" << w.shots << " hits=" << w.hits
+                     << " acc=" << static_cast<int>(std::llround(pct))
+                     << " povOnly=" << (p.povInViewOnly ? 1 : 0)
+                     << " anomaly=" << (w.highAccuracyAnomaly ? 1 : 0);
+                tickAuditText += line.str();
+                tickAuditText += '\n';
+              }
+            }
+          }
+        }
+        std::ostringstream verdict;
+        verdict << "accuracy_stats status=" << (boundsOk ? "PASS" : "FAIL")
+                << " stv=" << (stats.isStvDemo ? 1 : 0)
+                << " players=" << stats.players.size()
+                << " aim_weapons=" << aimWeapons
+                << " non_aim_weapons=" << nonAimWeapons;
+        tickAuditText += verdict.str();
+        tickAuditText += '\n';
+        if (!boundsOk) return 1;
       }
       if (timelineHud) {
         std::vector<tf2::native::TimelineHudAnomaly> timelineAnomalies;
@@ -3023,7 +3485,7 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 const auto found = state.properties.find(name);
                 if (found == state.properties.end()) continue;
-                std::string text = found->second.stringValue;
+                std::string text = found->second.stringValue();
                 for (char& character : text) {
                   if (character == '\t' || character == '\n' || character == '\r') character = ' ';
                 }

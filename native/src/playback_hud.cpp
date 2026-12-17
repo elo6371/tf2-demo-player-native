@@ -54,8 +54,8 @@ PlaybackHudState readPlaybackHud(const std::vector<EntityState>& states, std::in
       std::int32_t ammoType = -1;
       if (readIntProperty(weapon, "m_iPrimaryAmmoType", ammoType) && ammoType > 0 && ammoType < 256) {
         const auto* ammo = findNamed(state, "m_iAmmo");
-        if (ammo && static_cast<std::size_t>(ammoType) < ammo->arrayElements.size()) {
-          const auto& count = ammo->arrayElements[static_cast<std::size_t>(ammoType)];
+        if (ammo && static_cast<std::size_t>(ammoType) < ammo->arrayElements().size()) {
+          const auto& count = ammo->arrayElements()[static_cast<std::size_t>(ammoType)];
           if (count.type == SendPropType::Int && count.intValue >= 0 && count.intValue <= INT32_MAX) {
             hud.reserveAmmoKnown = true;
             hud.reserveAmmo = static_cast<std::int32_t>(count.intValue);

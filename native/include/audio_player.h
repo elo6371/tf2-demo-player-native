@@ -213,6 +213,7 @@ class AudioEventScheduler final {
 public:
   using Resolver = std::function<bool(const std::string&, WavPcmData&)>;
   using PlaybackSink = std::function<bool(const WavPcmData&, float, float)>;
+  using EntityOriginResolver = std::function<bool(std::int32_t, float[3])>;
   // A sink result that can say "deliberately not played" as itself. The bool
   // sink above cannot: `false` there means "failed", and a test mode whose
   // refusals were counted as failures would make the quiet-mode readings
@@ -236,6 +237,7 @@ public:
   void setResolver(Resolver resolver) { resolver_ = std::move(resolver); }
   void setPlaybackSink(PlaybackSink sink) { playbackSink_ = std::move(sink); outcomeSink_ = nullptr; }
   void setOutcomeSink(OutcomeSink sink) { outcomeSink_ = std::move(sink); playbackSink_ = nullptr; }
+  void setEntityOriginResolver(EntityOriginResolver resolver) { entityOriginResolver_ = std::move(resolver); }
   void setContentObserver(ContentObserver observer) { contentObserver_ = std::move(observer); }
   void setDeviceId(UINT deviceId) { for (auto& player : players_) player.setDeviceId(deviceId); }
   void reset(std::int32_t tick = 0);
@@ -294,6 +296,7 @@ private:
   Resolver resolver_;
   PlaybackSink playbackSink_;
   OutcomeSink outcomeSink_;
+  EntityOriginResolver entityOriginResolver_;
   ContentObserver contentObserver_;
   std::int32_t lastTick_ = -1;
   bool initialized_ = false;

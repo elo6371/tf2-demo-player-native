@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -90,11 +91,14 @@ WearableBoneMerge buildWearableBoneMatrices(
   // name-matching site in this codebase applies (a duplicate bone name is an
   // asset defect, and taking the last would silently pick a different one
   // depending on iteration order).
-  std::unordered_map<std::string, std::size_t> ownerIndexByName;
-  ownerIndexByName.reserve(ownerBoneNames.size() * 2);
+  thread_local std::unordered_map<std::string_view, std::size_t> ownerIndexByName;
+  ownerIndexByName.clear();
+  if (ownerIndexByName.bucket_count() < ownerBoneNames.size() * 2) {
+    ownerIndexByName.reserve(ownerBoneNames.size() * 2);
+  }
   for (std::size_t i = 0; i < ownerBoneNames.size(); ++i) {
     if (ownerBoneNames[i].empty()) continue;
-    ownerIndexByName.emplace(ownerBoneNames[i], i);
+    ownerIndexByName.emplace(std::string_view(ownerBoneNames[i]), i);
   }
 
   merge.matrices.assign(wearableBones.size(), kIdentityColumnMajor);
@@ -112,7 +116,7 @@ WearableBoneMerge buildWearableBoneMatrices(
     }
     const auto& ownInverseBind = bone.poseToBone;
     const auto found = bone.name.empty() ? ownerIndexByName.end()
-                                         : ownerIndexByName.find(bone.name);
+                                         : ownerIndexByName.find(std::string_view(bone.name));
     if (found == ownerIndexByName.end()) {
       const auto parent = static_cast<std::size_t>(bone.parent);
       if (parent < i && followsOwner[parent]) {

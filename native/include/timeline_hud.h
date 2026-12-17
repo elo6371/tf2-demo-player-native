@@ -88,6 +88,8 @@ struct TimelineHudAnomaly {
   // detector did not attribute this one to a player", which is every stall.
   std::int32_t entity = -1;
   double metric = 0.0;
+  int severity = 2;  // 0=Low(Yellow), 1=Medium(Orange), 2=High(Red)
+  std::string summary;
 };
 
 // Where one anomaly landed on the axis: a block's width is its duration in ticks

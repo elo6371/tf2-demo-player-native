@@ -239,6 +239,14 @@ struct UiMotionAnomaly {
   std::int32_t durationTicks = 0;
   std::int32_t entity = -1;
   double metric = 0.0;
+  int severity = 0;  // 0=Low, 1=Medium, 2=High
+  int confidence = 0;
+  std::uint32_t userId = 0;
+  std::uint32_t associatedKills = 0;
+  double peakAngularVel = 0.0;
+  double minAngularError = 0.0;
+  double snapBackResidual = 0.0;
+  std::string contextTag;
 };
 
 struct UiMotionAnalysis {
@@ -270,20 +278,69 @@ constexpr std::int32_t kResultTickRate = 66;
 
 struct UiResultRow {
   int index = 0;                    // 0-based position in the list; the click payload
-  int kind = 0;                     // 0 stall, 1 teleport, 2 sharpTurn
+  int kind = 0;                     // Matches MotionAnomalyKind (0..9)
   std::int32_t startTick = 0;
   std::int32_t endTick = 0;
   std::int32_t durationTicks = 0;
   std::int32_t entity = -1;
   double metric = 0.0;
+  int severity = 0;                 // 0=Low, 1=Medium, 2=High
+  int confidence = 0;               // 0..100
+  std::string contextTag;
   std::int32_t seekTick = 0;        // where a click lands (never negative)
   bool switchesPlayer = false;      // teleport or sharp turn: follow that entity
 };
+
+// T9.4: Review Mode 2-second lead (132 ticks at 66Hz) and verdict/export workflow.
+constexpr std::int32_t kReviewLeadTicks = 132;
+
+enum class ReviewVerdict { Unreviewed = 0, Dismiss = 1, Confirm = 2, Unsure = 3 };
+const char* reviewVerdictName(ReviewVerdict verdict);
+
+struct AnomalyReviewItem {
+  UiMotionAnomaly anomaly;
+  std::string playerName;
+  std::string steamId;
+  ReviewVerdict verdict = ReviewVerdict::Unreviewed;
+  std::string note;
+};
+
+struct AnomalyReviewSession {
+  std::string demoName;
+  bool autoSlowMo = true;
+  bool overlayEnabled = true;
+  bool hideLowByDefault = true;
+  std::vector<AnomalyReviewItem> items;
+
+  bool setVerdict(std::size_t index, ReviewVerdict verdict, const std::string& note = {});
+  std::string exportMarkdown() const;
+  std::string exportJson() const;
+};
+
+struct ReviewOverlaySample {
+  std::int32_t tickOffset = 0;  // -15 .. +15
+  float angularVelNorm = 0.0f;  // 0.0 .. 1.0
+  float angularErrNorm = 0.0f;  // 0.0 .. 1.0
+};
+
+struct ReviewOverlayState {
+  bool active = false;
+  bool hasSilentSnapIndicator = false;
+  float snapStartYaw = 0.0f;
+  float snapEndYaw = 0.0f;
+  std::vector<ReviewOverlaySample> waveform;
+};
+
+ReviewOverlayState buildReviewOverlayState(const UiMotionAnomaly& anomaly,
+    std::int32_t currentTick, const std::vector<float>& angularVels = {},
+    const std::vector<float>& angularErrs = {});
 
 const char* uiMotionAnomalyKindName(int kind);
 // startTick - kResultSeekLeadTicks, clamped at zero: a row that starts before tick
 // 200 lands on tick 0 rather than on a negative tick the transport would refuse.
 std::int32_t analysisResultSeekTick(std::int32_t startTick);
+// T9.4: startTick - kReviewLeadTicks (132 ticks = 2s), clamped at zero.
+std::int32_t analysisReviewSeekTick(std::int32_t startTick);
 // One list, sorted by start tick: a hint that happens before an anomaly is listed
 // before it, because the screen draws a timeline and not two lists. Index is assigned
 // after the sort, so a click's payload is the row's visible position.

@@ -466,12 +466,13 @@ void testExactArchivedPlayback() {
     mixed.intValue = -4294967296LL;
     mixed.x = -0.0f;
     mixed.y = 1.25f;
-    mixed.stringValue.assign("a\0b", 3);
-    mixed.arrayElements.resize(2);
-    mixed.arrayElements[0].type = SendPropType::VectorXY;
-    mixed.arrayElements[0].z = 4.5f;
-    mixed.arrayElements[1].type = SendPropType::String;
-    mixed.arrayElements[1].stringValue = "nested";
+    mixed.mutableStringValue().assign("a\0b", 3);
+    auto& mixedArr = mixed.mutableArrayElements();
+    mixedArr.resize(2);
+    mixedArr[0].type = SendPropType::VectorXY;
+    mixedArr[0].z = 4.5f;
+    mixedArr[1].type = SendPropType::String;
+    mixedArr[1].mutableStringValue() = "nested";
     summary.entityStates.resize(2);
     summary.entityStates[1].classId = 2;
     summary.entityStates[0] = state;
@@ -526,10 +527,10 @@ void testExactArchivedPlayback() {
     check(mixed && mixed->type == SendPropType::Array
         && mixed->lastWriteTick == (tick / 10) * 10
         && mixed->intValue == -4294967296LL && std::signbit(mixed->x) && mixed->y == 1.25f
-        && mixed->z == 0.0f && mixed->stringValue == std::string("a\0b", 3)
-        && mixed->arrayElements.size() == 2
-        && mixed->arrayElements[0].type == SendPropType::VectorXY && mixed->arrayElements[0].z == 4.5f
-        && mixed->arrayElements[1].stringValue == "nested", "archive preserves mixed property payload");
+        && mixed->z == 0.0f && mixed->stringValue() == std::string("a\0b", 3)
+        && mixed->arrayElements().size() == 2
+        && mixed->arrayElements()[0].type == SendPropType::VectorXY && mixed->arrayElements()[0].z == 4.5f
+        && mixed->arrayElements()[1].stringValue() == "nested", "archive preserves mixed property payload");
     const int initial[] = {150, 6, 32, 21, 3, 1, 9};
     const int changed[] = {84, 3, 30, 21, 4, 1, 9};
     const int switched[] = {61, 1, 25, 22, -1, 0, 1};

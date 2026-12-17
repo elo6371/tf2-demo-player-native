@@ -80,14 +80,17 @@ bool preferCandidate(const std::string& name, std::int32_t lastWriteTick,
 
 const EntityPropertyValue* findProperty(const EntityState& state, const char* suffix,
                                         std::string* bestNameOut) {
-  // EntityState::properties is an unordered_map, so "first match wins" is not a
-  // rule -- it is whichever bucket the hash landed in. Rank the candidates
-  // instead, so the same state always yields the same property. This matters for
-  // every suffix a player carries twice (m_vecOrigin, m_angEyeAngles[i], ...).
+  const std::size_t length = std::strlen(suffix);
+  const char lastChar = length > 0 ? suffix[length - 1] : '\0';
+  g_resolverStats.propertyComparisons += state.properties.size();
   const EntityPropertyValue* best = nullptr;
   const std::string* bestName = nullptr;
   for (const auto& [name, value] : state.properties) {
-    if (!suffixMatch(name, suffix)) continue;
+    const std::size_t nsz = name.size();
+    if (nsz < length) continue;
+    if (length > 0 && name[nsz - 1] != lastChar) continue;
+    if (nsz > length && name[nsz - length - 1] != '.') continue;
+    if (length > 0 && std::memcmp(name.data() + (nsz - length), suffix, length) != 0) continue;
     if (!best || preferCandidate(name, value.lastWriteTick, *bestName, best->lastWriteTick)) {
       best = &value;
       bestName = &name;
@@ -106,17 +109,23 @@ const EntityPropertyValue* findProperty(const EntityState& state, const char* su
 // to write exactly the slot extractTransform reads.
 const EntityPropertyValue* findVectorProperty(const EntityState& state, const char* base,
                                               std::string* bestNameOut) {
+  const std::size_t length = std::strlen(base);
+  const char lastChar = length > 0 ? base[length - 1] : '\0';
   const EntityPropertyValue* best = nullptr;
-  std::string bestName;
+  const std::string* bestName = nullptr;
   for (const auto& [name, value] : state.properties) {
-    if (!suffixMatch(name, base)) continue;
     if (value.type != SendPropType::Vector && value.type != SendPropType::VectorXY) continue;
-    if (!best || preferCandidate(name, value.lastWriteTick, bestName, best->lastWriteTick)) {
+    const std::size_t nsz = name.size();
+    if (nsz < length) continue;
+    if (length > 0 && name[nsz - 1] != lastChar) continue;
+    if (nsz > length && name[nsz - length - 1] != '.') continue;
+    if (length > 0 && std::memcmp(name.data() + (nsz - length), base, length) != 0) continue;
+    if (!best || preferCandidate(name, value.lastWriteTick, *bestName, best->lastWriteTick)) {
       best = &value;
-      bestName = name;
+      bestName = &name;
     }
   }
-  if (best != nullptr && bestNameOut != nullptr) *bestNameOut = bestName;
+  if (bestName != nullptr && bestNameOut != nullptr) *bestNameOut = *bestName;
   return best;
 }
 
@@ -161,10 +170,21 @@ bool isPlayerClassName(const std::string& className) {
 }
 
 bool isViewModelPath(const std::string& path) {
-  const auto slash = path.find_last_of("/\\");
-  const auto file = slash == std::string::npos ? path : path.substr(slash + 1);
-  return file.size() > 6 && file.rfind("v_", 0) == 0 && file.size() >= 4
-    && file.compare(file.size() - 4, 4, ".mdl") == 0;
+  std::string lower = path;
+  for (char& ch : lower) {
+    if (ch == '\\') ch = '/';
+    else if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+  }
+  if (lower.find("/v_models/") != std::string::npos) return true;
+  const auto slash = lower.find_last_of('/');
+  const auto file = slash == std::string::npos ? lower : lower.substr(slash + 1);
+  if (file.size() < 6 || file.compare(file.size() - 4, 4, ".mdl") != 0) return false;
+  if (file.rfind("v_", 0) == 0) return true;
+  if (file.rfind("c_", 0) == 0 && file.size() >= 9
+      && file.compare(file.size() - 9, 9, "_arms.mdl") == 0) {
+    return true;
+  }
+  return false;
 }
 
 // Source's CBaseHandle layout (source-sdk-2013, public/basehandle.h):
@@ -285,18 +305,24 @@ const ResolverStats& lastResolverStats() { return g_resolverStats; }
 void resetResolverStats() { g_resolverStats = ResolverStats{}; }
 
 std::vector<PropertyCandidate> rankPropertyCandidates(const EntityState& state, const char* suffix) {
-  // Same matcher and same ranking the selection rule uses, so what a diagnostic
-  // prints is what the rule would do -- not a second opinion that can drift from
-  // it. `properties` is an unordered_map, so the order has to be imposed here.
+  const std::size_t length = std::strlen(suffix);
+  const char lastChar = length > 0 ? suffix[length - 1] : '\0';
+  g_resolverStats.propertyComparisons += state.properties.size();
   std::vector<PropertyCandidate> candidates;
   for (const auto& [name, value] : state.properties) {
-    if (!suffixMatch(name, suffix)) continue;
+    const std::size_t nsz = name.size();
+    if (nsz < length) continue;
+    if (length > 0 && name[nsz - 1] != lastChar) continue;
+    if (nsz > length && name[nsz - length - 1] != '.') continue;
+    if (length > 0 && std::memcmp(name.data() + (nsz - length), suffix, length) != 0) continue;
     candidates.push_back(PropertyCandidate{name, value.lastWriteTick});
   }
-  std::sort(candidates.begin(), candidates.end(),
-            [](const PropertyCandidate& left, const PropertyCandidate& right) {
-              return preferCandidate(left.name, left.lastWriteTick, right.name, right.lastWriteTick);
-            });
+  if (candidates.size() > 1u) {
+    std::sort(candidates.begin(), candidates.end(),
+              [](const PropertyCandidate& left, const PropertyCandidate& right) {
+                return preferCandidate(left.name, left.lastWriteTick, right.name, right.lastWriteTick);
+              });
+  }
   return candidates;
 }
 
@@ -353,6 +379,7 @@ EntityPackedFields EntityFieldCache::pack(const EntityState& state,
   Ranked originVector, originZ, eyeAngles, eyePitch, eyeYaw, rotation, team, skin, playerClass;
   Ranked rotationAxes[3];
   Ranked viewOffsetZ;
+  Ranked effects, renderMode, oldMoveParent, moveParent, activeWeapon;
 
   const auto asInt32 = [](const EntityPropertyValue& value) {
     return value.type == SendPropType::Float
@@ -380,6 +407,8 @@ EntityPackedFields EntityFieldCache::pack(const EntityState& state,
           rotation.consider(name, value);
         } else if (suffixEndsWith(name, "m_nSkin", 7)) {
           skin.consider(name, value);
+        } else if (suffixEndsWith(name, "m_hActiveWeapon", 15)) {
+          activeWeapon.consider(name, value);
         }
         break;
       case ']':
@@ -408,6 +437,8 @@ EntityPackedFields EntityFieldCache::pack(const EntityState& state,
         } else if (suffixEndsWith(name, "m_fFlags", 8)) {
           out.hasFlags = true;
           out.flags = asInt32(value);
+        } else if (suffixEndsWith(name, "m_fEffects", 10)) {
+          effects.consider(name, value);
         }
         break;
       case 'e':
@@ -430,6 +461,15 @@ EntityPackedFields EntityFieldCache::pack(const EntityState& state,
         } else if (suffixEndsWith(name, "m_flPlaybackRate", 16)) {
           out.hasPlaybackRate = true;
           out.playbackRate = asFloat(value);
+        } else if (suffixEndsWith(name, "m_nRenderMode", 13)) {
+          renderMode.consider(name, value);
+        }
+        break;
+      case 't':
+        if (suffixEndsWith(name, "moveparent", 10)) {
+          oldMoveParent.consider(name, value);
+        } else if (suffixEndsWith(name, "m_hMoveParent", 13)) {
+          moveParent.consider(name, value);
         }
         break;
       case 'm':
@@ -510,6 +550,25 @@ EntityPackedFields EntityFieldCache::pack(const EntityState& state,
   if (playerClass.value != nullptr) {
     out.hasClass = true;
     out.playerClass = packedProperty(*playerClass.value);
+  }
+  if (effects.value != nullptr) {
+    out.hasEffects = true;
+    out.effects = asInt64(*effects.value);
+  }
+  if (renderMode.value != nullptr) {
+    out.hasRenderMode = true;
+    out.renderMode = asInt64(*renderMode.value);
+  }
+  if (oldMoveParent.value != nullptr) {
+    out.hasMoveParent = true;
+    out.moveParent = asInt64(*oldMoveParent.value);
+  } else if (moveParent.value != nullptr) {
+    out.hasMoveParent = true;
+    out.moveParent = asInt64(*moveParent.value);
+  }
+  if (activeWeapon.value != nullptr) {
+    out.hasActiveWeapon = true;
+    out.activeWeapon = asInt64(*activeWeapon.value);
   }
   return out;
 }
@@ -626,82 +685,134 @@ ModelInstanceTransform EntityModelResolver::extractTransform(const EntityState& 
 void applyInterpolatedPose(EntityState& state, const float origin[3], bool hasOrigin,
                            const float angles[3], bool hasAngles,
                            std::vector<EntityPoseEdit>* edits) {
+  const bool wantOrigin = hasOrigin && origin != nullptr;
+  const bool wantAngles = hasAngles && angles != nullptr;
+  if (!wantOrigin && !wantAngles) return;
+
   const auto save = [edits](EntityPropertyValue& slot) {
     if (edits) edits->push_back({&slot, slot.intValue, slot.x, slot.y, slot.z});
   };
-  const auto writeScalar = [&](const std::string& name, SendPropType type, float value) {
-    auto& slot = state.properties.find(name)->second;
+  const auto writeScalarSlot = [&](EntityPropertyValue& slot, float value) {
     save(slot);
-    if (type == SendPropType::Int) {
+    if (slot.type == SendPropType::Int) {
       slot.intValue = static_cast<std::int64_t>(std::lround(value));
     } else {
       slot.x = value;
     }
   };
-  const auto writeVector = [&](const std::string& name, SendPropType type,
-                               const float values[3]) {
-    auto& slot = state.properties.find(name)->second;
+  const auto writeVectorSlot = [&](EntityPropertyValue& slot, const float values[3]) {
     save(slot);
     slot.x = values[0];
     slot.y = values[1];
-    if (type == SendPropType::Vector) slot.z = values[2];
+    if (slot.type == SendPropType::Vector) slot.z = values[2];
   };
 
-  if (hasOrigin && origin != nullptr) {
-    std::string originName;
-    const EntityPropertyValue* originSlot =
-        findVectorProperty(state, "m_vecOrigin", &originName);
-    if (originSlot != nullptr) {
-      const SendPropType originType = originSlot->type;
-      writeVector(originName, originType, origin);
-      if (originType != SendPropType::Vector) {
-        std::string zName;
-        const EntityPropertyValue* zSlot =
-            findProperty(state, "m_vecOrigin[2]", &zName);
-        if (zSlot != nullptr) writeScalar(zName, zSlot->type, origin[2]);
+  struct Cand {
+    EntityPropertyValue* slot = nullptr;
+    const std::string* name = nullptr;
+    void consider(const std::string& propName, EntityPropertyValue& propVal) {
+      if (!slot || preferCandidate(propName, propVal.lastWriteTick, *name, slot->lastWriteTick)) {
+        slot = &propVal;
+        name = &propName;
       }
+    }
+  };
+
+  const auto matchSuffixLit = [](const std::string& name, const char* lit, std::size_t len) -> bool {
+    const std::size_t nsz = name.size();
+    if (nsz < len) return false;
+    if (nsz > len && name[nsz - len - 1] != '.') return false;
+    return std::memcmp(name.data() + (nsz - len), lit, len) == 0;
+  };
+
+  Cand originVec;
+  Cand originZ;
+  Cand eyeVec;
+  Cand eyePitch;
+  Cand eyeYaw;
+  Cand rotVec;
+  Cand rotAxis[3];
+
+  for (auto& [name, value] : state.properties) {
+    if (name.empty()) continue;
+    switch (name.back()) {
+      case 'n':
+        if (wantOrigin
+            && (value.type == SendPropType::Vector || value.type == SendPropType::VectorXY)
+            && matchSuffixLit(name, "m_vecOrigin", 11)) {
+          originVec.consider(name, value);
+        } else if (wantAngles && matchSuffixLit(name, "m_angRotation", 13)) {
+          rotVec.consider(name, value);
+        }
+        break;
+      case 's':
+        if (wantAngles && matchSuffixLit(name, "m_angEyeAngles", 14)) {
+          eyeVec.consider(name, value);
+        }
+        break;
+      case ']':
+        if (name.size() >= 14) {
+          const char digit = name[name.size() - 2];
+          if (digit == '2') {
+            if (wantOrigin && matchSuffixLit(name, "m_vecOrigin[2]", 14)) {
+              originZ.consider(name, value);
+            } else if (wantAngles && matchSuffixLit(name, "m_angRotation[2]", 16)) {
+              rotAxis[2].consider(name, value);
+            }
+          } else if (digit == '0') {
+            if (wantAngles) {
+              if (matchSuffixLit(name, "m_angEyeAngles[0]", 17)) {
+                eyePitch.consider(name, value);
+              } else if (matchSuffixLit(name, "m_angRotation[0]", 16)) {
+                rotAxis[0].consider(name, value);
+              }
+            }
+          } else if (digit == '1') {
+            if (wantAngles) {
+              if (matchSuffixLit(name, "m_angEyeAngles[1]", 17)) {
+                eyeYaw.consider(name, value);
+              } else if (matchSuffixLit(name, "m_angRotation[1]", 16)) {
+                rotAxis[1].consider(name, value);
+              }
+            }
+          }
+        }
+        break;
+      default:
+        break;
     }
   }
 
-  if (hasAngles && angles != nullptr) {
-    // The admission tests are extractTransform's own (type and finiteness of the
-    // slot being read), not the incoming float's: whichever family the reader
-    // chose is the family this must write, or the write lands in a slot the next
-    // extractTransform call will not read.
-    std::string eyeName;
-    const EntityPropertyValue* eyeSlot = findProperty(state, "m_angEyeAngles", &eyeName);
-    if (eyeSlot != nullptr
-        && (eyeSlot->type == SendPropType::Vector || eyeSlot->type == SendPropType::VectorXY)
-        && std::isfinite(eyeSlot->x) && std::isfinite(eyeSlot->y) && std::isfinite(eyeSlot->z)) {
-      writeVector(eyeName, eyeSlot->type, angles);
+  if (wantOrigin && originVec.slot != nullptr) {
+    const SendPropType originType = originVec.slot->type;
+    writeVectorSlot(*originVec.slot, origin);
+    if (originType != SendPropType::Vector && originZ.slot != nullptr) {
+      writeScalarSlot(*originZ.slot, origin[2]);
+    }
+  }
+
+  if (wantAngles) {
+    if (eyeVec.slot != nullptr
+        && (eyeVec.slot->type == SendPropType::Vector || eyeVec.slot->type == SendPropType::VectorXY)
+        && std::isfinite(eyeVec.slot->x) && std::isfinite(eyeVec.slot->y) && std::isfinite(eyeVec.slot->z)) {
+      writeVectorSlot(*eyeVec.slot, angles);
       return;
     }
-    std::string pitchName;
-    std::string yawName;
-    const EntityPropertyValue* pitch = findProperty(state, "m_angEyeAngles[0]", &pitchName);
-    const EntityPropertyValue* yaw = findProperty(state, "m_angEyeAngles[1]", &yawName);
-    if (pitch != nullptr && yaw != nullptr
-        && std::isfinite(pitch->x) && std::isfinite(yaw->x)) {
-      writeScalar(pitchName, pitch->type, angles[0]);
-      writeScalar(yawName, yaw->type, angles[1]);
+    if (eyePitch.slot != nullptr && eyeYaw.slot != nullptr
+        && std::isfinite(eyePitch.slot->x) && std::isfinite(eyeYaw.slot->x)) {
+      writeScalarSlot(*eyePitch.slot, angles[0]);
+      writeScalarSlot(*eyeYaw.slot, angles[1]);
       return;
     }
-    std::string rotationName;
-    const EntityPropertyValue* rotation = findProperty(state, "m_angRotation", &rotationName);
-    if (rotation != nullptr
-        && (rotation->type == SendPropType::Vector || rotation->type == SendPropType::VectorXY)
-        && std::isfinite(rotation->x) && std::isfinite(rotation->y) && std::isfinite(rotation->z)) {
-      writeVector(rotationName, rotation->type, angles);
+    if (rotVec.slot != nullptr
+        && (rotVec.slot->type == SendPropType::Vector || rotVec.slot->type == SendPropType::VectorXY)
+        && std::isfinite(rotVec.slot->x) && std::isfinite(rotVec.slot->y) && std::isfinite(rotVec.slot->z)) {
+      writeVectorSlot(*rotVec.slot, angles);
       return;
     }
-    const char* const kRotAxisNames[3] = {
-      "m_angRotation[0]", "m_angRotation[1]", "m_angRotation[2]"
-    };
     for (int axis = 0; axis < 3; ++axis) {
-      std::string axisName;
-      const EntityPropertyValue* axisSlot = findProperty(state, kRotAxisNames[axis], &axisName);
-      if (axisSlot != nullptr && std::isfinite(axisSlot->x)) {
-        writeScalar(axisName, axisSlot->type, angles[axis]);
+      if (rotAxis[axis].slot != nullptr && std::isfinite(rotAxis[axis].slot->x)) {
+        writeScalarSlot(*rotAxis[axis].slot, angles[axis]);
       }
     }
   }
@@ -1097,6 +1208,165 @@ ViewModelWeaponBodyLookup findViewModelWeaponBodyInput(
   return lookup;
 }
 
+const char* classFirstPersonArmsModelPath(std::int64_t tfClass) {
+  switch (tfClass) {
+    case 1: return "models/weapons/c_models/c_scout_arms.mdl";
+    case 2: return "models/weapons/c_models/c_sniper_arms.mdl";
+    case 3: return "models/weapons/c_models/c_soldier_arms.mdl";
+    case 4: return "models/weapons/c_models/c_demo_arms.mdl";
+    case 5: return "models/weapons/c_models/c_medic_arms.mdl";
+    case 6: return "models/weapons/c_models/c_heavy_arms.mdl";
+    case 7: return "models/weapons/c_models/c_pyro_arms.mdl";
+    case 8: return "models/weapons/c_models/c_spy_arms.mdl";
+    case 9: return "models/weapons/c_models/c_engineer_arms.mdl";
+    default: return nullptr;
+  }
+}
+
+ViewModelEntityLookup synthesizeViewModelForPlayer(
+    const std::vector<EntityState>& statesByIndex,
+    const std::vector<ServerClassSchema>& classSchemas,
+    std::uint32_t playerEntityIndex) {
+  ViewModelEntityLookup lookup;
+  lookup.viewEntityKnown = true;
+  lookup.viewEntity = playerEntityIndex;
+  if (playerEntityIndex == 0u || static_cast<std::size_t>(playerEntityIndex) >= statesByIndex.size()) {
+    lookup.reason = "observed player is outside the entity snapshot";
+    return lookup;
+  }
+  const auto& playerState = statesByIndex[static_cast<std::size_t>(playerEntityIndex)];
+  if (playerState.classId < 0) {
+    lookup.reason = "observed player is absent in this snapshot";
+    return lookup;
+  }
+  bool isPlayer = false;
+  for (const auto& schema : classSchemas) {
+    if (schema.id == static_cast<std::uint32_t>(playerState.classId)) {
+      isPlayer = (schema.name == "CTFPlayer");
+      break;
+    }
+  }
+  if (!isPlayer) {
+    lookup.reason = "observed entity is not a CTFPlayer";
+    return lookup;
+  }
+  bool hasLifeState = false;
+  const std::int64_t lifeState = readIntSlot(playerState, "m_lifeState", hasLifeState);
+  if (hasLifeState && lifeState != 0) {
+    lookup.reason = "observed player is not alive";
+    return lookup;
+  }
+  bool hasClass = false;
+  const std::int64_t tfClass = readIntSlot(playerState, "m_iClass", hasClass);
+  const char* armsPath = hasClass ? classFirstPersonArmsModelPath(tfClass) : nullptr;
+  if (armsPath == nullptr) {
+    lookup.reason = "observed player has no valid m_iClass for synthesized ViewModel";
+    return lookup;
+  }
+  lookup.input.entityPresent = true;
+  lookup.input.entityIndex = -1;
+  lookup.input.hasModelIndex = true;
+  lookup.input.modelIndex = 1;
+  lookup.input.entityModelPath = armsPath;
+  lookup.input.hasOwner = true;
+  lookup.input.ownerEntity = static_cast<int>(playerEntityIndex);
+  lookup.input.viewEntity = static_cast<int>(playerEntityIndex);
+  lookup.reason = "synthesized ViewModel from observed player m_iClass";
+  return lookup;
+}
+
+ViewModelWeaponBodyLookup findPlayerActiveWeaponBodyInput(
+    const std::vector<EntityState>& statesByIndex,
+    const std::vector<ServerClassSchema>& classSchemas,
+    int playerEntityIndex,
+    const std::string& armModelPath,
+    const std::unordered_map<std::uint16_t, std::string>& modelPrecache) {
+  ViewModelWeaponBodyLookup lookup;
+  if (playerEntityIndex < 0 || static_cast<std::size_t>(playerEntityIndex) >= statesByIndex.size()) {
+    lookup.refusal = ViewModelWeaponBodyRefusal::NoViewModelEntity;
+    lookup.reason = "no observed player entity for synthesized ViewModel weapon";
+    return lookup;
+  }
+  const auto& playerState = statesByIndex[static_cast<std::size_t>(playerEntityIndex)];
+  if (playerState.classId < 0) {
+    lookup.refusal = ViewModelWeaponBodyRefusal::ViewModelEntityAbsent;
+    lookup.reason = "observed player entity is absent in this snapshot";
+    return lookup;
+  }
+  bool hasWeapon = false;
+  std::int64_t weaponHandle = readIntSlot(playerState, "m_hActiveWeapon", hasWeapon);
+  if (!hasWeapon) weaponHandle = readIntSlot(playerState, "m_hWeapon", hasWeapon);
+  lookup.hasWeaponHandle = hasWeapon;
+  if (!hasWeapon) {
+    lookup.refusal = ViewModelWeaponBodyRefusal::NoWeaponSlot;
+    lookup.reason = "observed player carries no m_hActiveWeapon slot";
+    return lookup;
+  }
+  lookup.weaponHandle = weaponHandle;
+  const std::uint32_t handle = static_cast<std::uint32_t>(weaponHandle);
+  const std::uint32_t targetIndex = handle & kEntityHandleIndexMask;
+  if (handle == kInvalidEntityHandle || targetIndex == kInvalidEntityIndex) {
+    lookup.refusal = ViewModelWeaponBodyRefusal::EmptyWeaponHandle;
+    lookup.reason = "observed player's m_hActiveWeapon is empty";
+    return lookup;
+  }
+  const int weaponIndex = static_cast<int>(targetIndex);
+  lookup.weaponEntityIndex = weaponIndex;
+  if (static_cast<std::size_t>(weaponIndex) >= statesByIndex.size()) {
+    lookup.refusal = ViewModelWeaponBodyRefusal::WeaponPastSnapshot;
+    lookup.reason = "weapon entity " + std::to_string(weaponIndex) + " is past the snapshot";
+    return lookup;
+  }
+  const auto& weaponState = statesByIndex[static_cast<std::size_t>(weaponIndex)];
+  if (weaponState.classId < 0) {
+    lookup.refusal = ViewModelWeaponBodyRefusal::WeaponAbsent;
+    lookup.reason = "weapon entity " + std::to_string(weaponIndex) + " is not in this snapshot";
+    return lookup;
+  }
+  lookup.weaponEntityPresent = true;
+  lookup.weaponClassId = weaponState.classId;
+  for (const auto& schema : classSchemas) {
+    if (schema.id == static_cast<std::uint32_t>(weaponState.classId)) {
+      lookup.weaponClassName = schema.name;
+      break;
+    }
+  }
+  bool hasWorldModelIndex = false;
+  const std::int64_t worldModelIndex = readIntSlot(weaponState, "m_iWorldModelIndex", hasWorldModelIndex);
+  lookup.hasWorldModelIndex = hasWorldModelIndex;
+  if (!hasWorldModelIndex) {
+    lookup.refusal = ViewModelWeaponBodyRefusal::NoWorldModelSlot;
+    lookup.reason = "weapon entity " + std::to_string(weaponIndex) + " carries no m_iWorldModelIndex slot";
+    return lookup;
+  }
+  lookup.worldModelIndex = worldModelIndex;
+  if (worldModelIndex == 0) {
+    lookup.refusal = ViewModelWeaponBodyRefusal::WorldModelIndexZero;
+    lookup.reason = "the weapon's m_iWorldModelIndex is 0";
+    return lookup;
+  }
+  if (worldModelIndex < 1 || worldModelIndex > 0xffff) {
+    lookup.refusal = ViewModelWeaponBodyRefusal::WorldModelIndexOutOfRange;
+    lookup.reason = "the weapon's m_iWorldModelIndex is out of range";
+    return lookup;
+  }
+  const auto found = modelPrecache.find(static_cast<std::uint16_t>(worldModelIndex));
+  if (found == modelPrecache.end() || found->second.empty()) {
+    lookup.refusal = ViewModelWeaponBodyRefusal::WorldModelNotDeclared;
+    lookup.reason = "m_iWorldModelIndex " + std::to_string(worldModelIndex) + " is not declared in modelprecache";
+    return lookup;
+  }
+  if (!armModelPath.empty() && normalizeModelPath(found->second) == normalizeModelPath(armModelPath)) {
+    lookup.refusal = ViewModelWeaponBodyRefusal::WorldModelIsArms;
+    lookup.reason = "the weapon's world model resolves to the arms composite, not to a weapon body";
+    return lookup;
+  }
+  lookup.worldModelPath = found->second;
+  lookup.refusal = ViewModelWeaponBodyRefusal::None;
+  lookup.reason = "synthesized from observed player's active weapon m_iWorldModelIndex";
+  return lookup;
+}
+
 const char* playerWeaponRefusalName(PlayerWeaponRefusal refusal) {
   switch (refusal) {
     case PlayerWeaponRefusal::None: return "none";
@@ -1169,15 +1439,51 @@ PlayerWeaponLookup findPlayerWeaponInput(
   }
   lookup.weaponEntityPresent = true;
   lookup.weaponClassId = weaponState.classId;
-  for (const auto& schema : classSchemas) {
-    if (schema.id == static_cast<std::uint32_t>(weaponState.classId)) {
-      lookup.weaponClassName = schema.name;
-      break;
+  if (weaponState.classId >= 0
+      && static_cast<std::size_t>(weaponState.classId) < classSchemas.size()
+      && classSchemas[static_cast<std::size_t>(weaponState.classId)].id == static_cast<std::uint32_t>(weaponState.classId)) {
+    lookup.weaponClassName = classSchemas[static_cast<std::size_t>(weaponState.classId)].name;
+  } else {
+    for (const auto& schema : classSchemas) {
+      if (schema.id == static_cast<std::uint32_t>(weaponState.classId)) {
+        lookup.weaponClassName = schema.name;
+        break;
+      }
     }
   }
+  struct WeaponRanked {
+    const EntityPropertyValue* value = nullptr;
+    const std::string* name = nullptr;
+    std::int32_t tick = 0;
+    void consider(const std::string& n, const EntityPropertyValue& v) {
+      if (value == nullptr || preferCandidate(n, v.lastWriteTick, *name, tick)) {
+        value = &v; name = &n; tick = v.lastWriteTick;
+      }
+    }
+  };
+  WeaponRanked wmRank, effRank, stRank;
+  for (const auto& [pname, pval] : weaponState.properties) {
+    if (pname.empty()) continue;
+    switch (pname.back()) {
+      case 'x':
+        if (suffixEndsWith(pname, "m_iWorldModelIndex", 18)) wmRank.consider(pname, pval);
+        break;
+      case 's':
+        if (suffixEndsWith(pname, "m_fEffects", 10)) effRank.consider(pname, pval);
+        break;
+      case 'e':
+        if (suffixEndsWith(pname, "m_iState", 8)) stRank.consider(pname, pval);
+        break;
+      default: break;
+    }
+  }
+  const auto readRankedInt = [](const WeaponRanked& r, bool& found) -> std::int64_t {
+    found = r.value != nullptr;
+    if (!found) return 0;
+    return r.value->type == SendPropType::Float ? static_cast<std::int64_t>(r.value->x) : r.value->intValue;
+  };
   bool hasWorldModelIndex = false;
-  const std::int64_t worldModelIndex =
-    readIntSlot(weaponState, "m_iWorldModelIndex", hasWorldModelIndex);
+  const std::int64_t worldModelIndex = readRankedInt(wmRank, hasWorldModelIndex);
   lookup.hasWorldModelIndex = hasWorldModelIndex;
   if (!hasWorldModelIndex) {
     lookup.refusal = PlayerWeaponRefusal::NoWorldModelSlot;
@@ -1191,17 +1497,12 @@ PlayerWeaponLookup findPlayerWeaponInput(
     lookup.reason = "the weapon's m_iWorldModelIndex is 0";
     return lookup;
   }
-  // [S] game/client/c_basecombatweapon.cpp C_BaseCombatWeapon::ShouldDraw: past
-  // the "is there a model" test (:401, the block above) the client asks two
-  // admission questions the attach pass never asked, and either answer is "do
-  // not draw". Both slots are read before either is judged, so the lookup can
-  // report what was actually read even when the first test decides.
   bool hasEffects = false;
-  const std::int64_t effects = readIntSlot(weaponState, "m_fEffects", hasEffects);
+  const std::int64_t effects = readRankedInt(effRank, hasEffects);
   lookup.hasEffectsSlot = hasEffects;
   lookup.effects = effects;
   bool hasWeaponState = false;
-  const std::int64_t weaponStateValue = readIntSlot(weaponState, "m_iState", hasWeaponState);
+  const std::int64_t weaponStateValue = readRankedInt(stRank, hasWeaponState);
   lookup.hasWeaponStateSlot = hasWeaponState;
   lookup.weaponState = weaponStateValue;
   // :407 -- an EF_NODRAW weapon is hidden even while its owner holds it active.
@@ -1315,7 +1616,8 @@ std::vector<ModelInstance> EntityModelResolver::buildInstances(
     instance.companionSetComplete = request.companionSetComplete;
     instance.renderable = request.renderable;
     instance.missingAssetFallback = !request.renderable;
-    instance.viewModelSkipped = isViewModelPath(request.modelPath);
+    instance.viewModelSkipped = isViewModelPath(request.modelPath)
+      || isViewModelClassName(instance.className);
     instance.worldModelIndexPath = request.modelPathFromWorldModelIndex;
     instance.diagnostic = request.diagnostic;
     if (instance.viewModelSkipped) {
@@ -1323,7 +1625,59 @@ std::vector<ModelInstance> EntityModelResolver::buildInstances(
       instance.diagnostic += "; world pass skips viewmodel";
     }
     if (request.entityIndex < statesByIndex.size()) {
-      instance.transform = transformOf(request.entityIndex);
+      const auto& liveState = statesByIndex[request.entityIndex];
+      if (liveState.classId < 0) {
+        instance.renderable = false;
+        instance.transform.diagnostic = "entity absent from snapshot";
+      } else {
+        instance.transform = transformOf(request.entityIndex);
+        const auto& packed = cache->fields(request.entityIndex);
+        const bool hasEffects = packed.hasEffects;
+        const auto effects = packed.effects;
+        const bool hasRenderMode = packed.hasRenderMode;
+        const auto renderMode = packed.renderMode;
+        if ((hasEffects && (effects & kEffectNoDraw) != 0)
+            || (hasRenderMode && renderMode == 10)) {
+          instance.renderable = false;
+          instance.transform.hasOrigin = false;
+          instance.transform.diagnostic = "entity hidden by EF_NODRAW or kRenderNone";
+        } else {
+          const bool hasParent = packed.hasMoveParent;
+          const auto parent = packed.moveParent;
+          const auto parentBits = static_cast<std::uint32_t>(parent);
+          if (hasParent && parentBits != 0x1fffffu && parentBits != UINT32_MAX) {
+            std::array<float, 12> parentMatrix{};
+            std::string parentError;
+            if (!resolveEntityWorldMatrix(statesByIndex, request.entityIndex, parentMatrix, parentError, true)) {
+              instance.renderable = false;
+              instance.transform.hasOrigin = false;
+              instance.transform.diagnostic = parentError;
+            } else {
+              instance.transform.hasOrigin = true;
+              instance.transform.origin[0] = parentMatrix[3];
+              instance.transform.origin[1] = parentMatrix[7];
+              instance.transform.origin[2] = parentMatrix[11];
+              constexpr float kRadToDeg = 57.2957795f;
+              const float sinPitch = std::clamp(-parentMatrix[8], -1.0f, 1.0f);
+              const float pitch = std::asin(sinPitch);
+              const float cosPitch = std::cos(pitch);
+              float yaw = 0.0f;
+              float roll = 0.0f;
+              if (std::fabs(cosPitch) > 1e-4f) {
+                yaw = std::atan2(parentMatrix[4], parentMatrix[0]);
+                roll = std::atan2(parentMatrix[9], parentMatrix[10]);
+              } else {
+                yaw = std::atan2(-parentMatrix[1], parentMatrix[5]);
+                roll = 0.0f;
+              }
+              instance.transform.hasAngles = true;
+              instance.transform.angles[0] = pitch * kRadToDeg;
+              instance.transform.angles[1] = yaw * kRadToDeg;
+              instance.transform.angles[2] = roll * kRadToDeg;
+            }
+          }
+        }
+      }
     } else {
       instance.transform.diagnostic = "entity index outside snapshot";
     }
@@ -1457,7 +1811,8 @@ bool buildEntityModelInstanceRows(
 }
 
 bool resolveEntityWorldMatrix(const std::vector<EntityState>& statesByIndex,
-    std::size_t entityIndex, std::array<float, 12>& matrix, std::string& error) {
+    std::size_t entityIndex, std::array<float, 12>& matrix, std::string& error,
+    bool enforceRenderVisibility) {
   matrix = {};
   std::size_t chain[32]{};
   std::size_t chainLen = 0;
@@ -1494,15 +1849,29 @@ bool resolveEntityWorldMatrix(const std::vector<EntityState>& statesByIndex,
   const std::size_t requestedIndex = chain[0];
   for (std::size_t rev = chainLen; rev > 0; --rev) {
     const std::size_t currentIndex = chain[rev - 1];
-    auto pose = EntityModelResolver::extractTransform(statesByIndex[currentIndex]);
+    const auto& currentState = statesByIndex[currentIndex];
+    if (enforceRenderVisibility && currentIndex != requestedIndex) {
+      bool hasParentEffects = false;
+      const auto parentEffects = readIntSlot(currentState, "m_fEffects", hasParentEffects);
+      if (hasParentEffects && (parentEffects & kEffectNoDraw) != 0) {
+        error = "map model parent is hidden by EF_NODRAW";
+        return false;
+      }
+    }
+    auto pose = EntityModelResolver::extractTransform(currentState);
     if (!pose.hasOrigin) {
       if (currentIndex == requestedIndex) {
         error = "map model has no finite live transform"; return false;
       }
-      // T1.3: An ancestor link without m_vecOrigin (implied zero local offset
-      // or a pure-rotation parent) must NOT wipe the accumulated parent matrix
-      // above it; if it has no angles either, keep the matrix as-is.
+      // DB-1 Class A: In pure Source CalcAbsolutePosition semantics, an ancestor
+      // without m_vecOrigin/m_angRotation (e.g. networked CTFViewModel) acts as
+      // an identity transform. Render-pass callers (enforceRenderVisibility=true,
+      // T6.7) fail closed so uninitialized parents do not drop props at (0,0,0).
       if (!pose.hasAngles) {
+        if (enforceRenderVisibility) {
+          error = "map model parent has no finite live transform";
+          return false;
+        }
         continue;
       }
       pose.origin[0] = 0.0f;
@@ -1514,6 +1883,10 @@ bool resolveEntityWorldMatrix(const std::vector<EntityState>& statesByIndex,
           pose.hasAngles, world, rows, true)) {
       error = "map model has no finite live transform"; return false;
     }
+    // T6.4/0.1: buildEntityModelInstanceRows already applies the renderer's
+    // single +0.1 Z bias to each frame's rows; undo it per frame so composing
+    // several local frames neither stacks the bias nor leaves a moving offset
+    // that a rotating parent would turn into lateral error.
     rows.positionRows[11] -= 0.1f;
     std::array<float, 12> composed{};
     for (int row = 0; row < 3; ++row) {
@@ -1535,6 +1908,37 @@ bool resolveEntityWorldMatrix(const std::vector<EntityState>& statesByIndex,
   }
   error.clear();
   return true;
+}
+
+bool applyBuildingConstructionCycle(const BuildingAnimationInput& input,
+    AnimationSampleRequest& request) {
+  if (!input.isBuilding || !input.hasPercentageConstructed
+      || !std::isfinite(input.percentageConstructed)) {
+    return false;
+  }
+  request.hasCycle = true;
+  request.cycle = std::clamp(input.percentageConstructed, 0.0f, 1.0f);
+  return true;
+}
+
+bool shouldResetBuildingTransition(const BuildingTransitionState& state,
+    const BuildingAnimationInput& input) {
+  if (!state.initialized) return false;
+  return state.lastUpgradeLevel != input.upgradeLevel
+    || state.lastModelIndex != input.modelIndex
+    || state.lastBuilding != input.isBuilding;
+}
+
+bool syncBuildingTransition(BuildingTransitionState& state,
+    const BuildingAnimationInput& input) {
+  const bool reset = shouldResetBuildingTransition(state, input);
+  if (reset) state.transition = {};
+  state.initialized = true;
+  state.lastUpgradeLevel = input.upgradeLevel;
+  state.lastModelIndex = input.modelIndex;
+  state.lastBuilding = input.isBuilding;
+  state.lastSequence = input.sequence;
+  return reset;
 }
 
 } // namespace tf2::native

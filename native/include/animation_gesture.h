@@ -252,7 +252,7 @@ struct GestureContext {
   // flag on the wire and the demos put the zoom state on TF_COND_ZOOMED instead
   // (native/src/demo_header_entity.cpp:739), so the condition bit is the
   // reading used here -- documented, not assumed identical to Source's flag.
-  bool deployed() const { return sniperRifle && zoomed; }
+  bool deployed() const { return (sniperRifle && zoomed) || minigun; }
 };
 
 enum class GestureRoute : int {
@@ -366,7 +366,8 @@ inline GestureIntent gestureIntentForEvent(std::int32_t event,
     intent.activity = GestureActivity::AttackPrimary;
     intent.stance = stance;
     intent.rule = context.sniperRifle && context.zoomed
-      ? "tf-primary-sniper-deployed" : "attack-primary";
+      ? "tf-primary-sniper-deployed"
+      : (context.minigun ? "tf-primary-minigun-deployed" : "attack-primary");
     return intent;
   case kAnimEventAttackSecondary:
     intent.route = GestureRoute::Slot;
@@ -577,6 +578,16 @@ struct GestureEventOutcome {
 
 inline void resetGestureLayer(GestureLayerState& state) {
   state.slots = {};
+}
+
+// [S] multiplayer_animstate.cpp:416 ResetGestureSlot: clear one slot (e.g. AttackAndReload on weapon switch).
+inline void resetGestureSlot(GestureLayerState& state, GestureSlot slot) {
+  const auto index = static_cast<std::size_t>(slot);
+  if (index >= state.slots.size()) return;
+  state.slots[index].active = false;
+  state.slots[index].activity = GestureActivity::None;
+  state.slots[index].sequence = -1;
+  state.slots[index].durationTicks = 0;
 }
 
 // Retires every autokill slot whose duration has elapsed. Non-autokill slots

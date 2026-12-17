@@ -1722,7 +1722,8 @@ bool ModelLoader::buildModelMeshDataAll(const ModelInspection& inspection,
     mesh.vertices.insert(mesh.vertices.end(), part.vertices.begin(), part.vertices.end());
     const auto material = part.ranges.empty() ? -1 : part.ranges.front().materialSlot;
     mesh.ranges.push_back(ModelMeshData::Range{
-      index, first, static_cast<std::uint32_t>(part.vertices.size()), material});
+      index, first, static_cast<std::uint32_t>(part.vertices.size()), material,
+      descriptor.bodyPart, descriptor.model});
   }
   if (mesh.vertices.size() < 3 || mesh.ranges.empty()) {
     error = "no valid LOD mesh descriptors";

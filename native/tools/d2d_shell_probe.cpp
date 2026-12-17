@@ -15,6 +15,10 @@
 #include "playback_control.h"
 #include "ui_d2d.h"
 #include "ui_strings.h"
+#include "main_internal.h"
+#include "map_basemap.h"
+#include "map_overview.h"
+#include "native_renderer.h"
 #include <cwchar>
 
 #include <Windows.h>
@@ -34,8 +38,19 @@
 #include <utility>
 #include <vector>
 
-namespace {
+namespace tf2::native {
+std::string Renderer::hudImageSamplerMode() const { return "none"; }
+std::string Renderer::hudImageTextureFormat() const { return "none"; }
+bool Renderer::setHudImageTexture(UINT, UINT, const std::uint8_t*,
+    const std::string&, std::string*) {
+  return false;
+}
+namespace main_internal {
+void traceFmt(const char*, ...) {}
+}  // namespace main_internal
+}  // namespace tf2::native
 
+namespace {
 using tf2::native::StartupHitKind;
 using tf2::native::StartupLayout;
 using tf2::native::StartupView;
@@ -1875,6 +1890,75 @@ void checkWorkspaceSpeedButtons() {
   DestroyWindow(window);
 }
 
+void checkMinimapProjection() {
+  const bool wasOpen = tf2::native::mapOverviewOpen();
+  tf2::native::mapOverviewSetOpen(true);
+
+  tf2::native::BasemapBounds bounds;
+  bounds.minX = -512.0;
+  bounds.minY = -256.0;
+  bounds.maxX = 512.0;
+  bounds.maxY = 256.0;
+  bounds.valid = true;
+  std::vector<std::uint8_t> rgba(64u * 32u * 4u, 255u);
+  tf2::native::basemapSetBspFallback("test_nonsquare_1024x512", bounds, 64, 32, std::move(rgba));
+
+  tf2::native::OverviewInput input;
+  input.mapName = "test_nonsquare_1024x512";
+  input.clientWidth = 1280;
+  input.clientHeight = 720;
+  input.sceneViewport = {0, 0, 1280, 720};
+  input.players = {
+    {1, 1, 2, "red_min", true, 125, 125, true, true, true, -512.0f, -256.0f, true, 0.0f, false, -1, true},
+    {2, 2, 3, "blu_max", true, 200, 200, true, true, true, 512.0f, 256.0f, true, 180.0f, false, -1, true},
+    {3, 4, 2, "red_mid", true, 175, 175, true, true, true, 128.0f, -64.0f, true, 90.0f, false, -1, true},
+    {4, 7, 3, "blu_out", true, 150, 150, true, true, true, 900.0f, 0.0f, true, 45.0f, false, -1, true},
+  };
+
+  const tf2::native::OverviewDraw draw = tf2::native::mapOverviewCompose(nullptr, input, nullptr);
+  check(draw.ready && draw.mappingValid && draw.basemapReady,
+    "minimap-projection: centered compose resolves non-square basemap");
+  check(draw.textureW > draw.textureH && std::abs(draw.textureW - 2 * draw.textureH) <= 2,
+    "minimap-projection: 1024x512 world preserves 2:1 texture aspect");
+  check(draw.iconsDrawn == 3 && draw.iconsOffMap == 1,
+    "minimap-projection: in-bounds markers draw and out-of-bounds marker clips");
+
+  const float texLeft = static_cast<float>(draw.textureX);
+  const float texTop = static_cast<float>(draw.textureY);
+  const float texRight = static_cast<float>(draw.textureX + draw.textureW);
+  const float texBottom = static_cast<float>(draw.textureY + draw.textureH);
+
+  int playerChipsChecked = 0;
+  bool foundTitle = false;
+  bool titleWithinHeader = false;
+  for (const auto& prim : draw.primitives) {
+    if (prim.kind == tf2::native::Renderer::HudPrimitiveKind::Rect
+        && std::abs(prim.w - 16.0f) < 0.01f && std::abs(prim.h - 16.0f) < 0.01f) {
+      const float cx = prim.x + prim.w * 0.5f;
+      const float cy = prim.y + prim.h * 0.5f;
+      check(cx >= texLeft - 0.5f && cx <= texRight + 0.5f
+          && cy >= texTop - 0.5f && cy <= texBottom + 0.5f,
+        "minimap-projection: player marker center lies inside [textureX..textureX+W] x [textureY..textureY+H]");
+      ++playerChipsChecked;
+    } else if (prim.kind == tf2::native::Renderer::HudPrimitiveKind::Text
+        && prim.text == "test_nonsquare_1024x512") {
+      foundTitle = true;
+      titleWithinHeader = prim.y >= static_cast<float>(draw.screenY)
+        && prim.y + prim.h <= static_cast<float>(draw.mapY)
+        && prim.y + prim.h <= texTop
+        && prim.x >= static_cast<float>(draw.screenX)
+        && prim.x + prim.w <= static_cast<float>(draw.screenX + draw.screenSide);
+    }
+  }
+  check(playerChipsChecked == 3,
+    "minimap-projection: verified all three in-bounds player markers");
+  check(foundTitle && titleWithinHeader,
+    "minimap-projection: centered map title stays inside top header bar without overlapping map");
+
+  tf2::native::basemapClearBspFallback();
+  tf2::native::mapOverviewSetOpen(wasOpen);
+}
+
 int main(int argc, char** argv) {
   bool selfTest = true;
   bool smoke = false;
@@ -1944,6 +2028,40 @@ int main(int argc, char** argv) {
     checkStartupMatchStatsToggle();
     checkWorkspaceSpeedButtons();
     checkModeGating();
+    checkMinimapProjection();
+  {
+    // 4-theme verification (Original, Morning, Night, Christmas) + non-overlap frame check
+    const auto savedTheme = tf2::native::uiTheme();
+    check(savedTheme == tf2::native::UiTheme::Original, "default theme is Original");
+    check(tf2::native::nextUiTheme(tf2::native::UiTheme::Original) == tf2::native::UiTheme::Morning, "next theme Original->Morning");
+    check(tf2::native::nextUiTheme(tf2::native::UiTheme::Morning) == tf2::native::UiTheme::Night, "next theme Morning->Night");
+    check(tf2::native::nextUiTheme(tf2::native::UiTheme::Night) == tf2::native::UiTheme::Christmas, "next theme Night->Christmas");
+    check(tf2::native::nextUiTheme(tf2::native::UiTheme::Christmas) == tf2::native::UiTheme::Original, "next theme Christmas->Original");
+    check(tf2::native::parseUiTheme(L"morning") == tf2::native::UiTheme::Morning, "parseUiTheme morning");
+    check(tf2::native::parseUiTheme(L"night") == tf2::native::UiTheme::Night, "parseUiTheme night");
+    check(tf2::native::parseUiTheme(L"christmas") == tf2::native::UiTheme::Christmas, "parseUiTheme christmas");
+    check(!tf2::native::uiThemeIsDark(tf2::native::UiTheme::Morning), "Morning is light theme");
+    check(tf2::native::uiThemeIsDark(tf2::native::UiTheme::Night), "Night is dark theme");
+    check(tf2::native::uiThemeIsDark(tf2::native::UiTheme::Christmas), "Christmas is dark festive theme");
+    for (int i = 0; i < 4; ++i) {
+      const auto t = static_cast<tf2::native::UiTheme>(i);
+      tf2::native::setUiTheme(t);
+      const auto st = tf2::native::computeStartupLayout(1280u, 800u, 1.0f, 3u);
+      check(st.valid && st.themeButton.valid(), "startup layout valid with themeButton for theme");
+      const auto ws = tf2::native::computeWorkspaceLayout(1280u, 800u, 1.0f);
+      check(ws.valid && ws.themeButton.valid(), "workspace layout valid with themeButton for theme");
+      if (t == tf2::native::UiTheme::Christmas) {
+        // Christmas outer frame rim (10px) must keep topBar, viewport, and title clear of lights & top-left Santa TF2 logo
+        check(ws.topBar.x >= 9.9f && ws.topBar.y >= 9.9f, "Christmas topBar inset from outer fairy-lights rim");
+        check(ws.viewport.x >= 9.9f && ws.viewport.y >= 53.9f, "Christmas viewport clear of outer lights and top-left logo");
+        check(ws.title.x >= 55.0f, "Christmas title clear of top-left cartoon TF2 Santa-hat logo");
+        check(ws.topBar.right() <= 1270.1f, "Christmas topBar right inset from right fairy-lights rim");
+        check(st.brand.x >= 45.0f && st.brand.y >= 10.0f, "Christmas startup brand clear of outer fairy-lights rim and top-left Santa TF2 logo");
+        check(st.tagline.x >= 45.0f, "Christmas startup tagline clear of top-left Santa TF2 logo");
+      }
+    }
+    tf2::native::setUiTheme(savedTheme);
+  }
     if (g_failures == 0u) {
       std::cout << "SELFTEST=PASS checks=" << g_checks << "\n";
     }

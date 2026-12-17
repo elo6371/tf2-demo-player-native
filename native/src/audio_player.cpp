@@ -524,6 +524,15 @@ AudioScheduleStats AudioEventScheduler::advance(const SoundEventTimeline& timeli
     auto& player = players_[i];
     if (!player.playing() || player.stuck() || player.finished()) continue;
     auto& source = voiceSources_[i];
+    if (entityOriginResolver_ && source.entityIndex > 0) {
+      float liveOrigin[3]{};
+      if (entityOriginResolver_(source.entityIndex, liveOrigin)
+          && std::isfinite(liveOrigin[0]) && std::isfinite(liveOrigin[1]) && std::isfinite(liveOrigin[2])) {
+        source.origin[0] = liveOrigin[0];
+        source.origin[1] = liveOrigin[1];
+        source.origin[2] = liveOrigin[2];
+      }
+    }
     const auto mix = mixFor(source.origin, source.soundLevel);
     if (mix.gain == source.spatialGain && mix.pan == source.pan) continue;
     source.spatialGain = mix.gain;
@@ -573,7 +582,17 @@ AudioScheduleStats AudioEventScheduler::advance(const SoundEventTimeline& timeli
       return;
     }
     WavPcmData wav;
-    lastSpatialMix_ = mixFor(event.origin, event.soundLevel);
+    float eventOrigin[3] = {event.origin[0], event.origin[1], event.origin[2]};
+    if (entityOriginResolver_ && event.entityIndex > 0) {
+      float liveOrigin[3]{};
+      if (entityOriginResolver_(event.entityIndex, liveOrigin)
+          && std::isfinite(liveOrigin[0]) && std::isfinite(liveOrigin[1]) && std::isfinite(liveOrigin[2])) {
+        eventOrigin[0] = liveOrigin[0];
+        eventOrigin[1] = liveOrigin[1];
+        eventOrigin[2] = liveOrigin[2];
+      }
+    }
+    lastSpatialMix_ = mixFor(eventOrigin, event.soundLevel);
     // AUD-03: the master gain multiplies the event volume here -- before the
     // missing/inaudible decision below and before applyPcmPan scales the buffer,
     // so a muted master writes silence instead of full-scale samples.
@@ -683,9 +702,9 @@ AudioScheduleStats AudioEventScheduler::advance(const SoundEventTimeline& timeli
             source.soundLevel = event.soundLevel;
             source.spatialGain = lastSpatialMix_.gain;
             source.pan = lastSpatialMix_.pan;
-            source.origin[0] = event.origin[0];
-            source.origin[1] = event.origin[1];
-            source.origin[2] = event.origin[2];
+            source.origin[0] = eventOrigin[0];
+            source.origin[1] = eventOrigin[1];
+            source.origin[2] = eventOrigin[2];
           } else if (!player.playing()) {
             voiceSources_[voice] = {};
           }

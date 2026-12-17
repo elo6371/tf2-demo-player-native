@@ -17,6 +17,9 @@
 
 namespace tf2::native {
 
+struct ModTextureIndex;
+struct KillIconAtlas;
+
 // S2b (2026-12-03 13:55 owner feedback): dark theme for the packaged Win32
 // chrome. Values are the ones from the third-revision HTML preview; the owner
 // saw the system-default white menu/toolbar/status bar after packaging, so the
@@ -230,6 +233,9 @@ enum class UiShellOverlayAlign { Left = 0, Center = 1, Right = 2 };
 
 struct UiShellOverlayShape {
   bool isText = false;
+  bool isImage = false;
+  bool isCircle = false;
+  float uv[4] = {0.0f, 0.0f, 1.0f, 1.0f};
   float x = 0.0f;
   float y = 0.0f;
   float w = 0.0f;
@@ -252,6 +258,19 @@ struct UiShellKillfeedEntry {
   std::string weapon;
   float ageSeconds = 0.0f;
   float alpha = 1.0f;
+  // T7.2 / T7.3 fields.
+  std::string iconKey;
+  bool highlighted = false;
+  bool crit = false;
+  bool miniCrit = false;
+  bool isObject = false;
+  std::int32_t objectType = -1;
+  std::int32_t attackerEntity = -1;
+  std::int32_t victimEntity = -1;
+  std::int32_t assisterTeam = -1;
+  std::string assisterName;
+  std::string weaponRaw;
+  std::int32_t customKill = 0;
 };
 
 enum class UiShellFullscreenHitKind {
@@ -346,6 +365,12 @@ struct UiShellFullscreenOverlayInput {
   const MatchTimelineReport* timeline = nullptr;
   const UiShellTimelineMarkerTable* markers = nullptr;
   std::string killCountLabel;
+  // T7.3 / T7.4 killfeed context.
+  std::int32_t observedEntity = -1;
+  std::int32_t recorderEntity = -1;
+  const ModTextureIndex* modTextures = nullptr;
+  const KillIconAtlas* killIconAtlas = nullptr;
+  float killfeedAvoidLeft = 0.0f;
 };
 
 struct UiShellFullscreenOverlayDraw {
@@ -360,7 +385,24 @@ float computeUiShellBarAlpha(std::uint64_t idleMs, bool paused, bool pinnedVisib
 std::vector<UiShellKillfeedEntry> buildUiShellKillfeedRows(
     const MatchTimelineReport& timeline,
     std::int32_t playbackTick,
-    double tickRate);
+    double tickRate,
+    std::int32_t observedEntity = -1,
+    std::int32_t recorderEntity = -1,
+    const ModTextureIndex* modTextures = nullptr);
+
+struct UiShellKillfeedLayout {
+  float anchorRight = 0.0f;
+  float startY = 0.0f;
+  float minLeft = 0.0f;
+  float avoidLeft = 0.0f;
+  float scale = 1.0f;
+};
+
+void appendUiShellKillfeedShapes(
+    std::vector<UiShellOverlayShape>& out,
+    const std::vector<UiShellKillfeedEntry>& rows,
+    const UiShellKillfeedLayout& layout,
+    const KillIconAtlas* atlas = nullptr);
 
 UiShellFullscreenBarLayout layoutUiShellFullscreenBar(int clientW, int clientH);
 

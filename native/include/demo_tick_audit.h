@@ -368,6 +368,51 @@ struct DemoMotionLifeEdge {
   std::int32_t entity = -1;
   std::int64_t life = 0;  // m_lifeState at this tick: 0 alive, the rest dead or dying
 };
+// T9.1/T9.2: per-tick player state sample for AuditContextGuard and competitive
+// anti-cheat detectors (Silent Aim, Aim Lock, OOB Pitch/Spinbot, Triggerbot,
+// Bhop/Warp, Wall Pre-Aim).
+struct DemoMotionTickSample {
+  std::int32_t tick = 0;
+  std::int32_t entity = -1;
+  float x = 0.0f;
+  float y = 0.0f;
+  float z = 0.0f;
+  float vx = 0.0f;
+  float vy = 0.0f;
+  float vz = 0.0f;
+  float pitch = 0.0f;
+  float yaw = 0.0f;
+  float roll = 0.0f;
+  std::int32_t team = 0;
+  std::int32_t playerClass = 0;
+  std::uint32_t flags = 0;
+  std::uint32_t cond = 0;
+  std::uint32_t condEx2 = 0;
+  std::int32_t life = 0;
+  std::int32_t observerMode = 0;
+};
+struct DemoTeleporterExit {
+  std::int32_t entity = -1;
+  std::int32_t team = 0;
+  std::int32_t firstTick = 0;
+  std::int32_t lastTick = 0;
+  float x = 0.0f;
+  float y = 0.0f;
+  float z = 0.0f;
+};
+struct DemoPvsReentry {
+  std::int32_t tick = 0;
+  std::int32_t entity = -1;
+};
+struct DemoFireBulletSample {
+  std::int32_t tick = 0;
+  std::int32_t playerEntity = -1;
+  float originX = 0.0f;
+  float originY = 0.0f;
+  float originZ = 0.0f;
+  float anglePitch = 0.0f;
+  float angleYaw = 0.0f;
+};
 struct DemoMotionCensus {
   std::int32_t guardTicks = 66;
   std::int32_t rateMaxDt = 4;
@@ -391,6 +436,10 @@ struct DemoMotionCensus {
   std::vector<DemoMotionLifeEdge> lifeEdges;  // in tick order, capped
   std::size_t lifeEdgesDropped = 0;
   std::size_t spansCapped = 0;
+  std::vector<DemoMotionTickSample> playerSamples;
+  std::vector<DemoTeleporterExit> teleporterExits;
+  std::vector<DemoPvsReentry> pvsReentries;
+  std::vector<DemoFireBulletSample> fireBullets;
 };
 
 class DemoTickAuditCapture {
@@ -455,7 +504,7 @@ class DemoTickAuditCapture {
   };
 
   const char* classNameForClassId(const DemoNetworkSummary& summary, std::int32_t classId) const;
-  std::uint8_t resolveClassMask(const DemoNetworkSummary& summary, std::int32_t classId);
+  std::uint16_t resolveClassMask(const DemoNetworkSummary& summary, std::int32_t classId);
   static bool isPlayerClass(const char* className);
   std::int64_t decodeSimValue(const EntityPropertyValue& value, std::int32_t serverTick,
       std::int32_t entityIndex) const;
@@ -493,8 +542,14 @@ class DemoTickAuditCapture {
     bool pendAng = false;
     bool pendPitch = false;
     std::int32_t angTick = 0;
-    double pitch = 0.0, yaw = 0.0;
-    double ppitch = 0.0, pyaw = 0.0;
+    double pitch = 0.0, yaw = 0.0, roll = 0.0;
+    double ppitch = 0.0, pyaw = 0.0, proll = 0.0;
+    bool pendRoll = false;
+    double vx = 0.0, vy = 0.0, vz = 0.0;
+    double pvx = 0.0, pvy = 0.0, pvz = 0.0;
+    std::uint32_t flags = 0;
+    std::int32_t observerMode = 0;
+    std::int64_t observerTarget = -1;
     bool haveLife = false;
     std::int64_t life = 0;
     std::int32_t lifeTick = -1;
@@ -519,11 +574,23 @@ class DemoTickAuditCapture {
       double amount, const MotionState& state);
   bool motionCensusEnabled_ = false;
   DemoMotionCensus motionCensus_;
+  struct TeleporterState {
+    bool active = false;
+    bool hasPos = false;
+    std::int32_t team = 0;
+    std::int32_t objectMode = -1;
+    std::int32_t firstTick = 0;
+    std::int32_t lastTick = 0;
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+  };
   std::vector<MotionState> motionStates_;
+  std::unordered_map<std::int32_t, TeleporterState> teleporterStates_;
   std::vector<std::vector<DemoTickSpan>*> playerSpanPtrs_;
   std::vector<std::int32_t> motionTouched_;
-  std::vector<std::uint8_t> classMaskCache_;
-  DemoFxCensusProp* fxPropCache_[3][8] = {};
+  std::vector<std::uint16_t> classMaskCache_;
+  DemoFxCensusProp* fxPropCache_[4][8] = {};
   std::map<std::int32_t, DemoViewModelCensusEntity> viewModelCensus_;
   DemoTickAuditThresholds thresholds_;
   std::vector<DemoTickAuditPacketRow> packets_;

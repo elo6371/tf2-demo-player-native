@@ -150,6 +150,25 @@ bool saveUiEnglish(bool english) {
   return true;
 }
 
+UiTheme loadUiTheme() {
+  const auto file = settingsPath();
+  if (file.empty()) return UiTheme::Original;
+  wchar_t themeBuf[32]{};
+  GetPrivateProfileStringW(L"ui", L"theme", L"", themeBuf, 32, file.c_str());
+  return parseUiTheme(themeBuf);
+}
+
+bool saveUiTheme(UiTheme theme) {
+  setUiTheme(theme);
+  const auto file = settingsPath();
+  if (file.empty()) return false;
+  std::error_code error;
+  std::filesystem::create_directories(file.parent_path(), error);
+  if (!WritePrivateProfileStringW(L"ui", L"theme", uiThemeKeyW(theme), file.c_str())) return false;
+  main_internal::traceFmt("ui: theme=%s saved", uiThemeKey(theme));
+  return true;
+}
+
 PersistentSettings loadSettings() {
   PersistentSettings result{};
   // W-1 (2026-11-17): the compiled default when there is no settings file at all
@@ -161,6 +180,8 @@ PersistentSettings loadSettings() {
   if (file.empty()) return result;
   if (readBool(file, L"lowMemoryQuality", false)) {
     result.render = RenderSettings::fromPreset(QualityPreset::LowMemory);
+  } else if (readBool(file, L"standardQuality", false)) {
+    result.render = RenderSettings::fromPreset(QualityPreset::Standard);
   }
   result.render.skybox = readBool(file, L"skybox", true);
   const auto defaultScalePercent = static_cast<int>(result.render.renderScale * 100.0f + 0.5f);
@@ -196,6 +217,22 @@ PersistentSettings loadSettings() {
   // it; a missing key stays missing, so the writer never invents one from a preset.
   result.textureMipBiasGiven = hasKey(file, L"textureMipBias");
   result.textureAtlasMaxGiven = hasKey(file, L"textureAtlasMax");
+  result.antiAliasingQualityGiven = hasKey(file, L"antiAliasingQuality");
+  if (result.antiAliasingQualityGiven) {
+    result.render.antiAliasingQuality = readInt(file, L"antiAliasingQuality", result.render.antiAliasingQuality);
+  }
+  result.anisotropicLevelGiven = hasKey(file, L"anisotropicLevel");
+  if (result.anisotropicLevelGiven) {
+    result.render.anisotropicLevel = readInt(file, L"anisotropicLevel", result.render.anisotropicLevel);
+  }
+  result.modelLodGiven = hasKey(file, L"modelLod");
+  if (result.modelLodGiven) result.render.modelLod = readInt(file, L"modelLod", result.render.modelLod);
+  result.worldSky3dGiven = hasKey(file, L"worldSky3d");
+  if (result.worldSky3dGiven) result.render.worldSky3d = readBool(file, L"worldSky3d", result.render.worldSky3d);
+  result.waterSurfaceGiven = hasKey(file, L"waterSurface");
+  if (result.waterSurfaceGiven) result.render.waterSurface = readBool(file, L"waterSurface", result.render.waterSurface);
+  result.worldLightsGiven = hasKey(file, L"worldLights");
+  if (result.worldLightsGiven) result.render.worldLights = readBool(file, L"worldLights", result.render.worldLights);
   // A16 (2026-12-02): player cosmetics. TRUE fallback: the owner asked for a
   // toggle, and the compiled default must draw them. `cosmeticsGiven` is
   // presence in the file, so a file that never carried the key is not rewritten
@@ -218,6 +255,8 @@ PersistentSettings loadSettings() {
   result.render.projectileTrajectory = readBool(file, L"projectileTrajectory", false);
   result.render.workspaceFollowOnlyKills = readBool(file, L"workspaceFollowOnlyKills", true);
   result.render.showDamageNumbers = readBool(file, L"showDamageNumbers", true);
+  result.render.burningVignette = readBool(file, L"burningVignette", true);
+  result.render.critHitText = readBool(file, L"critHitText", true);
   // -1 is "all players" and it is the fallback, so an unset key means "all", not
   // "entity 0" -- 0 is the world entity and is a real index.
   result.render.selectedPlayerEntity = static_cast<std::int32_t>(
@@ -307,6 +346,8 @@ bool saveSettings(const PersistentSettings& settings) {
   DeleteFileW(temporary.c_str());
   if (((render.preset == QualityPreset::LowMemory || hasKey(file, L"lowMemoryQuality"))
         && !writeBool(temporary, L"lowMemoryQuality", render.preset == QualityPreset::LowMemory))
+      || ((render.preset == QualityPreset::Standard || hasKey(file, L"standardQuality"))
+        && !writeBool(temporary, L"standardQuality", render.preset == QualityPreset::Standard))
       || !writeInt(temporary, L"renderScalePercent", static_cast<int>(render.renderScale * 100.0f + 0.5f))
       || !writeInt(temporary, L"viewModelFov", static_cast<int>(render.viewModelFov + 0.5f))
       || !writeInt(temporary, L"worldFov", static_cast<int>(render.worldFov + 0.5f))
@@ -327,6 +368,14 @@ bool saveSettings(const PersistentSettings& settings) {
           && !writeInt(temporary, L"textureMipBias", render.textureMipBias))
       || (settings.textureAtlasMaxGiven
           && !writeInt(temporary, L"textureAtlasMax", render.textureAtlasMax))
+      || (settings.antiAliasingQualityGiven
+          && !writeInt(temporary, L"antiAliasingQuality", render.antiAliasingQuality))
+      || (settings.anisotropicLevelGiven
+          && !writeInt(temporary, L"anisotropicLevel", render.anisotropicLevel))
+      || (settings.modelLodGiven && !writeInt(temporary, L"modelLod", render.modelLod))
+      || (settings.worldSky3dGiven && !writeBool(temporary, L"worldSky3d", render.worldSky3d))
+      || (settings.waterSurfaceGiven && !writeBool(temporary, L"waterSurface", render.waterSurface))
+      || (settings.worldLightsGiven && !writeBool(temporary, L"worldLights", render.worldLights))
       // A16 (2026-12-02): written only when this run asked for it, for the same
       // reason as the two knobs above and one more: the field defaults to TRUE,
       // so "write when it differs from the default" would add `cosmetics=1` to
@@ -369,6 +418,8 @@ bool saveSettings(const PersistentSettings& settings) {
       || !writeBool(temporary, L"projectileTrajectory", render.projectileTrajectory)
       || !writeBool(temporary, L"workspaceFollowOnlyKills", render.workspaceFollowOnlyKills)
       || !writeBool(temporary, L"showDamageNumbers", render.showDamageNumbers)
+      || !writeBool(temporary, L"burningVignette", render.burningVignette)
+      || !writeBool(temporary, L"critHitText", render.critHitText)
       || !writeInt(temporary, L"selectedPlayerEntity", static_cast<int>(render.selectedPlayerEntity))
       || !writeInt(temporary, L"trajectoryLingerMs", render.trajectoryLingerMs)
       || !writeInt(temporary, L"trajectoryQuality",

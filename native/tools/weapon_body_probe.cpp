@@ -136,7 +136,7 @@ void setInt(EntityState& state, const char* name, std::int64_t value) {
 void setString(EntityState& state, const char* name, const std::string& value) {
   EntityPropertyValue property;
   property.type = SendPropType::String;
-  property.stringValue = value;
+  property.mutableStringValue() = value;
   state.properties[name] = property;
 }
 

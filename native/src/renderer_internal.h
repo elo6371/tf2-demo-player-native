@@ -201,8 +201,9 @@ struct ViewModelConstantsData {
   // P4 (2026-11-22): ViewModelDrawState::effectOverlay -- rgb blended over the
   // shaded colour with weight w. w == 0 is the identity.
   DirectX::XMFLOAT4 effectOverlay;
+  DirectX::XMFLOAT4 effectOverlayParams;
 };
-static_assert(sizeof(ViewModelConstantsData) == 288, "viewmodel constant buffer size");
+static_assert(sizeof(ViewModelConstantsData) == 304, "viewmodel constant buffer size");
 // Mirrors ModelLightingConstants in the world, model and viewmodel pixel
 // shaders field for field -- all three declare the same eight float4s, so one
 // struct and one upload serve every pass that binds it.

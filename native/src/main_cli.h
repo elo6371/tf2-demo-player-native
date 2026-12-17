@@ -472,6 +472,24 @@ inline const FlagSpec kFeatureFlagTable[] = {
     std::fflush(stderr);
     return false;
   }},
+  {L"--burning-vignette", FlagArity::One, [](CliParseEnv& env, LPWSTR* arguments, int argumentCount, int& i) {
+    if (i + 1 >= argumentCount) return false;
+    const std::wstring value = arguments[i + 1];
+    if (value == L"on") { env.persistent.render.burningVignette = true; ++i; return true; }
+    if (value == L"off") { env.persistent.render.burningVignette = false; ++i; return true; }
+    std::fprintf(stderr, "--burning-vignette: expected on or off\n");
+    std::fflush(stderr);
+    return false;
+  }},
+  {L"--crit-text", FlagArity::One, [](CliParseEnv& env, LPWSTR* arguments, int argumentCount, int& i) {
+    if (i + 1 >= argumentCount) return false;
+    const std::wstring value = arguments[i + 1];
+    if (value == L"on") { env.persistent.render.critHitText = true; ++i; return true; }
+    if (value == L"off") { env.persistent.render.critHitText = false; ++i; return true; }
+    std::fprintf(stderr, "--crit-text: expected on or off\n");
+    std::fflush(stderr);
+    return false;
+  }},
   {L"--outline", FlagArity::One, [](CliParseEnv& env, LPWSTR* arguments, int argumentCount, int& i) {
     if (i + 1 >= argumentCount) {
       env.outlineArgumentRejected = true;

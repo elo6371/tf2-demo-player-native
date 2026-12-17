@@ -57,6 +57,7 @@ bool readSounds(MessageBits& bits, DemoNetworkSummary& summary, std::int32_t pac
     if (soundCount == 0) return false;
   }
   if (payloadBits > bits.remaining()) return false;
+  if (summary.analysisOnlyMode) return bits.skip(payloadBits);
   RawSoundMessage raw;
   raw.tick = packetTick;
   raw.reliable = reliable != 0;
@@ -154,7 +155,7 @@ bool readSounds(MessageBits& bits, DemoNetworkSummary& summary, std::int32_t pac
         if (!readSigned(12, speakerEntity)) { ++summary.decodedSoundEventFailures; break; }
       }
     }
-    if (event.flags == kSoundStop) {
+    if ((event.flags & kSoundStop) != 0) {
       event.volume = 0.0f;
       event.pitch = 100;
       event.delaySeconds = 0.0f;

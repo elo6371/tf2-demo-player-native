@@ -297,6 +297,49 @@ int wmain(int argc, wchar_t** argv) {
   int firstPath = 1;
   while (firstPath < argc) {
     const std::wstring arg(argv[firstPath]);
+    if (arg == L"--self-test") {
+      int passed = 0;
+      int failed = 0;
+      const auto check = [&](bool cond, const char* name) {
+        if (cond) {
+          ++passed;
+        } else {
+          ++failed;
+          std::cerr << "FAIL: " << name << "\n";
+        }
+      };
+      check(sizeof(tf2::native::EntityPropertyValue) <= 40u, "EntityPropertyValue compact size <= 40B");
+      {
+        tf2::native::EntityPropertyValue a;
+        a.type = tf2::native::SendPropType::Array;
+        a.lastWriteTick = 42;
+        a.intValue = 123456789LL;
+        a.x = 1.5f;
+        a.y = -2.5f;
+        a.z = 3.5f;
+        a.mutableStringValue() = "hello_prop";
+        a.mutableArrayElements().resize(1);
+        a.mutableArrayElements()[0].type = tf2::native::SendPropType::Float;
+        a.mutableArrayElements()[0].x = 0.25f;
+        const tf2::native::EntityPropertyValue copy(a);
+        check(copy.type == tf2::native::SendPropType::Array && copy.lastWriteTick == 42
+            && copy.intValue == 123456789LL && copy.stringValue() == "hello_prop"
+            && copy.arrayElements().size() == 1 && copy.arrayElements()[0].x == 0.25f,
+            "EntityPropertyValue copy preserves overflow");
+        tf2::native::EntityPropertyValue moved(std::move(a));
+        check(moved.stringValue() == "hello_prop" && moved.arrayElements().size() == 1
+            && a.overflow == nullptr, "EntityPropertyValue move transfers overflow");
+      }
+      {
+        tf2::native::DemoNetworkSummary s;
+        tf2::native::ProgressiveScanCursor c;
+        check(!tf2::native::scanKnownDemoMessagesPhase1(L"nonexistent.dem", {}, s, c, 32u),
+            "Phase1 refuses protocol 0 / missing demo");
+      }
+      std::cout << "SELFTEST=" << (failed == 0 ? "PASS" : "FAIL")
+                << " passed=" << passed << " failed=" << failed << "\n";
+      return failed == 0 ? 0 : 1;
+    }
     if (arg == L"--histogram") { histogramOnly = true; ++firstPath; continue; }
     if (arg == L"--summary") { summaryOnly = true; ++firstPath; continue; }
     break;

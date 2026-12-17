@@ -8,6 +8,7 @@
 #include <cstring>
 #include <cwchar>
 #include <map>
+#include <unordered_map>
 #include <utility>
 
 namespace tf2::native {
@@ -226,55 +227,79 @@ void recordWearableSlotGeneration(WearableSlotCapture* capture, std::int32_t tic
   capture->record(tick, slot, generation);
 }
 
+namespace {
+struct SlotCaptureIndexCache {
+  const WearableSlotCapture* owner = nullptr;
+  std::size_t size = 0;
+  std::int32_t firstTick = 0;
+  std::uint32_t firstSlot = 0;
+  std::uint32_t firstGen = 0;
+  std::int32_t lastTick = 0;
+  std::uint32_t lastSlot = 0;
+  std::uint32_t lastGen = 0;
+  std::unordered_map<std::uint32_t, std::vector<std::pair<std::int32_t, std::uint32_t>>> bySlot;
+
+  const std::vector<std::pair<std::int32_t, std::uint32_t>>* lookup(
+      const WearableSlotCapture* cap, std::uint32_t slot) {
+    if (cap == nullptr || cap->entries.empty()) return nullptr;
+    const auto& e = cap->entries;
+    const auto& f = e.front();
+    const auto& b = e.back();
+    if (owner != cap || size != e.size() || firstTick != f.tick || firstSlot != f.slot
+        || firstGen != f.generation || lastTick != b.tick || lastSlot != b.slot
+        || lastGen != b.generation) {
+      owner = cap;
+      size = e.size();
+      firstTick = f.tick; firstSlot = f.slot; firstGen = f.generation;
+      lastTick = b.tick; lastSlot = b.slot; lastGen = b.generation;
+      bySlot.clear();
+      for (const auto& entry : e) {
+        bySlot[entry.slot].emplace_back(entry.tick, entry.generation);
+      }
+    }
+    const auto it = bySlot.find(slot);
+    return it != bySlot.end() ? &it->second : nullptr;
+  }
+};
+thread_local SlotCaptureIndexCache g_slotCaptureIndexCache;
+} // namespace
+
 std::uint32_t WearableSlotCapture::generationAt(std::int32_t tick, std::uint32_t slot,
                                                 bool* known) const {
   if (known != nullptr) *known = false;
-  // Append order is scan order and the tick never decreases, so the entries that
-  // can describe `tick` are a prefix. upper_bound on tick finds the end of it.
+  const auto* list = g_slotCaptureIndexCache.lookup(this, slot);
+  if (list == nullptr || list->empty()) return 0;
   const auto end = std::upper_bound(
-      entries.begin(), entries.end(), tick,
-      [](std::int32_t wanted, const WearableSlotCaptureEntry& entry) { return wanted < entry.tick; });
-  // Walk back through that prefix for the slot's LAST advance at or before the
-  // tick. Walking back rather than keeping a per-slot map because the capture is
-  // small by construction (two advances per entity lifetime) and a map would need
-  // a mutable cache to answer a const question.
-  for (auto it = end; it != entries.begin();) {
-    --it;
-    if (it->slot == slot) {
-      if (known != nullptr) *known = true;
-      return it->generation;
-    }
-  }
-  // No advance recorded at or before the tick. That is UNKNOWN, not zero: the
-  // slot may already have been on its fourth lifetime by then.
-  return 0;
+      list->begin(), list->end(), tick,
+      [](std::int32_t wanted, const std::pair<std::int32_t, std::uint32_t>& entry) {
+        return wanted < entry.first;
+      });
+  if (end == list->begin()) return 0;
+  if (known != nullptr) *known = true;
+  return std::prev(end)->second;
 }
 
 std::uint32_t WearableSlotCapture::latestGeneration(std::uint32_t slot, bool* known) const {
   if (known != nullptr) *known = false;
-  for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
-    if (it->slot == slot) {
-      if (known != nullptr) *known = true;
-      return it->generation;
-    }
-  }
-  return 0;
+  const auto* list = g_slotCaptureIndexCache.lookup(this, slot);
+  if (list == nullptr || list->empty()) return 0;
+  if (known != nullptr) *known = true;
+  return list->back().second;
 }
 
 std::int32_t WearableSlotCapture::advanceTickAt(std::int32_t tick, std::uint32_t slot,
                                                  bool* known) const {
   if (known != nullptr) *known = false;
+  const auto* list = g_slotCaptureIndexCache.lookup(this, slot);
+  if (list == nullptr || list->empty()) return -1;
   const auto end = std::upper_bound(
-      entries.begin(), entries.end(), tick,
-      [](std::int32_t wanted, const WearableSlotCaptureEntry& entry) { return wanted < entry.tick; });
-  for (auto it = end; it != entries.begin();) {
-    --it;
-    if (it->slot == slot) {
-      if (known != nullptr) *known = true;
-      return it->tick;
-    }
-  }
-  return -1;
+      list->begin(), list->end(), tick,
+      [](std::int32_t wanted, const std::pair<std::int32_t, std::uint32_t>& entry) {
+        return wanted < entry.first;
+      });
+  if (end == list->begin()) return -1;
+  if (known != nullptr) *known = true;
+  return std::prev(end)->first;
 }
 
 namespace {
@@ -477,18 +502,28 @@ WearableInstanceTable buildWearableInstanceTableFromStates(
     }
   }
 
+  std::size_t maxClassId = summary.serverClassSchemas.size();
+  for (const ServerClassSchema& schema : summary.serverClassSchemas) {
+    if (static_cast<std::size_t>(schema.id) + 1u > maxClassId) maxClassId = static_cast<std::size_t>(schema.id) + 1u;
+  }
+  std::vector<const std::string*> classNameById(maxClassId, nullptr);
+  std::vector<const WearableClassRule*> ruleByClassId(maxClassId, nullptr);
+  for (const ServerClassSchema& schema : summary.serverClassSchemas) {
+    if (schema.name.empty()) continue;
+    classNameById[schema.id] = &schema.name;
+    ruleByClassId[schema.id] = findWearableClassRule(schema.name);
+  }
+
   std::map<std::string, std::size_t> classTally;
-  table.rows.reserve(states.size() / 4u);
+  table.rows.reserve(64u);
 
   for (std::size_t index = 0; index < states.size(); ++index) {
     const EntityState& state = states[index];
-    const std::string* className = serverClassName(summary, state.classId);
-    if (className == nullptr) continue;
-    const WearableClassRule* rule = findWearableClassRule(*className);
-    // Not a class this table knows: not a wearable instance, not examined. The
-    // unlisted-name sweep above is what makes sure "not known" cannot hide a
-    // wearable the table should have covered.
+    if (state.classId < 0 || static_cast<std::size_t>(state.classId) >= maxClassId) continue;
+    const WearableClassRule* rule = ruleByClassId[static_cast<std::size_t>(state.classId)];
     if (rule == nullptr) continue;
+    const std::string* className = classNameById[static_cast<std::size_t>(state.classId)];
+    if (className == nullptr) continue;
 
     WearableInstanceRow row;
     row.tick = request.tick;
@@ -525,8 +560,8 @@ WearableInstanceTable buildWearableInstanceTableFromStates(
       attribution.ownerIndex = static_cast<std::int32_t>(ownerIndexValue);
     } else {
       attribution.ownerIndex = static_cast<std::int32_t>(ownerIndexValue);
-      const std::string* ownerClassName =
-          serverClassName(summary, states[ownerIndexValue].classId);
+      const std::int32_t ownerCls = states[ownerIndexValue].classId;
+      const std::string* ownerClassName = (ownerCls >= 0 && static_cast<std::size_t>(ownerCls) < maxClassId) ? classNameById[static_cast<std::size_t>(ownerCls)] : nullptr;
       attribution.ownerClassName = ownerClassName != nullptr ? ownerClassName->c_str() : nullptr;
       if (ownerClassName == nullptr || !isPlayerClass(*ownerClassName)) {
         attribution.status = WearableAttributionStatus::UnattributedNotPlayer;
@@ -539,7 +574,8 @@ WearableInstanceTable buildWearableInstanceTableFromStates(
             capture->latestGeneration(ownerIndexValue, &attribution.ownerGenerationAtEndKnown);
         if (!attribution.ownerGenerationKnown) {
           attribution.status = WearableAttributionStatus::UnattributedUnknownGeneration;
-        } else if (attribution.ownerGenerationAtEndKnown
+        } else if (!request.allowOwnerGenerationChange
+                   && attribution.ownerGenerationAtEndKnown
                    && attribution.ownerGenerationAtEnd != attribution.ownerGeneration) {
           // The owner slot changed hands after the tick. The handle index still
           // names a player, but not necessarily the one this instance was
@@ -573,8 +609,8 @@ WearableInstanceTable buildWearableInstanceTableFromStates(
                                       && parent.moveParentIndex == attribution.ownerIndex;
       if (static_cast<std::size_t>(parentIndexValue) < states.size()
           && states[parentIndexValue].classId >= 0) {
-        const std::string* parentClassName =
-            serverClassName(summary, states[parentIndexValue].classId);
+        const std::int32_t parentCls = states[parentIndexValue].classId;
+        const std::string* parentClassName = (parentCls >= 0 && static_cast<std::size_t>(parentCls) < maxClassId) ? classNameById[static_cast<std::size_t>(parentCls)] : nullptr;
         parent.moveParentClassName = parentClassName != nullptr ? parentClassName->c_str() : nullptr;
       }
       if (capture != nullptr) {
@@ -596,7 +632,35 @@ WearableInstanceTable buildWearableInstanceTableFromStates(
     // once and the count says what actually stopped it: an excluded class is not
     // also reported as pathless, and a broken attachment is not reported as a
     // missing model.
-    if (row.classRule->verdict != WearableClassVerdict::Allowed) {
+    bool disguiseOrHiddenWorldWearable = false;
+    if (row.path == WearableDrawPath::World) {
+      std::int64_t disguiseWearable = 0;
+      if (rankedInt(state, "m_bDisguiseWearable", disguiseWearable) && disguiseWearable != 0) {
+        disguiseOrHiddenWorldWearable = true;
+      }
+      std::int64_t wearableEffects = 0;
+      if (!disguiseOrHiddenWorldWearable
+          && rankedInt(state, "m_fEffects", wearableEffects)
+          && (wearableEffects & 0x20) != 0) {
+        disguiseOrHiddenWorldWearable = true;
+      }
+      if (!disguiseOrHiddenWorldWearable && !row.model.path.empty()) {
+        std::string low = row.model.path;
+        for (char& ch : low) {
+          if (ch == '\\') ch = '/';
+          else if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        const auto sl = low.find_last_of('/');
+        const auto fn = sl == std::string::npos ? low : low.substr(sl + 1);
+        if (low.find("/v_models/") != std::string::npos
+            || (fn.size() >= 6 && fn.rfind("v_", 0) == 0)
+            || (fn.size() >= 9 && fn.rfind("c_", 0) == 0
+                && fn.compare(fn.size() - 9, 9, "_arms.mdl") == 0)) {
+          disguiseOrHiddenWorldWearable = true;
+        }
+      }
+    }
+    if (row.classRule->verdict != WearableClassVerdict::Allowed || disguiseOrHiddenWorldWearable) {
       row.reject = WearableRejectReason::ClassNotAllowed;
       ++table.counters.rejectClassNotAllowed;
     } else if (attribution.status == WearableAttributionStatus::UnattributedGenerationChanged) {

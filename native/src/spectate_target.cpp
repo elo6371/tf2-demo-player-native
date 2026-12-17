@@ -152,14 +152,16 @@ void SpectateDirector::update(double nowSeconds,
   if (manualPending_) {
     manualPending_ = false;
     const SpectateSlot* manualSlot = nullptr;
-    const bool usable = manualTarget_ >= 0 && slotFor(manualTarget_, slots, &manualSlot)
-      && slotObservable(*manualSlot) && slotAlive(*manualSlot);
+    const bool slotFound = manualTarget_ >= 0 && slotFor(manualTarget_, slots, &manualSlot);
+    const bool manualAlive = slotFound && slotObservable(*manualSlot) && slotAlive(*manualSlot);
+    const bool usable = manualAlive
+      || (holdDeadTarget_ && slotFound && manualSlot->isPlayer && manualSlot->hasOrigin);
     if (usable) {
       ++manualPicks_;
       if (manualTarget_ != target_) {
         target_ = manualTarget_;
         source_ = SpectateSource::Manual;
-        targetDeadRecorded_ = false;
+        targetDeadRecorded_ = !manualAlive;
         transitionActive_ = false;
         focus_[0] = manualSlot->origin[0];
         focus_[1] = manualSlot->origin[1];
@@ -168,14 +170,8 @@ void SpectateDirector::update(double nowSeconds,
       } else {
         source_ = SpectateSource::Manual;
       }
-      // Refresh the snapshot-derived readings this update is about to use. The
-      // manual pick is this frame's answer, but targetAlive was computed in step 4
-      // from the OLD target, so leaving it stale made step 6 believe the player we
-      // had just picked was not alive, hand the camera to somebody else in the
-      // same frame, and animate the move -- a manual pick turning into a
-      // handover, which is the one thing the task says must not happen.
       targetPresent = true;
-      targetAlive = true;
+      targetAlive = manualAlive;
       targetSlot = manualSlot;
     } else {
       // Clicking a corpse or a slot that is no longer there changes nothing; the
@@ -191,6 +187,11 @@ void SpectateDirector::update(double nowSeconds,
     desired = handle.entityIndex;
     desiredSource = SpectateSource::Director;
   } else if (targetAlive) {
+    desired = target_;
+    desiredSource = source_;
+  } else if (holdDeadTarget_ && target_ >= 0 && targetPresent) {
+    // Workspace playback stays locked on the observed player while dead (including
+    // across fast-forward/rewind seeks) instead of jumping to another player.
     desired = target_;
     desiredSource = source_;
   } else {
@@ -273,10 +274,12 @@ void SpectateDirector::update(double nowSeconds,
       focusValid_ = true;
     }
   } else if (haveLive) {
-    focus_[0] = live->origin[0];
-    focus_[1] = live->origin[1];
-    focus_[2] = live->origin[2];
-    focusValid_ = true;
+    if (!holdDeadTarget_ || slotAlive(*live) || !focusValid_) {
+      focus_[0] = live->origin[0];
+      focus_[1] = live->origin[1];
+      focus_[2] = live->origin[2];
+      focusValid_ = true;
+    }
   }
 }
 

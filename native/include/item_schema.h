@@ -18,6 +18,11 @@ struct ItemSchemaEntry {
   std::string itemSlot;
   std::string modelPlayer;
   std::string modelWorld;
+  std::string extraWearable;
+  std::string extraWearableVm;
+  int skinRed = -1;
+  int skinBlu = -1;
+  bool isAustralium = false;
   std::unordered_map<std::string, std::string> modelPlayerPerClass;
   std::unordered_map<std::string, std::string> visuals;
   bool hasExplicitModel = false;
@@ -53,6 +58,16 @@ struct AppearanceVisualDeclaration {
   AppearanceDataStatus resourceStatus = AppearanceDataStatus::Unknown;
 };
 
+struct WeaponVisualExtras {
+  std::string attachedModel;
+  std::string attachedModelVm;
+  int weaponSkinOverride = -1;
+  int attachedSkinOverride = -1;
+  bool isBotkiller = false;
+  bool isFestive = false;
+  bool isAustralium = false;
+};
+
 struct AppearanceResolution {
   int itemDefinitionIndex = -1;
   int paintKitId = -1;
@@ -79,6 +94,7 @@ public:
   std::vector<PlayerBodygroupRule> playerBodygroups(int itemDefinitionIndex, int team, int style = 0) const;
   const PaintKitEntry* findPaintKit(int paintKitId) const;
   AppearanceResolution resolveAppearance(int itemDefinitionIndex, int paintKitId, int skin) const;
+  WeaponVisualExtras weaponExtras(int itemDefinitionIndex, int team, bool festivized, bool australium) const;
   std::size_t paintKitCount() const { return paintKits_.size(); }
   std::size_t size() const { return entries_.size(); }
   const std::filesystem::path& sourcePath() const { return sourcePath_; }

@@ -840,9 +840,9 @@ bool buildAssetReferenceList(DemoNetworkSummary& summary, std::vector<AssetRefer
         for (const auto& [name, value] : state.properties) {
           if ((name == suffix || (name.size() > std::strlen(suffix) &&
               name.compare(name.size() - std::strlen(suffix), std::strlen(suffix), suffix) == 0)) &&
-              value.type == SendPropType::String && !value.stringValue.empty()) {
+              value.type == SendPropType::String && !value.stringValue().empty()) {
             known = true;
-            target = value.stringValue;
+            target = value.stringValue();
             return;
           }
         }
@@ -854,10 +854,10 @@ bool buildAssetReferenceList(DemoNetworkSummary& summary, std::vector<AssetRefer
     findInt({"m_iWorldModelIndex"}, reference.hasWorldModelIndex, reference.worldModelIndex);
     findInt({"m_iViewModelIndex"}, reference.hasViewModelIndex, reference.viewModelIndex);
     for (const auto& [name, value] : state.properties) {
-      if (value.type != SendPropType::String || value.stringValue.empty()) continue;
+      if (value.type != SendPropType::String || value.stringValue().empty()) continue;
       if (name == "m_ModelName" || name == "m_iszModelName" || name.find("ModelName") != std::string::npos) {
         reference.hasModelPath = true;
-        reference.modelPath = value.stringValue;
+        reference.modelPath = value.stringValue();
         break;
       }
     }

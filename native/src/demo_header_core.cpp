@@ -7,6 +7,10 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
 #include <limits>
 #include <functional>
 #include <initializer_list>
@@ -239,64 +243,97 @@ bool readDemoEntryPayload(const std::filesystem::path& path, const DemoIndexEntr
 bool indexDemoFile(const std::filesystem::path& path, const DemoHeader& header, DemoIndex& index) {
   index = {};
   if (!header.valid) { index.error = "cannot index invalid demo header"; return false; }
-  std::ifstream file(path, std::ios::binary);
-  if (!file) { index.error = "demo file cannot be opened"; return false; }
-  file.seekg(0, std::ios::end);
-  const auto end = file.tellg();
-  if (end < 1072) { index.error = "demo header is truncated"; return false; }
-  const std::uint64_t fileSize = static_cast<std::uint64_t>(end);
-  file.seekg(1072, std::ios::beg);
+  struct ScopedMap {
+    HANDLE file = INVALID_HANDLE_VALUE;
+    HANDLE map = nullptr;
+    const std::uint8_t* data = nullptr;
+    std::uint64_t size = 0;
+    ~ScopedMap() {
+      if (data) UnmapViewOfFile(data);
+      if (map) CloseHandle(map);
+      if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    }
+  } view;
+  view.file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+  if (view.file == INVALID_HANDLE_VALUE) { index.error = "demo file cannot be opened"; return false; }
+  LARGE_INTEGER li{};
+  if (!GetFileSizeEx(view.file, &li) || li.QuadPart < 1072) {
+    index.error = "demo header is truncated";
+    return false;
+  }
+  view.size = static_cast<std::uint64_t>(li.QuadPart);
+  view.map = CreateFileMappingW(view.file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+  if (view.map) {
+    view.data = static_cast<const std::uint8_t*>(MapViewOfFile(view.map, FILE_MAP_READ, 0, 0, 0));
+  }
+  if (!view.data) { index.error = "demo file cannot be mapped"; return false; }
+
+  const std::uint8_t* const buf = view.data;
+  const std::uint64_t fileSize = view.size;
   const std::size_t prefixSize = header.demoProtocol >= 4 ? 6 : 5;
   constexpr std::size_t packetInfoSize = 76;
+  const auto readI32Mem = [&](std::uint64_t off, std::int32_t& out) -> bool {
+    if (off + 4u > fileSize) return false;
+    std::memcpy(&out, buf + off, 4u);
+    return true;
+  };
+  index.entries.reserve(static_cast<std::size_t>(fileSize / 512u + 64u));
+  index.packetInSequence.reserve(static_cast<std::size_t>(fileSize / 600u + 64u));
+  index.packetOutSequence.reserve(static_cast<std::size_t>(fileSize / 600u + 64u));
   std::uint64_t cursor = 1072;
   while (cursor < fileSize) {
     const std::uint64_t commandOffset = cursor;
-    std::uint8_t command = 0; std::int32_t tick = 0;
-    if (!readExact(file, &command, 1)) { index.malformedOffset = static_cast<std::size_t>(cursor); index.error = "truncated command prefix"; return false; }
-    ++cursor;
+    const std::uint8_t command = buf[cursor++];
+    std::int32_t tick = 0;
     if (command == 7 && fileSize - cursor == 3) {
-      std::uint8_t tickBytes[3]{};
-      if (!readExact(file, tickBytes, sizeof(tickBytes))) { index.malformedOffset = static_cast<std::size_t>(commandOffset); index.error = "truncated command tick"; return false; }
-      tick = static_cast<std::int32_t>(tickBytes[0])
-        | (static_cast<std::int32_t>(tickBytes[1]) << 8)
-        | (static_cast<std::int32_t>(tickBytes[2]) << 16);
+      tick = static_cast<std::int32_t>(buf[cursor])
+        | (static_cast<std::int32_t>(buf[cursor + 1]) << 8)
+        | (static_cast<std::int32_t>(buf[cursor + 2]) << 16);
       cursor += 3;
     } else {
-      if (!readI32Stream(file, tick)) { index.malformedOffset = static_cast<std::size_t>(cursor); index.error = "truncated command prefix"; return false; }
+      if (!readI32Mem(cursor, tick)) { index.malformedOffset = static_cast<std::size_t>(cursor); index.error = "truncated command prefix"; return false; }
       cursor += 4;
     }
-    if (prefixSize == 6 && command != 7) { std::uint8_t slot = 0; if (!readExact(file, &slot, 1)) { index.malformedOffset = static_cast<std::size_t>(commandOffset); index.error = "truncated player slot"; return false; } ++cursor; }
-    std::uint64_t payloadOffset = cursor; std::uint64_t payloadSize = 0;
+    if (prefixSize == 6 && command != 7) {
+      if (cursor >= fileSize) { index.malformedOffset = static_cast<std::size_t>(commandOffset); index.error = "truncated player slot"; return false; }
+      ++cursor;
+    }
+    std::uint64_t payloadOffset = cursor;
+    std::uint64_t payloadSize = 0;
     if (command == 1 || command == 2) {
       if (cursor + packetInfoSize + 12 > fileSize) { index.malformedOffset = static_cast<std::size_t>(commandOffset); index.error = "truncated packet header"; return false; }
-      // task-35: mirror indexDemoCommands — the two int32 after the cmdinfo block
-      // are the packet in/out sequence numbers. The streaming index must record
-      // them too, otherwise the tick audit has nothing to compare.
-      file.seekg(static_cast<std::streamoff>(packetInfoSize), std::ios::cur); cursor += packetInfoSize;
+      cursor += packetInfoSize;
       std::int32_t inSequence = 0;
       std::int32_t outSequence = 0;
-      if (!readI32Stream(file, inSequence) || !readI32Stream(file, outSequence)) {
-        index.malformedOffset = static_cast<std::size_t>(commandOffset); index.error = "truncated packet sequence"; return false;
-      }
+      std::memcpy(&inSequence, buf + cursor, 4u);
+      std::memcpy(&outSequence, buf + cursor + 4u, 4u);
       index.packetInSequence.push_back(inSequence);
       index.packetOutSequence.push_back(outSequence);
       cursor += 8;
-      std::int32_t length = 0; if (!readI32Stream(file, length) || length < 0) { index.malformedOffset = static_cast<std::size_t>(commandOffset); index.error = "invalid packet length"; return false; }
+      std::int32_t length = 0;
+      std::memcpy(&length, buf + cursor, 4u);
+      if (length < 0) { index.malformedOffset = static_cast<std::size_t>(commandOffset); index.error = "invalid packet length"; return false; }
       cursor += 4; payloadOffset = cursor; payloadSize = static_cast<std::uint64_t>(length); ++index.packetCount;
     } else if (command == 3 || command == 7) {
       payloadOffset = cursor;
     } else if (command == 4 || command == 6 || command == 8) {
-      std::int32_t length = 0; if (!readI32Stream(file, length) || length < 0) { index.malformedOffset = static_cast<std::size_t>(commandOffset); index.error = "invalid length-prefixed command"; return false; }
+      std::int32_t length = 0;
+      if (!readI32Mem(cursor, length) || length < 0) { index.malformedOffset = static_cast<std::size_t>(commandOffset); index.error = "invalid length-prefixed command"; return false; }
       cursor += 4; payloadOffset = cursor; payloadSize = static_cast<std::uint64_t>(length);
     } else if (command == 5) {
-      std::int32_t sequence = 0; if (!readI32Stream(file, sequence)) { index.malformedOffset = static_cast<std::size_t>(commandOffset); index.error = "truncated user command sequence"; return false; }
-      cursor += 4; std::int32_t length = 0; if (!readI32Stream(file, length) || length < 0) { index.malformedOffset = static_cast<std::size_t>(commandOffset); index.error = "invalid user command length"; return false; }
+      std::int32_t sequence = 0;
+      if (!readI32Mem(cursor, sequence)) { index.malformedOffset = static_cast<std::size_t>(commandOffset); index.error = "truncated user command sequence"; return false; }
+      cursor += 4;
+      std::int32_t length = 0;
+      if (!readI32Mem(cursor, length) || length < 0) { index.malformedOffset = static_cast<std::size_t>(commandOffset); index.error = "invalid user command length"; return false; }
       cursor += 4; payloadOffset = cursor; payloadSize = static_cast<std::uint64_t>(length);
-    } else { index.malformedOffset = static_cast<std::size_t>(commandOffset); index.error = "unknown demo command"; return false; }
+    } else {
+      index.malformedOffset = static_cast<std::size_t>(commandOffset); index.error = "unknown demo command"; return false;
+    }
     if (payloadSize > fileSize - cursor) { index.malformedOffset = static_cast<std::size_t>(commandOffset); index.error = "command payload exceeds file"; return false; }
     index.entries.push_back({tick, command, static_cast<std::size_t>(commandOffset), static_cast<std::size_t>(payloadOffset), static_cast<std::size_t>(payloadSize)});
     ++index.commandCount; cursor += payloadSize;
-    file.seekg(static_cast<std::streamoff>(cursor), std::ios::beg);
     if (command == 7) break;
   }
   index.valid = !index.entries.empty();

@@ -2,6 +2,8 @@
 
 #include "main_internal.h"
 
+#include <cstring>
+
 namespace tf2::native::main_internal {
 
 std::vector<std::uint8_t> interpolateSceneEntities(EntitySnapshotReplay& snapshot,
@@ -30,6 +32,7 @@ std::vector<std::uint8_t> interpolateSceneEntities(EntitySnapshotReplay& snapsho
     }
     if (limits.trace) traceFmt("%s", formatEntityInterpBracketTrace(bracket).c_str());
     if (!bracket.valid || (!bracket.hasOrigin && !bracket.hasAngles)) continue;
+    if (bracket.source == nullptr || std::strcmp(bracket.source, "lerp") != 0) continue;
     const auto pose = evaluateSinglePointInterp(
         bracket.prev, bracket.curr, static_cast<float>(bracket.frac), true, false);
     snapshot.applyPose(slot, pose.origin, bracket.hasOrigin, pose.angles, bracket.hasAngles);

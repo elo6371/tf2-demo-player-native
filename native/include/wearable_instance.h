@@ -433,6 +433,7 @@ struct WearableTableRequest {
   bool assetRootValid = false;
   std::string assetRootDescribe;
   std::string schemaError;
+  bool allowOwnerGenerationChange = false;
 };
 WearableInstanceTable buildWearableInstanceTable(const DemoNetworkSummary& summary,
                                                  const WearableTableRequest& request);

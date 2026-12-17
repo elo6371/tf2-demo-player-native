@@ -68,6 +68,7 @@
 #include <vector>
 
 #include "audio_player.h"
+#include "demo_header.h"
 #include "vpk_archive.h"
 
 using namespace tf2::native;
@@ -985,6 +986,52 @@ void runContract(ContractRun& run) {
   // readings line is an ordered list and this probe's contract says new keys
   // are appended, not inserted).
   readLoopMetadata(run);
+
+  // -- 10. T3.3: SND_STOP bitwise detection & real-time coordinate tracking --
+  {
+    DecodedSoundEvent bitStop;
+    bitStop.tick = 12;
+    bitStop.soundIndex = 42;
+    bitStop.entityIndex = 15;
+    bitStop.channel = 6;
+    bitStop.flags = static_cast<std::uint16_t>((1u << 2) | (1u << 0)); // SND_STOP | SND_CHANGE_VOL
+    bitStop.resourceName = "weapons/sentry_shoot.wav";
+    SoundEventTimeline stopTimeline;
+    const auto stopCounts = buildSoundTimeline({bitStop}, true, 0, 66.0, stopTimeline);
+    const bool bitStopDetected = stopCounts.refused == 0
+      && stopTimeline.events().size() == 1u
+      && stopTimeline.events()[0].stop;
+    check(run, "SND_STOP is detected bitwise when combined with other sound flags", bitStopDetected);
+
+    AudioEventScheduler spatialTracker;
+    spatialTracker.setListenerPose(0.0f, 0.0f, 0.0f, 0.0f);
+    float trackedOrigin[3] = {0.0f, 100.0f, 0.0f};
+    spatialTracker.setEntityOriginResolver([&](std::int32_t entityIndex, float outOrigin[3]) {
+      if (entityIndex != 15) return false;
+      outOrigin[0] = trackedOrigin[0];
+      outOrigin[1] = trackedOrigin[1];
+      outOrigin[2] = trackedOrigin[2];
+      return true;
+    });
+    spatialTracker.setResolver([&run](const std::string&, WavPcmData& out) {
+      out = run.fixture;
+      return true;
+    });
+    std::vector<float> observedPans;
+    spatialTracker.setOutcomeSink([&](const WavPcmData&, float, float pan) {
+      observedPans.push_back(pan);
+      return AudioEventScheduler::PlaybackOutcome::played;
+    });
+    SoundEventTimeline trackTimeline;
+    auto trackEv = eventAt(1, 1, "weapons/probe_weapon.wav");
+    trackEv.entityIndex = 15;
+    trackTimeline.add(trackEv);
+    trackedOrigin[1] = -100.0f;
+    spatialTracker.reset(0);
+    spatialTracker.advance(trackTimeline, 1);
+    check(run, "entity origin resolver tracks live entity coordinates on playback",
+      observedPans.size() == 1u && observedPans[0] > 0.9f);
+  }
 }
 
 // --------------------------------------------------------------------------

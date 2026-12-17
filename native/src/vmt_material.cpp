@@ -165,6 +165,14 @@ bool resolveNode(VmtNode& node, const VmtParser::IncludeReader& read, int depth,
     error = "patch include did not parse: " + resource + ": " + includeError; return false;
   }
   if (!resolveNode(included, read, depth + 1, patch, includeError)) { error = includeError; return false; }
+  const auto insert = node.root.find("insert");
+  if (insert != node.root.end() && insert->second.object) {
+    for (const auto& entry : insert->second.fields) {
+      if (entry.second.object) { patch.objectBlocks.push_back(entry.first); continue; }
+      included.root.emplace(entry.first, entry.second);
+      patch.replaced.push_back(entry.first);
+    }
+  }
   const auto replace = node.root.find("replace");
   if (replace != node.root.end() && replace->second.object) {
     for (const auto& entry : replace->second.fields) {
@@ -328,10 +336,10 @@ bool extractFields(const std::unordered_map<std::string, VmtValue>& root, VmtMat
     }
   }
   material.noCull = enabled(scalar(root, "$nocull")) || scalar(root, "$cull") == "0";
+  material.decal = enabled(scalar(root, "$decal"));
   material.aboveWater = enabled(scalar(root, "$abovewater"));
   const auto shaderName = lower(material.shader);
   material.additive = enabled(scalar(root, "$additive"));
-  material.unlit = shaderName == "unlitgeneric" || shaderName == "unlittwotexture";
   material.modulate = shaderName == "modulate";
   material.modulate2x = material.modulate && enabled(scalar(root, "$mod2x"));
   const std::string color = scalar(root, "$color2");

@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "native_ui.h"
+#include "ui_theme.h"
 // The workspace draws the timeline strip, the review banner and the player
 // panel. Those composers are pure (no D3D, no window, no renderer) and already
 // shared with the HUD path, so the shell reads them rather than keeping a second
@@ -159,6 +160,7 @@ struct StartupLayout {
   UiRectF background;
   UiRectF brand;
   UiRectF tagline;
+  UiRectF themeButton;
   UiRectF languageButton;
   UiRectF dropZone;
   UiRectF dropText;
@@ -278,9 +280,13 @@ bool anomalyFilterMatches(AnomalyFilter filter, int kind);
 std::wstring anomalyKindLabel(int kind);   // 卡顿/瞬移/急转/未知
 UiPalette anomalyKindPalette(int kind);    // Bad / Accent / Text
 
+enum class AnomalySeverityFilter { All = 0, HighOnly = 1, MediumAndHigh = 2 };
+
 struct AnomalyRowView {
   int sourceIndex = -1;          // index into the UiResultRow list (click payload)
   int kind = 0;
+  int severity = 0;              // 0=Low, 1=Medium, 2=High
+  int confidence = 0;            // 0..100
   std::int32_t startTick = 0;
   std::int32_t endTick = 0;
   std::int32_t durationTicks = 0;
@@ -288,15 +294,17 @@ struct AnomalyRowView {
   std::int32_t entity = -1;
   double startSeconds = 0.0;
   double durationSeconds = 0.0;
-  std::wstring type;    // 卡顿/瞬移/急转
+  std::wstring type;    // 卡顿/瞬移/急转/Silent Aim/...
   std::wstring player;  // name, or "—" when the row has no entity / no name
+  std::wstring tag;     // human-readable context tag
 };
 
-// Rows sorted by start tick (then by their source position, so equal starts
-// keep the detector's order). `filter` applies after the sort; the source index
-// is preserved so a click addresses the row activateResultRow saw.
 std::vector<AnomalyRowView> buildAnomalyRows(const std::vector<UiResultRow>& rows,
     const std::vector<UiPlayerName>& names, AnomalyFilter filter = AnomalyFilter::All);
+std::vector<AnomalyRowView> buildAnomalyRowsForReview(const std::vector<UiResultRow>& rows,
+    const std::vector<UiPlayerName>& names, AnomalyFilter filter = AnomalyFilter::All,
+    AnomalySeverityFilter severityFilter = AnomalySeverityFilter::All,
+    std::int32_t playerEntityFilter = -1, bool hideLowByDefault = true);
 std::vector<AnomalyRowView> filterAnomalyRows(const std::vector<AnomalyRowView>& rows,
     AnomalyFilter filter);
 
@@ -371,6 +379,7 @@ struct WorkspaceLayout {
   UiRectF transportTime;
   UiRectF mapButton;
   UiRectF splitButton;
+  UiRectF themeButton;
   UiRectF workspaceSettingsButton;
   UiRectF launcherButton;
   UiRectF matchStatsButton;
@@ -436,6 +445,7 @@ struct D2dWorkspaceInput {
   bool broadcastEnabled = false;
   bool mapOpen = false;
   bool splitEnabled = false;
+  bool splitPopout = false;
   float splitFraction = 0.5f;
   // An analyzed report adds rounds and events to the playback axis.
   const MatchTimelineReport* timeline = nullptr;
@@ -471,6 +481,7 @@ struct D2dWorkspaceInput {
   std::int32_t povRecorderEntity = -1;
   std::string povRecorderName;
   bool povTargetLeftPvs = false;
+  bool povHeldTargetDead = false;
   std::string povHeldTargetName;
   std::int32_t povBannerElapsedMs = 0;
 };
@@ -503,6 +514,7 @@ struct D2dWorkspaceModel {
   bool broadcastEnabled = false;
   bool mapOpen = false;
   bool splitEnabled = false;
+  bool splitPopout = false;
   float splitFraction = 0.5f;
   bool tracksVisible = false;
   TimelineHudStrip strip;  // composed in CLIENT pixels, placed inside layout.strip
@@ -543,6 +555,7 @@ struct D2dWorkspaceModel {
   std::int32_t povRecorderEntity = -1;
   std::string povRecorderName;
   bool povTargetLeftPvs = false;
+  bool povHeldTargetDead = false;
   std::string povHeldTargetName;
   std::int32_t povBannerElapsedMs = 0;
 };
@@ -577,6 +590,7 @@ enum class D2dWorkspaceHitKind {
   BroadcastButton,
   MapButton,
   SplitButton,
+  ThemeButton,
   WorkspaceSettingsButton,
   LauncherButton,
   DamageModeButton,
@@ -601,6 +615,7 @@ D2dWorkspaceHit hitTestWorkspace(const WorkspaceLayout& layout,
 enum class StartupHitKind {
   None = 0,
   OpenButton,
+  ThemeButton,
   LanguageButton,
   DropZone,
   RecentRow,
@@ -620,6 +635,7 @@ struct StartupInteraction {
   int hoverRecent = -1;
   bool hoverOpen = false;
   bool hoverDrop = false;
+  bool hoverTheme = false;
   int pressRecent = -1;
   bool pressOpen = false;
   // D2D step 3: the anomaly panel's own hover/press state. -1 means none.
@@ -688,12 +704,16 @@ struct D2dRuntimeCallbacks {
   void (*toggleBroadcast)(void* user) = nullptr;
   void (*toggleMap)(void* user) = nullptr;
   void (*toggleSplit)(void* user) = nullptr;
+  void (*openSplitMenu)(void* user, HWND owner) = nullptr;
   void (*openWorkspaceSettings)(void* user, HWND window) = nullptr;
   bool (*isMatchStatsKey)(void* user, WPARAM key) = nullptr;
   void (*openWorkspaceDisplay)(void* user, HWND window) = nullptr;
   void (*activateAnomaly)(void* user, int index) = nullptr;
   bool (*getEnglish)(void* user) = nullptr;
   void (*setEnglish)(void* user, bool english) = nullptr;
+  UiTheme (*getTheme)(void* user) = nullptr;
+  void (*setTheme)(void* user, UiTheme theme) = nullptr;
+  void (*openThemeMenu)(void* user, HWND owner) = nullptr;
   void (*backToPov)(void* user) = nullptr;
 };
 

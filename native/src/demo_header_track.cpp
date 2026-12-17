@@ -175,6 +175,13 @@ bool readProjectileTrackProperties(const EntityState& state, ProjectileTrackSamp
         sample.hasTeam = true;
         sample.teamRaw = value.intValue;
       }
+      if (name == "m_bCritical") {
+        sample.critical = value.intValue != 0;
+      } else if (name == "m_iDeflected") {
+        sample.deflected = static_cast<std::int32_t>(value.intValue);
+      } else if (name == "m_iType") {
+        sample.type = static_cast<std::int32_t>(value.intValue);
+      }
       for (std::size_t i = 0; i < std::size(kOwnerSlots); ++i) {
         if (!owners[i] && name == kOwnerSlots[i]) owners[i] = &value;
       }

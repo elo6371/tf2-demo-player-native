@@ -24,6 +24,7 @@
 
 #include <Windows.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -31,6 +32,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
@@ -286,6 +288,36 @@ void pushFramePanels(FramePanels& panels);
 // inside the function). Everything travels by reference because the declarations
 // stay in main and later code reads them; a field-based session would rename
 // ~310 uses, which is a rewrite, not motion.
+struct ProgressiveDemoLoader {
+  std::thread worker;
+  std::atomic<bool> cancelRequested{false};
+  std::atomic<bool> ready{false};
+  std::atomic<bool> failed{false};
+  tf2::native::DemoNetworkSummary fullSummary;
+  tf2::native::EntityInterpIndex fullInterpIndex;
+  bool hasInterpIndex = false;
+  double phase2ElapsedMs = 0.0;
+
+  ~ProgressiveDemoLoader() { cancel(); }
+  void cancel() {
+    cancelRequested.store(true, std::memory_order_release);
+    if (worker.joinable()) worker.join();
+  }
+  bool pollReady(tf2::native::DemoNetworkSummary& outSummary,
+      tf2::native::EntityInterpIndex& outInterpIndex) {
+    if (!ready.load(std::memory_order_acquire)) return false;
+    if (worker.joinable()) worker.join();
+    if (failed.load(std::memory_order_acquire)) {
+      ready.store(false, std::memory_order_release);
+      return false;
+    }
+    outSummary = std::move(fullSummary);
+    if (hasInterpIndex) outInterpIndex = std::move(fullInterpIndex);
+    ready.store(false, std::memory_order_release);
+    return true;
+  }
+};
+
 struct DemoSession {
   tf2::native::AssetRoot& assets;
   std::string& cacheStatus;
@@ -305,6 +337,9 @@ struct DemoSession {
   std::size_t& modelUnknownPaths;
   std::size_t& itemSchemaHits;
   std::size_t& itemSchemaMisses;
+  std::shared_ptr<ProgressiveDemoLoader> progressiveLoader;
+  bool playbackReady = true;
+  tf2::native::DemoMatchStats cachedMatchStats;
 };
 
 struct DemoSessionRequest {
@@ -335,6 +370,8 @@ struct DemoSessionRequest {
   bool captureProjectileModels = false;
   bool capturePlayerVisibility = false;
   bool captureViewModelSequences = false;
+  bool progressiveLoad = false;
+  bool analysisOnly = false;
   std::function<bool(unsigned)> importProgress;
   std::function<bool()> finishMotionAnalysis;
   std::function<void(const tf2::native::AssetRoot&, const std::string&)> prepareMap;
@@ -342,6 +379,8 @@ struct DemoSessionRequest {
 
 enum class DemoSessionStatus { Ok, DemoOpenFailed };
 DemoSessionStatus openDemoSession(DemoSession& session, const DemoSessionRequest& request);
+DemoSessionStatus upgradeDemoSessionForPlayback(DemoSession& session, const DemoSessionRequest& request);
+bool hasDemoAnalysisCache(const std::filesystem::path& demoPath);
 
 // ----------------------------------------------------- installer lifecycle
 // T37 (moved out of main.cpp:72-151): four modes, not "a playback run with a

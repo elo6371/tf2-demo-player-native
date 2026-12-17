@@ -18,6 +18,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <limits>
 #include <mutex>
@@ -30,12 +32,149 @@ namespace tf2::native {
 
 namespace {
 
+constexpr std::uint32_t kDxbcCacheMagic = 0x31434244u;  // "DBC1"
+constexpr std::uint32_t kDxbcCacheVersion = 1u;
+
+std::uint64_t fnv1a64(const void* data, std::size_t size, std::uint64_t seed) noexcept {
+  const auto* bytes = static_cast<const std::uint8_t*>(data);
+  std::uint64_t h = seed;
+  for (std::size_t i = 0; i < size; ++i) {
+    h ^= static_cast<std::uint64_t>(bytes[i]);
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+void hashShaderKey(const char* source, std::size_t sourceLen, const char* entry, const char* target,
+    UINT flags, std::uint64_t& outA, std::uint64_t& outB) noexcept {
+  const auto hashOne = [&](std::uint64_t seed) {
+    std::uint64_t h = fnv1a64(target, std::strlen(target), seed);
+    h = fnv1a64("|", 1, h);
+    h = fnv1a64(entry, std::strlen(entry), h);
+    h = fnv1a64(&flags, sizeof(flags), h);
+    h = fnv1a64(&sourceLen, sizeof(sourceLen), h);
+    return fnv1a64(source, sourceLen, h);
+  };
+  outA = hashOne(14695981039346656037ull);
+  outB = hashOne(0x9e3779b97f4a7c15ull);
+}
+
+std::filesystem::path dxbcCacheDirectory() {
+  const char* disabled = std::getenv("TF2_DISABLE_SHADER_CACHE");
+  if (disabled && disabled[0] == '1' && disabled[1] == '\0') return {};
+  if (const char* overrideDir = std::getenv("TF2_SHADER_CACHE_DIR")) {
+    if (overrideDir[0] != '\0') return std::filesystem::path(overrideDir);
+  }
+  if (const char* localAppData = std::getenv("LOCALAPPDATA")) {
+    if (localAppData[0] != '\0') {
+      return std::filesystem::path(localAppData) / "TF2DemoPlayer" / "shader_cache";
+    }
+  }
+  std::error_code ec;
+  const auto tmp = std::filesystem::temp_directory_path(ec);
+  if (ec || tmp.empty()) return {};
+  return tmp / "TF2DemoPlayer" / "shader_cache";
+}
+
+struct DxbcCacheHeader {
+  std::uint32_t magic = kDxbcCacheMagic;
+  std::uint32_t version = kDxbcCacheVersion;
+  std::uint64_t hashA = 0;
+  std::uint64_t hashB = 0;
+  std::uint64_t sourceLen = 0;
+  std::uint64_t bytecodeSize = 0;
+  std::uint64_t bytecodeHash = 0;
+};
+
+bool tryLoadCachedDxbc(const std::filesystem::path& cachePath, std::uint64_t hashA,
+    std::uint64_t hashB, std::size_t sourceLen, Microsoft::WRL::ComPtr<ID3DBlob>& bytecode) {
+  if (cachePath.empty()) return false;
+  std::ifstream input(cachePath, std::ios::binary);
+  if (!input) return false;
+  DxbcCacheHeader header{};
+  if (!input.read(reinterpret_cast<char*>(&header), sizeof(header))) return false;
+  if (header.magic != kDxbcCacheMagic || header.version != kDxbcCacheVersion
+      || header.hashA != hashA || header.hashB != hashB
+      || header.sourceLen != static_cast<std::uint64_t>(sourceLen)
+      || header.bytecodeSize == 0 || header.bytecodeSize > 16ull * 1024ull * 1024ull) {
+    return false;
+  }
+  std::vector<std::uint8_t> bytes(static_cast<std::size_t>(header.bytecodeSize));
+  if (!input.read(reinterpret_cast<char*>(bytes.data()),
+          static_cast<std::streamsize>(bytes.size()))) {
+    return false;
+  }
+  if (fnv1a64(bytes.data(), bytes.size(), 14695981039346656037ull) != header.bytecodeHash) {
+    return false;
+  }
+  Microsoft::WRL::ComPtr<ID3DBlob> blob;
+  if (FAILED(D3DCreateBlob(bytes.size(), blob.GetAddressOf())) || !blob) return false;
+  std::memcpy(blob->GetBufferPointer(), bytes.data(), bytes.size());
+  bytecode = std::move(blob);
+  return true;
+}
+
+void saveCachedDxbc(const std::filesystem::path& cachePath, std::uint64_t hashA,
+    std::uint64_t hashB, std::size_t sourceLen, ID3DBlob* bytecode) {
+  if (cachePath.empty() || !bytecode) return;
+  const auto size = bytecode->GetBufferSize();
+  const auto* ptr = bytecode->GetBufferPointer();
+  if (size == 0 || !ptr) return;
+  std::error_code ec;
+  std::filesystem::create_directories(cachePath.parent_path(), ec);
+  if (ec) return;
+  const auto tid = std::hash<std::thread::id>{}(std::this_thread::get_id());
+  auto tempPath = cachePath;
+  tempPath += "." + std::to_string(tid) + ".tmp";
+  {
+    std::ofstream output(tempPath, std::ios::binary | std::ios::trunc);
+    if (!output) return;
+    DxbcCacheHeader header{};
+    header.hashA = hashA;
+    header.hashB = hashB;
+    header.sourceLen = static_cast<std::uint64_t>(sourceLen);
+    header.bytecodeSize = static_cast<std::uint64_t>(size);
+    header.bytecodeHash = fnv1a64(ptr, size, 14695981039346656037ull);
+    output.write(reinterpret_cast<const char*>(&header), sizeof(header));
+    output.write(static_cast<const char*>(ptr), static_cast<std::streamsize>(size));
+    output.flush();
+    if (!output) {
+      output.close();
+      std::filesystem::remove(tempPath, ec);
+      return;
+    }
+  }
+  if (!MoveFileExW(tempPath.c_str(), cachePath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    std::filesystem::remove(tempPath, ec);
+  }
+}
+
 bool compileShader(const char* source, const char* entry, const char* target,
     Microsoft::WRL::ComPtr<ID3DBlob>& bytecode, HRESULT* compileResult = nullptr) {
+  const std::size_t sourceLen = std::strlen(source);
+  constexpr UINT kFlags = D3DCOMPILE_OPTIMIZATION_LEVEL3;
+  std::uint64_t hashA = 0;
+  std::uint64_t hashB = 0;
+  hashShaderKey(source, sourceLen, entry, target, kFlags, hashA, hashB);
+  std::filesystem::path cachePath;
+  const auto dir = dxbcCacheDirectory();
+  if (!dir.empty()) {
+    char nameBuf[48];
+    std::snprintf(nameBuf, sizeof(nameBuf), "%016llx_%016llx.dxbc",
+      static_cast<unsigned long long>(hashA), static_cast<unsigned long long>(hashB));
+    cachePath = dir / nameBuf;
+    if (tryLoadCachedDxbc(cachePath, hashA, hashB, sourceLen, bytecode)) {
+      if (compileResult) *compileResult = S_OK;
+      return true;
+    }
+  }
   Microsoft::WRL::ComPtr<ID3DBlob> errors;
-  const HRESULT result = D3DCompile(source, std::strlen(source), nullptr, nullptr, nullptr,
-    entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, bytecode.GetAddressOf(), errors.GetAddressOf());
+  const HRESULT result = D3DCompile(source, sourceLen, nullptr, nullptr, nullptr,
+    entry, target, kFlags, 0, bytecode.GetAddressOf(), errors.GetAddressOf());
   if (compileResult) *compileResult = result;
+  if (SUCCEEDED(result) && bytecode) {
+    saveCachedDxbc(cachePath, hashA, hashB, sourceLen, bytecode.Get());
+  }
   if (FAILED(result) && errors) {
     // OutputDebugString is invisible to every caller in this repo, and a shader
     // is compiled at run time, so a bad edit surfaces as a bare rc=12 from
@@ -65,7 +204,7 @@ struct PrecompiledStartupShaders {
     HRESULT hr = S_OK;
     bool ok = false;
   };
-  std::array<Slot, 19> slots{};
+  std::array<Slot, 23> slots{};
 };
 
 PrecompiledStartupShaders compileAllStartupShaders() {
@@ -74,7 +213,7 @@ PrecompiledStartupShaders compileAllStartupShaders() {
     const char* source;
     const char* target;
   };
-  const std::array<ShaderSpec, 19> specs{{
+  const std::array<ShaderSpec, 23> specs{{
     {vertexSource, "vs_5_0"},
     {pixelSource, "ps_5_0"},
     {worldVertexSource, "vs_5_0"},
@@ -94,6 +233,10 @@ PrecompiledStartupShaders compileAllStartupShaders() {
     {hudVertexSource, "vs_5_0"},
     {hudPixelSource, "ps_5_0"},
     {worldDynamicBrushVertexSource, "vs_5_0"},
+    {blurVertexSource, "vs_5_0"},
+    {heatVignettePixelSource, "ps_5_0"},
+    {trajectoryRibbonVertexSource, "vs_5_0"},
+    {trajectoryRibbonPixelSource, "ps_5_0"},
   }};
   PrecompiledStartupShaders result;
   const unsigned hw = std::thread::hardware_concurrency();
@@ -431,10 +574,54 @@ bool Renderer::createPipeline() {
       {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
       {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
       {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 28, D3D11_INPUT_PER_VERTEX_DATA, 0},
+      {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 36, D3D11_INPUT_PER_VERTEX_DATA, 0},
     };
-    if (FAILED(device_->CreateInputLayout(fxElements, 3,
+    if (FAILED(device_->CreateInputLayout(fxElements, 4,
           fxVertexBytecode->GetBufferPointer(), fxVertexBytecode->GetBufferSize(),
           gameplayFxInputLayout_.GetAddressOf()))) {
+      lastError_ = E_FAIL;
+      return false;
+    }
+  }
+
+  initStage_ = "compileShaders.t8Effects";
+  {
+    const auto& hvVertexBytecode = shaderJobs[19].blob;
+    const auto& hvPixelBytecode = shaderJobs[20].blob;
+    const auto& trVertexBytecode = shaderJobs[21].blob;
+    if (!shaderJobs[19].ok || !shaderJobs[20].ok || !shaderJobs[21].ok) {
+      lastError_ = !shaderJobs[19].ok ? shaderJobs[19].hr
+        : (!shaderJobs[20].ok ? shaderJobs[20].hr : shaderJobs[21].hr);
+      return false;
+    }
+    if (FAILED(device_->CreateVertexShader(hvVertexBytecode->GetBufferPointer(),
+          hvVertexBytecode->GetBufferSize(), nullptr, heatVignetteVertexShader_.GetAddressOf()))
+        || FAILED(device_->CreatePixelShader(hvPixelBytecode->GetBufferPointer(),
+          hvPixelBytecode->GetBufferSize(), nullptr, heatVignettePixelShader_.GetAddressOf()))
+        || FAILED(device_->CreateVertexShader(trVertexBytecode->GetBufferPointer(),
+          trVertexBytecode->GetBufferSize(), nullptr, trajectoryRibbonVertexShader_.GetAddressOf()))) {
+      lastError_ = E_FAIL;
+      return false;
+    }
+    const D3D11_INPUT_ELEMENT_DESC trElements[] = {
+      {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+      {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
+      {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 28, D3D11_INPUT_PER_VERTEX_DATA, 0},
+      {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 36, D3D11_INPUT_PER_VERTEX_DATA, 0},
+    };
+    if (FAILED(device_->CreateInputLayout(trElements, 4,
+          trVertexBytecode->GetBufferPointer(), trVertexBytecode->GetBufferSize(),
+          trajectoryRibbonInputLayout_.GetAddressOf()))) {
+      lastError_ = E_FAIL;
+      return false;
+    }
+    const auto& trPixelBytecode = shaderJobs[22].blob;
+    if (!shaderJobs[22].ok) {
+      lastError_ = shaderJobs[22].hr;
+      return false;
+    }
+    if (FAILED(device_->CreatePixelShader(trPixelBytecode->GetBufferPointer(),
+          trPixelBytecode->GetBufferSize(), nullptr, trajectoryRibbonPixelShader_.GetAddressOf()))) {
       lastError_ = E_FAIL;
       return false;
     }
@@ -862,6 +1049,11 @@ bool Renderer::createPipeline() {
   initStage_ = "createDepthState.worldBlended";
   if (FAILED(device_->CreateDepthStencilState(&worldBlendedDepthDescription,
       worldBlendedDepthStencilState_.GetAddressOf()))) return false;
+  D3D11_DEPTH_STENCIL_DESC decalDepthDescription = depthDescription;
+  decalDepthDescription.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+  decalDepthDescription.DepthFunc = D3D11_COMPARISON_LESS_EQUAL;
+  if (FAILED(device_->CreateDepthStencilState(&decalDepthDescription,
+      worldDecalDepthStencilState_.GetAddressOf()))) return false;
   D3D11_BLEND_DESC worldAlphaBlendDescription{};
   worldAlphaBlendDescription.RenderTarget[0].BlendEnable = TRUE;
   worldAlphaBlendDescription.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
@@ -888,47 +1080,7 @@ bool Renderer::createPipeline() {
   mapBlendDescription.RenderTarget[0].DestBlend = D3D11_BLEND_SRC_COLOR;
   if (FAILED(device_->CreateBlendState(&mapBlendDescription,
       mapModulate2xBlendState_.GetAddressOf()))) return false;
-  D3D11_RASTERIZER_DESC rasterDescription{};
-  rasterDescription.FillMode = D3D11_FILL_SOLID;
-  rasterDescription.CullMode = D3D11_CULL_BACK;
-  // The world's stored winding is front-facing in a left-handed, unmirrored
-  // pipeline; the horizontal flip (renderer_internal.h) reverses screen winding,
-  // so the front-face rule reverses with it. sky/noCull/water are clones of this
-  // description and inherit the flip, which is what keeps the water pass from
-  // changing classification relative to the world pass.
-  rasterDescription.FrontCounterClockwise = horizontalFlipCorrectionEnabled() ? TRUE : FALSE;
-  rasterDescription.DepthClipEnable = TRUE;
-  rasterDescription.MultisampleEnable = multisampleScene_ != nullptr;
-  if (FAILED(device_->CreateRasterizerState(&rasterDescription, rasterizerState_.GetAddressOf()))) return false;
-  // The sky box is drawn from the inside, so the world's back-face culling
-  // would remove all six of its sides and the sky would be a no-op that
-  // reported itself as drawn. Culling off for that one pass is the honest fix;
-  // winding the box inward would work too and would fail silently the first
-  // time somebody changed the box.
-  D3D11_RASTERIZER_DESC skyRasterDescription = rasterDescription;
-  skyRasterDescription.CullMode = D3D11_CULL_NONE;
-  if (FAILED(device_->CreateRasterizerState(&skyRasterDescription,
-      worldSkyRasterizerState_.GetAddressOf()))) return false;
-  // T10 diagnostic: the world rasterizer with culling off, so one capture can
-  // draw the frame both ways and the missing faces get attributed to the
-  // winding instead of guessed at. The product's own draws keep cull-back;
-  // only a caller that turned the diagnostic on reaches this state.
-  D3D11_RASTERIZER_DESC worldNoCullDescription = rasterDescription;
-  worldNoCullDescription.CullMode = D3D11_CULL_NONE;
-  if (FAILED(device_->CreateRasterizerState(&worldNoCullDescription,
-      worldNoCullRasterizerState_.GetAddressOf()))) return false;
-  // The water pass draws the same triangles the world pass already drew, so a
-  // coplanar surface would z-fight and the frame would speckle instead of
-  // showing water. The bias pulls the water toward the camera; it is stated
-  // rather than left to the driver because a bias that is too small produces a
-  // plausible-looking noisy picture and one that is too large pulls water over
-  // geometry that should be in front of it. Both values are pinned constants and
-  // the pixel comparison would redden if they changed.
-  D3D11_RASTERIZER_DESC waterRasterDescription = rasterDescription;
-  waterRasterDescription.DepthBias = -256;
-  waterRasterDescription.SlopeScaledDepthBias = -2.0f;
-  if (FAILED(device_->CreateRasterizerState(&waterRasterDescription,
-      worldWaterRasterizerState_.GetAddressOf()))) return false;
+  if (!createRasterizerStates()) return false;
   D3D11_BUFFER_DESC constantsDescription{};
   // ByteWidth must equal sizeof(WorldConstantsData) in drawFrame(): mvp (64
   // bytes) plus eight float4 blocks (128) is 192. It was 160 -- "rounded up so
@@ -1329,11 +1481,113 @@ void Renderer::resize(UINT width, UINT height) {
   else lastError_ = S_OK;
 }
 
+bool Renderer::createPopoutTarget(UINT width, UINT height) {
+  if (!popoutSwapChain_ || !device_ || width == 0 || height == 0) return false;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> backBuffer;
+  if (FAILED(popoutSwapChain_->GetBuffer(0, IID_PPV_ARGS(backBuffer.GetAddressOf())))) return false;
+  if (FAILED(device_->CreateRenderTargetView(backBuffer.Get(), nullptr, popoutTarget_.GetAddressOf()))) return false;
+  D3D11_TEXTURE2D_DESC depthDesc{};
+  depthDesc.Width = width;
+  depthDesc.Height = height;
+  depthDesc.MipLevels = 1;
+  depthDesc.ArraySize = 1;
+  depthDesc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+  depthDesc.SampleDesc.Count = 1;
+  depthDesc.Usage = D3D11_USAGE_DEFAULT;
+  depthDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+  if (FAILED(device_->CreateTexture2D(&depthDesc, nullptr, popoutDepthTexture_.GetAddressOf()))) {
+    releasePopoutTarget();
+    return false;
+  }
+  if (FAILED(device_->CreateDepthStencilView(popoutDepthTexture_.Get(), nullptr, popoutDepthStencilView_.GetAddressOf()))) {
+    releasePopoutTarget();
+    return false;
+  }
+  popoutWidth_ = width;
+  popoutHeight_ = height;
+  return true;
+}
+
+void Renderer::releasePopoutTarget() {
+  popoutDepthStencilView_.Reset();
+  popoutDepthTexture_.Reset();
+  popoutTarget_.Reset();
+  popoutWidth_ = 0;
+  popoutHeight_ = 0;
+}
+
+bool Renderer::attachPopoutWindow(HWND window) {
+  if (!device_ || !window || !IsWindow(window)) return false;
+  if (popoutWindow_ == window && popoutSwapChain_ && popoutTarget_) return true;
+  detachPopoutWindow();
+  RECT client{};
+  if (!GetClientRect(window, &client)) return false;
+  const UINT width = static_cast<UINT>((std::max)(2L, client.right - client.left));
+  const UINT height = static_cast<UINT>((std::max)(2L, client.bottom - client.top));
+  Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
+  if (FAILED(device_.As(&dxgiDevice)) || !dxgiDevice) return false;
+  Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+  if (FAILED(dxgiDevice->GetAdapter(adapter.GetAddressOf())) || !adapter) return false;
+  Microsoft::WRL::ComPtr<IDXGIFactory> factory;
+  if (FAILED(adapter->GetParent(IID_PPV_ARGS(factory.GetAddressOf()))) || !factory) return false;
+  DXGI_SWAP_CHAIN_DESC desc{};
+  desc.BufferCount = 2;
+  desc.BufferDesc.Width = width;
+  desc.BufferDesc.Height = height;
+  desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+  desc.OutputWindow = window;
+  desc.SampleDesc.Count = 1;
+  desc.Windowed = TRUE;
+  desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+  desc.Flags = 0u;
+  HRESULT hr = factory->CreateSwapChain(device_.Get(), &desc, popoutSwapChain_.GetAddressOf());
+  if (FAILED(hr)) {
+    desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+    hr = factory->CreateSwapChain(device_.Get(), &desc, popoutSwapChain_.GetAddressOf());
+  }
+  if (FAILED(hr) || !popoutSwapChain_) {
+    popoutSwapChain_.Reset();
+    return false;
+  }
+  factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
+  popoutWindow_ = window;
+  if (!createPopoutTarget(width, height)) {
+    detachPopoutWindow();
+    return false;
+  }
+  return true;
+}
+
+void Renderer::resizePopoutWindow(UINT width, UINT height) {
+  if (!popoutSwapChain_ || width < 2u || height < 2u
+      || (width == popoutWidth_ && height == popoutHeight_)) return;
+  if (context_) {
+    context_->OMSetRenderTargets(0, nullptr, nullptr);
+    context_->Flush();
+  }
+  releasePopoutTarget();
+  const HRESULT hr = popoutSwapChain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0u);
+  if (FAILED(hr)) return;
+  createPopoutTarget(width, height);
+}
+
+void Renderer::detachPopoutWindow() {
+  if (context_) {
+    context_->OMSetRenderTargets(0, nullptr, nullptr);
+    context_->Flush();
+  }
+  releasePopoutTarget();
+  popoutSwapChain_.Reset();
+  popoutWindow_ = nullptr;
+}
+
 
 void Renderer::shutdown() {
   resetGpuFrameTiming();
   if (context_) context_->ClearState();
   releaseTarget();
+  detachPopoutWindow();
   texture_.reset();
   worldTexture_.reset();
   worldBlendTexture_.reset();
@@ -1380,6 +1634,8 @@ void Renderer::shutdown() {
   worldWaterVertexBuffer_.Reset();
   worldWaterTexture_.reset();
   worldWaterRasterizerState_.Reset();
+  worldDecalRasterizerState_.Reset();
+  worldDecalDepthStencilState_.Reset();
   worldWaterVertexCount_ = 0;
   worldWaterTextureSide_ = 0;
   worldWaterTextureBound_ = false;
@@ -1613,6 +1869,60 @@ bool Renderer::refreshSamplerState() {
     return false;
   }
   sampler_ = rebuilt;
+  return true;
+}
+
+bool Renderer::createRasterizerStates() {
+  if (!device_) return true;
+  D3D11_RASTERIZER_DESC rasterDescription{};
+  rasterDescription.FillMode = D3D11_FILL_SOLID;
+  rasterDescription.CullMode = D3D11_CULL_BACK;
+  rasterDescription.FrontCounterClockwise = horizontalFlipCorrectionEnabled() ? TRUE : FALSE;
+  rasterDescription.DepthClipEnable = TRUE;
+  rasterDescription.MultisampleEnable = multisampleScene_ != nullptr;
+  Microsoft::WRL::ComPtr<ID3D11RasterizerState> mainState;
+  Microsoft::WRL::ComPtr<ID3D11RasterizerState> skyState;
+  Microsoft::WRL::ComPtr<ID3D11RasterizerState> noCullState;
+  Microsoft::WRL::ComPtr<ID3D11RasterizerState> waterState;
+  Microsoft::WRL::ComPtr<ID3D11RasterizerState> decalState;
+  if (FAILED(device_->CreateRasterizerState(&rasterDescription, mainState.GetAddressOf()))) return false;
+  D3D11_RASTERIZER_DESC skyRasterDescription = rasterDescription;
+  skyRasterDescription.CullMode = D3D11_CULL_NONE;
+  if (FAILED(device_->CreateRasterizerState(&skyRasterDescription, skyState.GetAddressOf()))) return false;
+  D3D11_RASTERIZER_DESC worldNoCullDescription = rasterDescription;
+  worldNoCullDescription.CullMode = D3D11_CULL_NONE;
+  if (FAILED(device_->CreateRasterizerState(&worldNoCullDescription, noCullState.GetAddressOf()))) return false;
+  D3D11_RASTERIZER_DESC waterRasterDescription = rasterDescription;
+  waterRasterDescription.DepthBias = -256;
+  waterRasterDescription.SlopeScaledDepthBias = -2.0f;
+  if (FAILED(device_->CreateRasterizerState(&waterRasterDescription, waterState.GetAddressOf()))) return false;
+  D3D11_RASTERIZER_DESC decalRasterDescription = rasterDescription;
+  decalRasterDescription.DepthBias = -4;
+  decalRasterDescription.SlopeScaledDepthBias = -1.5f;
+  decalRasterDescription.DepthBiasClamp = -0.001f;
+  if (FAILED(device_->CreateRasterizerState(&decalRasterDescription, decalState.GetAddressOf()))) return false;
+  rasterizerState_ = mainState;
+  worldSkyRasterizerState_ = skyState;
+  worldNoCullRasterizerState_ = noCullState;
+  worldWaterRasterizerState_ = waterState;
+  worldDecalRasterizerState_ = decalState;
+  return true;
+}
+
+bool Renderer::refreshMultisampleTarget() {
+  if (!device_ || !swapChain_ || width_ == 0 || height_ == 0) return true;
+  if (context_) {
+    context_->OMSetRenderTargets(0, nullptr, nullptr);
+  }
+  releaseTarget();
+  if (!createTarget(width_, height_)) {
+    lastError_ = E_FAIL;
+    return false;
+  }
+  if (!createRasterizerStates()) {
+    lastError_ = E_FAIL;
+    return false;
+  }
   return true;
 }
 

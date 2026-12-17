@@ -68,8 +68,8 @@ cbuffer WorldConstants : register(b0) {
   float4 bspWorldLightCone[4];
 };
 struct Input { float3 position : POSITION; float4 colour : COLOR0; float2 uv : TEXCOORD0; float3 normal : NORMAL0; float2 lightUv : TEXCOORD1; float blend : TEXCOORD4; float blendModulate : TEXCOORD5; float4 feature : TEXCOORD6; float4 tangent : TEXCOORD7; float4 tileRect : TEXCOORD8; };
-struct Output { float4 position : SV_POSITION; float4 colour : COLOR0; float2 uv : TEXCOORD0; float3 normal : NORMAL0; float3 worldPosition : TEXCOORD2; float2 lightUv : TEXCOORD3; float blend : TEXCOORD4; float blendModulate : TEXCOORD5; float4 feature : TEXCOORD6; float4 tangent : TEXCOORD7; float4 tileRect : TEXCOORD8; nointerpolation uint ambientSlot : TEXCOORD9; };
-Output main(Input input) { Output output; output.position = mul(float4(input.position, 1.0), mvp); output.colour = input.colour; output.uv = input.uv; output.normal = input.normal; output.worldPosition = input.position; output.lightUv = input.lightUv; output.blend = input.blend; output.blendModulate = input.blendModulate; output.feature = input.feature; output.tangent = input.tangent; output.tileRect = input.tileRect; output.ambientSlot = 0xFFFFFFFFu; return output; }
+struct Output { float4 position : SV_POSITION; float4 colour : COLOR0; float2 uv : TEXCOORD0; float3 normal : NORMAL0; float3 worldPosition : TEXCOORD2; float2 lightUv : TEXCOORD3; float blend : TEXCOORD4; float blendModulate : TEXCOORD5; float4 feature : TEXCOORD6; float4 tangent : TEXCOORD7; float4 tileRect : TEXCOORD8; nointerpolation uint ambientSlot : TEXCOORD9; nointerpolation uint effectKind : TEXCOORD10; };
+Output main(Input input) { Output output; output.position = mul(float4(input.position, 1.0), mvp); output.colour = input.colour; output.uv = input.uv; output.normal = input.normal; output.worldPosition = input.position; output.lightUv = input.lightUv; output.blend = input.blend; output.blendModulate = input.blendModulate; output.feature = input.feature; output.tangent = input.tangent; output.tileRect = input.tileRect; output.ambientSlot = 0xFFFFFFFFu; output.effectKind = 0u; return output; }
 )HLSL";
 
   // T1.4: GPU-side transform for dynamic brush models (func_door/func_movelinear/etc.)
@@ -108,7 +108,7 @@ cbuffer DynamicBrushConstants : register(b1) {
   float4 dynamicFeatureFlags;
 };
 struct Input { float3 position : POSITION; float4 colour : COLOR0; float2 uv : TEXCOORD0; float3 normal : NORMAL0; float2 lightUv : TEXCOORD1; float blend : TEXCOORD4; float blendModulate : TEXCOORD5; float4 feature : TEXCOORD6; float4 tangent : TEXCOORD7; float4 tileRect : TEXCOORD8; };
-struct Output { float4 position : SV_POSITION; float4 colour : COLOR0; float2 uv : TEXCOORD0; float3 normal : NORMAL0; float3 worldPosition : TEXCOORD2; float2 lightUv : TEXCOORD3; float blend : TEXCOORD4; float blendModulate : TEXCOORD5; float4 feature : TEXCOORD6; float4 tangent : TEXCOORD7; float4 tileRect : TEXCOORD8; nointerpolation uint ambientSlot : TEXCOORD9; };
+struct Output { float4 position : SV_POSITION; float4 colour : COLOR0; float2 uv : TEXCOORD0; float3 normal : NORMAL0; float3 worldPosition : TEXCOORD2; float2 lightUv : TEXCOORD3; float blend : TEXCOORD4; float blendModulate : TEXCOORD5; float4 feature : TEXCOORD6; float4 tangent : TEXCOORD7; float4 tileRect : TEXCOORD8; nointerpolation uint ambientSlot : TEXCOORD9; nointerpolation uint effectKind : TEXCOORD10; };
 Output main(Input input) {
   Output output;
   float3 mapPos = float3(
@@ -136,6 +136,7 @@ Output main(Input input) {
   output.tangent = input.tangent;
   output.tileRect = input.tileRect;
   output.ambientSlot = 0xFFFFFFFFu;
+  output.effectKind = 0u;
   return output;
 }
 )HLSL";
@@ -176,6 +177,7 @@ struct WorldOutput {
   float4 tangent : TEXCOORD7;
   float4 tileRect : TEXCOORD8;
   nointerpolation uint ambientSlot : TEXCOORD9;
+  nointerpolation uint effectKind : TEXCOORD10;
 };
 struct ClipSample {
   float4 position : SV_POSITION;
@@ -190,6 +192,7 @@ struct ClipSample {
   float4 tangent : TEXCOORD7;
   float4 tileRect : TEXCOORD8;
   nointerpolation uint ambientSlot : TEXCOORD9;
+  nointerpolation uint effectKind : TEXCOORD10;
 };
 [maxvertexcount(3)]
 void main(triangle WorldOutput input[3], inout TriangleStream<ClipSample> stream) {
@@ -213,6 +216,7 @@ void main(triangle WorldOutput input[3], inout TriangleStream<ClipSample> stream
     sample.tangent = input[i].tangent;
     sample.tileRect = input[i].tileRect;
     sample.ambientSlot = input[i].ambientSlot;
+    sample.effectKind = input[i].effectKind;
     stream.Append(sample);
   }
   stream.RestartStrip();
@@ -515,7 +519,19 @@ float3 tangentNormal(float3 texel, float3 Ng, float4 tangent) {
   float3 n = decodeNormal(texel);
   return safeNormalize(T * n.x + B * n.y + Ng * n.z);
 }
-float4 main(float4 position : SV_POSITION, float4 colour : COLOR0, float2 uv : TEXCOORD0, float3 normal : NORMAL0, float3 worldPosition : TEXCOORD2, float2 lightUv : TEXCOORD3, float blend : TEXCOORD4, float blendModulate : TEXCOORD5, float4 feature : TEXCOORD6, float4 tangent : TEXCOORD7, float4 tileRect : TEXCOORD8, nointerpolation uint ambientSlot : TEXCOORD9) : SV_TARGET {
+float3 applyWorldEntityEffect(float3 rgb, uint effectKind, float3 worldPos, float3 normalWorld) {
+  if (effectKind == 0u) return rgb;
+  float3 n = safeNormalize(normalWorld);
+  float3 v = safeNormalize(cameraPositionAndSpecular.xyz - worldPos);
+  float fresnel = pow(saturate(1.0 - abs(dot(n, v))), 2.5);
+  float3 glowColor = (effectKind == 1u) ? float3(1.0, 0.149, 0.149)
+    : (effectKind == 2u) ? float3(0.149, 0.533, 1.0)
+    : (effectKind == 3u) ? float3(1.0, 0.816, 0.220)
+    : float3(1.0, 0.72, 0.28);
+  float scroll = 0.75 + 0.25 * sin(worldPos.x * 0.28 + worldPos.y * 0.28 + worldPos.z * 0.36 - texture2Scroll.w * 8.0);
+  return rgb + glowColor * (fresnel * 1.15 * scroll + 0.10 * scroll);
+}
+float4 main(float4 position : SV_POSITION, float4 colour : COLOR0, float2 uv : TEXCOORD0, float3 normal : NORMAL0, float3 worldPosition : TEXCOORD2, float2 lightUv : TEXCOORD3, float blend : TEXCOORD4, float blendModulate : TEXCOORD5, float4 feature : TEXCOORD6, float4 tangent : TEXCOORD7, float4 tileRect : TEXCOORD8, nointerpolation uint ambientSlot : TEXCOORD9, nointerpolation uint effectKind : TEXCOORD10) : SV_TARGET {
   // G7: the tiling is resolved here rather than by the uploader. The gradient
   // is taken from the unwrapped uv (times the tile span) and not from the
   // wrapped coordinate, because frac() steps at a tile boundary and a
@@ -595,7 +611,10 @@ float4 main(float4 position : SV_POSITION, float4 colour : COLOR0, float2 uv : T
   // channels copied per texel (world_tile_atlas.cpp:271), so `$translucent` and
   // `$alphatest` only ever needed a consumer -- this is it. `sampled` stays the
   // rgb triple every existing arm reads, so the opaque path is unchanged.
-  float4 sampledTexel = g7TileWrap ? texture0.SampleGrad(sampler0, g7Uv, g7Ddx, g7Ddy) : texture0.Sample(sampler0, uv);
+  const bool g7AlphaCutout = g7TileWrap && ((((uint)(feature.x + 0.5)) & 16u) != 0u);
+  float4 sampledTexel = g7AlphaCutout
+    ? texture0.SampleLevel(sampler0, g7Uv, 0.0)
+    : (g7TileWrap ? texture0.SampleGrad(sampler0, g7Uv, g7Ddx, g7Ddy) : texture0.Sample(sampler0, uv));
   float3 sampled = sampledTexel.rgb;
   if (materialProxyFlags.w > 0.5) sampled *= float3(texture2Scroll.zw, materialProxyColor.a);
   // T61 diagnostic: the raw t0 sample for this pixel's uv, before the blend
@@ -948,7 +967,7 @@ float4 main(float4 position : SV_POSITION, float4 colour : COLOR0, float2 uv : T
       const float3 exposed = pow(1.0 - exp(-linearColour * 2.2), 1.0 / 2.2);
       if ((featureMask & 16u) != 0u && sampledTexel.a < alphaTestReference) discard;
       const float alpha = (featureMask & 8u) != 0u ? sampledTexel.a : 1.0;
-      return float4(exposed, cloakOpacity * alpha);
+      return float4(applyWorldEntityEffect(exposed, effectKind, worldPosition, normalWorld), cloakOpacity * alpha);
     }
     lightingRgb = modelLightingRgb(n, leafCube, sunDirectionAndIntensity);
     lighting = max(lightingRgb.r, max(lightingRgb.g, lightingRgb.b));
@@ -1082,9 +1101,9 @@ float4 main(float4 position : SV_POSITION, float4 colour : COLOR0, float2 uv : T
     float fogDistance = length(fogDelta);
     float fogAmount = saturate((fogDistance - fogParams.x) / max(fogParams.y - fogParams.x, 1.0e-3));
     fogAmount = min(fogAmount, fogParams.z);
-    return float4(lerp(albedo * lightingRgb, fogColor.rgb, fogAmount), outputAlpha);
+    return float4(applyWorldEntityEffect(lerp(albedo * lightingRgb, fogColor.rgb, fogAmount), effectKind, worldPosition, n), outputAlpha);
   }
-  return float4(albedo * lightingRgb, outputAlpha);
+  return float4(applyWorldEntityEffect(albedo * lightingRgb, effectKind, worldPosition, n), outputAlpha);
 }
 )HLSL";
 
@@ -1359,23 +1378,52 @@ cbuffer OverlayConstants : register(b0) {
   float4 cameraPositionAndExpand;
   float4 mode;
 };
-struct Input { float3 position : POSITION; float4 colour : COLOR0; float2 uv : TEXCOORD0; };
-struct Output { float4 position : SV_POSITION; float4 colour : COLOR0; float2 uv : TEXCOORD0; };
+struct Input { float3 position : POSITION; float4 colour : COLOR0; float2 uv : TEXCOORD0; float3 normal : NORMAL0; };
+struct Output { float4 position : SV_POSITION; float4 colour : COLOR0; float2 uv : TEXCOORD0; float3 spriteInfo : TEXCOORD1; };
 Output main(Input input) {
   Output output;
   output.position = mul(float4(input.position, 1.0), mvp);
   output.colour = input.colour;
   output.uv = input.uv;
+  output.spriteInfo = input.normal;
   return output;
 }
 )HLSL";
 
   extern const char gameplayFxPixelSource[] = R"HLSL(
-float4 main(float4 position : SV_POSITION, float4 colour : COLOR0, float2 uv : TEXCOORD0) : SV_TARGET {
-  float2 d = uv * 2.0 - 1.0;
-  float falloff = saturate(1.0 - dot(d, d));
-  falloff *= falloff;
-  return float4(colour.rgb, colour.a * falloff);
+cbuffer OverlayConstants : register(b0) {
+  row_major float4x4 mvp;
+  float4 cameraPositionAndExpand;
+  float4 mode;
+};
+Texture2D flameSpriteTex : register(t0);
+Texture2D<float> sceneDepthTex : register(t1);
+SamplerState fxSampler : register(s0);
+float4 main(float4 position : SV_POSITION, float4 colour : COLOR0, float2 uv : TEXCOORD0, float3 spriteInfo : TEXCOORD1) : SV_TARGET {
+  float4 result = colour;
+  if (spriteInfo.x > 0.5) {
+    float4 tex = flameSpriteTex.Sample(fxSampler, uv);
+    float2 d = uv * 2.0 - 1.0;
+    float radial = saturate(1.0 - dot(d, d));
+    result.rgb *= tex.rgb;
+    result.a *= tex.a * radial;
+  } else if (spriteInfo.y > 0.5) {
+    float2 d = uv * 2.0 - 1.0;
+    float r = length(d);
+    float ring = exp(-pow((r - 0.78) * 6.5, 2.0));
+    result.a *= ring;
+  } else {
+    float2 d = uv * 2.0 - 1.0;
+    float falloff = saturate(1.0 - dot(d, d));
+    falloff *= falloff;
+    result.a *= falloff;
+  }
+  if (mode.z > 0.5) {
+    float sceneZ = sceneDepthTex.Load(int3(int2(position.xy), 0)).r;
+    float softFade = saturate((sceneZ - position.z) * 240.0);
+    result.a *= softFade;
+  }
+  return result;
 }
 )HLSL";
 
@@ -1476,6 +1524,7 @@ struct Output {
   // native/src/renderer_internal.h) and the CPU fills it per instance, so this
   // costs no stride and no input-layout element.
   nointerpolation uint ambientSlot : TEXCOORD9;
+  nointerpolation uint effectKind : TEXCOORD10;
 };
 Output main(Input input) {
   Output output;
@@ -1524,7 +1573,7 @@ Output main(Input input) {
   // for what leaving these unwritten did to the frame.
   output.blend = -1.0;
   output.blendModulate = 0.0;
-  output.feature = float4((float)input.boneInfo.w, 0.0, 0.0, 0.0);
+  output.feature = float4((float)(input.boneInfo.w & 0xFFFFu), 0.0, 0.0, 0.0);
   output.feature.y = input.nrow1.w;
   output.feature.z = input.nrow2.w;
   output.tangent = float4(1.0, 0.0, 0.0, 0.0);
@@ -1538,6 +1587,7 @@ Output main(Input input) {
   // perfectly good slot -- a falling-back instance would have shaded itself
   // with whatever cube happened to be first in the table.
   output.ambientSlot = input.nrow0.w < 0.0 ? 0xFFFFFFFFu : (uint)input.nrow0.w;
+  output.effectKind = (input.boneInfo.w >> 24u) & 0xFu;
   return output;
 }
 )HLSL";
@@ -1676,6 +1726,7 @@ cbuffer ViewModelConstants : register(b0) {
   float4 selfillumFeatures;
   float4 selfillumTint;
   float4 effectOverlay;
+  float4 effectOverlayParams;
 };
 // T105: the model lighting block, redeclared per compilation unit. b1 is free
 // in this pixel stage -- the only pixel constant buffer the pass binds is b0.
@@ -1740,10 +1791,17 @@ float3 modelLightingRgb(float3 normalWorld, float4 cube[6], float4 sun) {
 // every frame without an effect is byte-identical to before.
 float3 applyEffectOverlay(float3 shaded, float3 viewNormal, float3 viewPosition) {
   if (!(effectOverlay.w > 0.0)) return shaded;
-  float luma = dot(shaded, float3(0.299, 0.587, 0.114));
   float3 n = safeNormalize(viewNormal);
   float3 v = safeNormalize(-viewPosition);
-  float rim = 1.0 - saturate(abs(dot(n, v)));
+  float ndotv = saturate(abs(dot(n, v)));
+  if (effectOverlayParams.y > 0.5) {
+    float fresnel = pow(1.0 - ndotv, max(effectOverlayParams.z, 1.0));
+    float scroll = 0.72 + 0.28 * sin(viewPosition.x * 0.35 + viewPosition.y * 0.25 + viewPosition.z * 0.45 - effectOverlayParams.x * effectOverlayParams.w);
+    float3 glow = shaded + effectOverlay.rgb * (fresnel * 1.45 * scroll + 0.18 * scroll);
+    return lerp(shaded, glow, saturate(effectOverlay.w));
+  }
+  float luma = dot(shaded, float3(0.299, 0.587, 0.114));
+  float rim = 1.0 - ndotv;
   rim *= rim;
   float3 glow = effectOverlay.rgb * (0.35 + 1.1 * luma) + effectOverlay.rgb * rim * 0.9;
   return lerp(shaded, glow, saturate(effectOverlay.w));
@@ -2018,5 +2076,73 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_Target {
   // downstream reads the back buffer's alpha.
   return float4(colour, 1.0);
 })HLSL";
+
+extern const char heatVignettePixelSource[] = R"HLSL(
+cbuffer OverlayConstants : register(b0) {
+  row_major float4x4 mvp;
+  float4 cameraPositionAndExpand;
+  float4 mode;
+};
+float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
+  float strength = saturate(mode.x);
+  if (strength <= 0.001) return float4(0.0, 0.0, 0.0, 0.0);
+  float2 centered = uv * 2.0 - 1.0;
+  float dist = length(centered);
+  float wave = 0.04 * sin(uv.y * 22.0 - mode.y * 9.0) + 0.03 * cos(uv.x * 16.0 + mode.y * 6.5);
+  float edge = smoothstep(0.55, 1.32, dist + wave);
+  float3 heatColor = lerp(float3(1.0, 0.38, 0.06), float3(1.0, 0.72, 0.18), edge * 0.55);
+  return float4(heatColor, edge * strength * 0.62);
+}
+)HLSL";
+
+extern const char trajectoryRibbonVertexSource[] = R"HLSL(
+cbuffer OverlayConstants : register(b0) {
+  row_major float4x4 mvp;
+  float4 cameraPositionAndExpand;
+  float4 mode;
+};
+struct Input {
+  float3 position : POSITION;
+  float4 colour : COLOR0;
+  float2 uv : TEXCOORD0;
+  float3 normal : NORMAL0;
+};
+struct Output {
+  float4 position : SV_POSITION;
+  float4 colour : COLOR0;
+  float vCoord : TEXCOORD0;
+};
+Output main(Input input) {
+  Output output;
+  float4 clipA = mul(float4(input.position, 1.0), mvp);
+  float4 clipB = mul(float4(input.position + input.normal, 1.0), mvp);
+  float2 ndcA = clipA.xy / max(abs(clipA.w), 1.0e-4);
+  float2 ndcB = clipB.xy / max(abs(clipB.w), 1.0e-4);
+  float2 dir = ndcB - ndcA;
+  float lenSq = dot(dir, dir);
+  float2 ndcDir = (lenSq > 1.0e-10) ? (dir * rsqrt(lenSq)) : float2(1.0, 0.0);
+  float2 perpNdc = float2(-ndcDir.y, ndcDir.x);
+  float2 pxToNdc = max(cameraPositionAndExpand.xy, float2(1.0e-4, 1.0e-4));
+  float projectedHalfPx = abs(input.uv.x) / max(abs(clipA.w) * min(pxToNdc.x, pxToNdc.y), 1.0e-4);
+  float halfPx = max(projectedHalfPx, 1.25);
+  clipA.xy += perpNdc * input.uv.y * halfPx * pxToNdc * clipA.w;
+  output.position = clipA;
+  output.colour = input.colour;
+  output.vCoord = input.uv.y;
+  return output;
+}
+)HLSL";
+
+extern const char trajectoryRibbonPixelSource[] = R"HLSL(
+struct Input {
+  float4 position : SV_POSITION;
+  float4 colour : COLOR0;
+  float vCoord : TEXCOORD0;
+};
+float4 main(Input input) : SV_TARGET {
+  float feather = smoothstep(1.0, 0.25, abs(input.vCoord));
+  return float4(input.colour.rgb, input.colour.a * feather);
+}
+)HLSL";
 
 }  // namespace tf2::native::shaders

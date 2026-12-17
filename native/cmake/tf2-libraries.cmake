@@ -51,7 +51,9 @@ add_library(tf2_core STATIC
   src/demo_tick_audit.cpp
   src/demo_motion_detect.cpp
   src/demo_match_timeline.cpp
+  src/mod_textures.cpp
   src/timeline_hud.cpp
+  src/ui_theme.cpp
   src/audio_timeline.cpp
   src/audio_resource.cpp
   src/vpk_archive.cpp

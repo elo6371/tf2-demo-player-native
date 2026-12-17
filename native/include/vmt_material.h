@@ -104,6 +104,7 @@ struct VmtMaterial {
   // material's semi-transparent texels and kept the second's.
   float alphaTestReference = 0.5f;
   bool noCull = false;
+  bool decal = false;
   bool additive = false;
   bool unlit = false;
   bool modulate = false;

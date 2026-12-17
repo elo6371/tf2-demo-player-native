@@ -68,13 +68,31 @@ constexpr std::int32_t kFxTeamBlue = 3;
 // this bit is set a sniper rifle restarts the attack gesture with the DEPLOYED
 // variant. The demo-visibility reader already uses the same index
 // (native/src/demo_header_entity.cpp:739 constexpr kZoomed = 1 << 1).
+constexpr std::uint32_t kFxCondAiming = 0;
 constexpr std::uint32_t kFxCondZoomed = 1;
 constexpr std::uint32_t kFxCondStealthed = 4;
 constexpr std::uint32_t kFxCondStealthedBlink = 9;
 constexpr std::uint32_t kFxCondInvulnerable = 5;
 constexpr std::uint32_t kFxCondInvulnerableWearingOff = 8;
 constexpr std::uint32_t kFxCondCritBoosted = 11;
+constexpr std::uint32_t kFxCondOffenseBuff = 16;
+constexpr std::uint32_t kFxCondEnergyBuff = 19;
+constexpr std::uint32_t kFxCondBurning = 22;
+constexpr std::uint32_t kFxCondUrine = 24;
 constexpr std::uint32_t kFxCondMegaHeal = 28;
+constexpr std::uint32_t kFxCondMarkedForDeath = 30;  // [S] tf_shareddefs.h:727
+constexpr std::uint32_t kFxCondCritBoostedPumpkin = 33;
+constexpr std::uint32_t kFxCondCritBoostedUserBuff = 34;
+constexpr std::uint32_t kFxCondCritBoostedDemoCharge = 35;
+constexpr std::uint32_t kFxCondCritBoostedFirstBlood = 37;
+constexpr std::uint32_t kFxCondCritBoostedBonusTime = 38;
+constexpr std::uint32_t kFxCondCritBoostedCtfCapture = 39;
+constexpr std::uint32_t kFxCondCritBoostedOnKill = 40;
+constexpr std::uint32_t kFxCondCritBoostedRageBuff = 44;
+constexpr std::uint32_t kFxCondMarkedForDeathSilent = 48;  // [S] tf_shareddefs.h:745
+constexpr std::uint32_t kFxCondCritBoostedCardEffect = 56;
+constexpr std::uint32_t kFxCondMiniCritBoostedOnKill = 78;  // [S] tf_shareddefs.h:775
+constexpr std::uint32_t kFxCondCritBoostedRuneTemp = 105;
 
 // CBaseHandle -> entity index (low 11 bits). -1 for a negative value, the 2047
 // "no entity" index and the all-ones wire sentinel.
@@ -89,6 +107,8 @@ struct FxPlayer {
   std::int32_t team = 0;
   bool hasOrigin = false;
   float origin[3] = {0.0f, 0.0f, 0.0f};
+  bool hasVelocity = false;
+  float velocity[3] = {0.0f, 0.0f, 0.0f};
   bool hasEye = false;
   float eyePitch = 0.0f;
   float eyeYaw = 0.0f;
@@ -115,6 +135,10 @@ struct FxPlayer {
   bool uberFromCond = false;
   bool critFromMedigun = false;
   bool critFromCond = false;
+  bool burning = false;
+  bool fullCrit = false;
+  bool miniCrit = false;
+  bool markedOrUrine = false;
 };
 
 // Source tf_player_shared.cpp: InvisibilityThink, and tf_viewmodel.cpp: vm_invis.
@@ -166,6 +190,33 @@ struct FxMinigun {
   bool windingUp() const { return hasWeaponState && weaponState == 1; }
 };
 
+enum class FxProjectileKind : std::uint8_t {
+  Other = 0,
+  Rocket = 1,
+  Pipebomb = 2,
+  Flare = 3,
+  Arrow = 4,
+  EnergyBall = 5,
+  BallOfFire = 6,
+};
+
+struct FxProjectile {
+  std::int32_t entity = -1;
+  std::int32_t owner = -1;
+  std::int32_t team = 0;
+  std::uint32_t generation = 0;
+  std::int32_t classId = -1;
+  FxProjectileKind kind = FxProjectileKind::Other;
+  float origin[3] = {0.0f, 0.0f, 0.0f};
+  float dir[3] = {1.0f, 0.0f, 0.0f};
+  bool hasDir = false;
+  bool atRest = false;
+  bool critical = false;
+  std::int32_t deflected = 0;
+  std::int32_t type = 0;  // TF_GL_MODE_* for pipebombs
+  bool justDeflected = false;
+};
+
 struct GameplayFxReading {
   std::int32_t tick = -1;
   FxUberSource source = FxUberSource::Medigun;
@@ -173,6 +224,7 @@ struct GameplayFxReading {
   std::vector<FxMedigun> mediguns;
   std::vector<FxFlamethrower> flamethrowers;
   std::vector<FxMinigun> miniguns;   // ascending entity index
+  std::vector<FxProjectile> projectiles;
   // Counters, every one a count of rows above.
   std::size_t healingBeams = 0;
   std::size_t chargesReleased = 0;
@@ -180,6 +232,9 @@ struct GameplayFxReading {
   std::size_t airblasts = 0;
   std::size_t uberPlayers = 0;
   std::size_t kritzPlayers = 0;
+  std::size_t burningPlayers = 0;
+  std::size_t fullCritPlayers = 0;
+  std::size_t miniCritPlayers = 0;
   std::size_t medigunOnly = 0;  // ubered/crit by the medigun, not by the bits
   std::size_t condOnly = 0;     // ubered/crit by the bits, not by a medigun
   std::size_t minigunWindups = 0;  // held miniguns in AC_STATE_STARTFIRING
@@ -206,6 +261,9 @@ struct FxSprite {
   float radius = 1.0f;
   float color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
   FxBlend blend = FxBlend::Additive;
+  float spin = 0.0f;
+  bool isFlame = false;
+  bool isRing = false;
 };
 
 struct FxRibbon {
@@ -224,6 +282,9 @@ struct FxBuildOptions {
   bool flame = true;
   bool kritz = true;
   bool uberAura = true;
+  bool burning = true;
+  bool projectile = true;
+  float tickRate = 66.666666f;
 };
 
 struct GameplayFxDrawList {
@@ -238,6 +299,9 @@ struct GameplayFxDrawList {
   std::size_t kritzSparks = 0;
   std::size_t auras = 0;
   std::size_t skippedNoOrigin = 0;  // a row whose player had no origin
+  std::size_t burningFlames = 0;
+  std::size_t projectileFx = 0;
+  std::size_t airblastDeflections = 0;
 };
 
 GameplayFxDrawList buildGameplayFxDrawList(const GameplayFxReading& reading,
@@ -267,8 +331,26 @@ struct FxTint {
 FxTint uberBodyTint(const FxPlayer& player, std::int32_t tick);
 FxTint critWeaponTint(const FxPlayer& player, std::int32_t tick);
 
+// Returns [0, 1] vignette intensity for a first-person burning observer.
+float firstPersonHeatVignette(const FxPlayer& player, std::int32_t tick, float tickRate = 66.666666f);
+
 // First-person overlay colours (rgb + strength in .w) for the arms and for the
 // weapon body. Both {0,0,0,0} when nothing applies. Returns true when either is set.
-bool firstPersonFxOverlay(const FxPlayer& player, std::int32_t tick, float arms[4], float weapon[4]);
+// critKindOut (optional): 0 = none/uber, 1 = full crit, 2 = mini-crit.
+bool firstPersonFxOverlay(const FxPlayer& player, std::int32_t tick, float arms[4], float weapon[4],
+                          std::uint32_t* critKindOut = nullptr);
+
+// T3.4: Deterministic 3D debris physics simulation for object_destroyed.
+// Uses Source sv_gravity (800 u/s^2) and deterministic hashing of
+// (entityIndex, eventTick, fragmentIndex) with ground-plane bounce.
+struct BuildingDebrisSegment {
+  float start[3] = {0.0f, 0.0f, 0.0f};
+  float end[3] = {0.0f, 0.0f, 0.0f};
+  float color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+};
+
+std::vector<BuildingDebrisSegment> simulateBuildingDebris(
+  std::int32_t eventTick, std::int32_t currentTick, double tickRate,
+  const float origin[3], std::int32_t entityIndex);
 
 }  // namespace tf2::native

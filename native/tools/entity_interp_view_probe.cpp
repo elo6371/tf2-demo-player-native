@@ -15,7 +15,7 @@
 
 #include "demo_header.h"
 #include "entity_interp_view.h"
-
+#include "entity_model.h"
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -700,6 +700,139 @@ void testBracketTraceShape() {
             "the invalid bracket trace shape is exactly as specified");
 }
 
+void testMoveParentWorldMatrix() {
+  std::vector<tf2::native::EntityState> states(4);
+  states[1].classId = 10;  // parent func_door
+  {
+    auto& orig = states[1].properties["m_vecOrigin"];
+    orig.type = tf2::native::SendPropType::Vector;
+    orig.x = 1000.0f;
+    orig.y = 2000.0f;
+    orig.z = 300.0f;
+    auto& rot = states[1].properties["m_angRotation"];
+    rot.type = tf2::native::SendPropType::Vector;
+    rot.x = 0.0f;
+    rot.y = 90.0f;
+    rot.z = 0.0f;
+  }
+  states[2].classId = 20;  // child prop_dynamic shutter
+  {
+    auto& orig = states[2].properties["m_vecOrigin"];
+    orig.type = tf2::native::SendPropType::Vector;
+    orig.x = 12.0f;
+    orig.y = 0.0f;
+    orig.z = 48.0f;
+    auto& parent = states[2].properties["m_hMoveParent"];
+    parent.type = tf2::native::SendPropType::Int;
+    parent.intValue = 1;
+  }
+  std::array<float, 12> matrix{};
+  std::string err;
+  const bool ok = tf2::native::resolveEntityWorldMatrix(states, 2u, matrix, err);
+  check(ok && err.empty(), "T6.4: child prop_dynamic resolves parented world matrix");
+  // Parent yaw=90 deg maps child local (+12, 0, +48) -> world (1000 + 0, 2000 + 12, 300 + 48 - 0.1)
+  check(std::fabs(matrix[3] - 1000.0f) < 0.05f
+            && std::fabs(matrix[7] - 2012.0f) < 0.05f
+            && std::fabs(matrix[11] - 348.0f) < 0.05f,
+        "T6.4: parented child composes parent origin+yaw with single -0.1 Z bias");
+
+  // A parent hidden by EF_NODRAW must fail closed: the child of a nodraw
+  // parent is hidden with it (T6.4 dynamic-brush / model rule).
+  {
+    auto& effects = states[1].properties["m_fEffects"];
+    effects.type = tf2::native::SendPropType::Int;
+    effects.intValue = 0x20;  // EF_NODRAW (const.h) -- [S]
+  }
+  const bool hiddenOk = tf2::native::resolveEntityWorldMatrix(states, 2u, matrix, err, true);
+  check(!hiddenOk && err == "map model parent is hidden by EF_NODRAW",
+        "T6.4: parent with EF_NODRAW fails closed");
+  states[1].properties.erase("m_fEffects");
+
+  // Parent without live origin is a pure rotation/identity ancestor (DB-1
+  // Class A) and resolves at the child's own local origin.
+  states[1].properties.erase("m_vecOrigin");
+  const bool noOriginOk = tf2::native::resolveEntityWorldMatrix(states, 2u, matrix, err);
+  check(noOriginOk && std::fabs(matrix[11] - 48.0f) < 0.05f,
+        "T6.4: parent missing live origin keeps DB-1 Class A unit-transform semantics");
+
+  // T6.7: parent with neither origin nor angles must fail closed so child props do not pile up at (0,0,0).
+  states[1].properties.erase("m_angRotation");
+  const bool uninitParentOk = tf2::native::resolveEntityWorldMatrix(states, 2u, matrix, err, true);
+  check(!uninitParentOk && err == "map model parent has no finite live transform",
+        "T6.7: parent with neither origin nor angles fails closed");
+}
+
+void testT67BuildInstancesGuards() {
+  std::vector<tf2::native::ServerClassSchema> schemas = {
+    {0, "CTFAmmoPack", {}},
+    {1, "CDynamicProp", {}},
+    {2, "CBaseDoor", {}}
+  };
+  std::vector<tf2::native::EntityState> states(4);
+  // Entity 1: EF_NODRAW ammo pack
+  states[1].classId = 0;
+  {
+    auto& orig = states[1].properties["m_vecOrigin"];
+    orig.type = tf2::native::SendPropType::Vector;
+    orig.x = 120.0f; orig.y = 240.0f; orig.z = 64.0f;
+    auto& eff = states[1].properties["m_fEffects"];
+    eff.type = tf2::native::SendPropType::Int;
+    eff.intValue = 0x20;
+  }
+  // Entity 2: parent CBaseDoor at (500, -300, 100), yaw 90
+  states[2].classId = 2;
+  {
+    auto& orig = states[2].properties["m_vecOrigin"];
+    orig.type = tf2::native::SendPropType::Vector;
+    orig.x = 500.0f; orig.y = -300.0f; orig.z = 100.0f;
+    auto& rot = states[2].properties["m_angRotation"];
+    rot.type = tf2::native::SendPropType::Vector;
+    rot.x = 0.0f; rot.y = 90.0f; rot.z = 0.0f;
+  }
+  // Entity 3: child CDynamicProp at local (10, 0, 20) parented to Entity 2
+  states[3].classId = 1;
+  {
+    auto& orig = states[3].properties["m_vecOrigin"];
+    orig.type = tf2::native::SendPropType::Vector;
+    orig.x = 10.0f; orig.y = 0.0f; orig.z = 20.0f;
+    auto& parent = states[3].properties["m_hMoveParent"];
+    parent.type = tf2::native::SendPropType::Int;
+    parent.intValue = 2;
+  }
+
+  tf2::native::ModelRenderRequest reqAmmo{};
+  reqAmmo.entityIndex = 1u;
+  reqAmmo.classId = 0;
+  reqAmmo.className = "CTFAmmoPack";
+  reqAmmo.modelPath = "models/items/ammopack_medium.mdl";
+  reqAmmo.renderable = true;
+
+  tf2::native::ModelRenderRequest reqProp{};
+  reqProp.entityIndex = 3u;
+  reqProp.classId = 1;
+  reqProp.className = "CDynamicProp";
+  reqProp.modelPath = "models/props_forest/sawblade_large.mdl";
+  reqProp.renderable = true;
+
+  const auto instances = tf2::native::EntityModelResolver::buildInstances(
+    {reqAmmo, reqProp}, states, schemas);
+  check(instances.size() == 2u, "T6.7: buildInstances returns entries for requests");
+  check(!instances[0].renderable && !instances[0].transform.hasOrigin,
+        "T6.7: EF_NODRAW CTFAmmoPack is culled in buildInstances");
+  check(instances[1].renderable && instances[1].transform.hasOrigin
+            && std::fabs(instances[1].transform.origin[0] - 500.0f) < 0.05f
+            && std::fabs(instances[1].transform.origin[1] - (-290.0f)) < 0.05f
+            && std::fabs(instances[1].transform.origin[2] - 120.0f) < 0.05f,
+        "T6.7: buildInstances resolves parented CDynamicProp world position");
+
+  // Uninitialized parent -> child fails closed
+  states[2].properties.clear();
+  const auto blocked = tf2::native::EntityModelResolver::buildInstances(
+    {reqProp}, states, schemas);
+  check(blocked.size() == 1u && !blocked[0].renderable && !blocked[0].transform.hasOrigin,
+        "T6.7: buildInstances fails closed when parent has no live transform");
+}
+
 int runInteractivePropsTest() {
   using namespace tf2::native;
   DemoNetworkSummary summary;
@@ -766,6 +899,8 @@ int runSelfTest() {
   testTraceShape();
   testBracketEquivalence();
   testBracketTraceShape();
+  testMoveParentWorldMatrix();
+  testT67BuildInstancesGuards();
   if (g_failures != 0) {
     std::printf("SELF-TEST FAILED: %d of %d assertions\n", g_failures, g_checks);
     return 1;
