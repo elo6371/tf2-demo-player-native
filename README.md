@@ -20,7 +20,32 @@ Place downloaded `.bsp` files into your local `Team Fortress 2/tf/download/maps/
 
 1. Download `tf2-demo-player-native-v0.1-win64.zip` from [Releases](https://github.com/elo6371/tf2-demo-player-native/releases/latest).
 2. Extract anywhere and double-click `tf2_demo_native.exe`.
-3. On first launch, it automatically locates your local `Team Fortress 2/tf` folder (or lets you select it). Drag and drop any `.dem` file to start reviewing.
+3. On first launch, it automatically locates your local `Team Fortress 2/tf` folder (or lets you select it).
+4. Drag and drop any `.dem` file (or click **Open Demo**) to run quick analysis. Review anomalies or **Match Stats** first, then click **Play Demo** to open the 3D workspace.
+
+## Getting Started & Controls
+
+| Category | Key / Action | Description |
+| :--- | :--- | :--- |
+| **Workflow** | Drag & Drop / **Open Demo** | Analyze a `.dem` file and show anomalies & match stats |
+| **Workflow** | **Play Demo** / Click anomaly row | Load the 3D map and enter the playback workspace |
+| **Playback** | `Space` / `P` | Play / Pause (`Space` cycles camera in Fullscreen) |
+| **Playback** | `←` / `→` | Seek backward / forward 5 seconds |
+| **Playback** | `Z` / `C` / `X` | Slower / Reset speed (1x) / Faster |
+| **Playback** | `R` | Toggle reverse playback (or return to POV player) |
+| **Review** | `U` / `Shift+U` | Jump to next / previous Uber deployment (2s lead-in) |
+| **Review** | `[` / `]` (`Shift+[` / `Shift+]`) | Previous / next anomaly (or round jump) |
+| **Review** | `I` / `O` / `L` / `Shift+L` | Set A-B loop start / end / toggle loop / clear loop |
+| **Review** | `K` / `Shift+K` | Toggle tick bookmark / jump to next bookmark |
+| **Spectate** | `1`–`6` / `Shift+1`–`6` | Spectate RED / BLU player 1–6 (or click right roster) |
+| **Camera** | `F9` / `F10` / `Home` | Toggle Free Fly / Reset to player / Reset view |
+| **Camera** | `W A S D` + Mouse (Free Cam) | Fly and look around (`Alt` temporarily unlocks cursor) |
+| **Camera** | `F1`–`F8` / `Ctrl+F1`–`F8` | Jump to / save camera bookmark slots 1–8 |
+| **Overlays** | `Q` / `M` / `E` | Toggle X-Ray outlines / 2D Map Overview / Broadcast HUD |
+| **Panels** | `F8` | Open / close Match Stats (`logs.tf`-style scoreboard) |
+| **Audio** | `Ctrl+M` / `Ctrl+[` / `Ctrl+]` | Mute / Volume down / Volume up |
+| **Window** | `F11` or `Alt+Enter` | Toggle Fullscreen |
+| **Settings** | `Ctrl+,` / `Esc` | Open Settings (language, theme, shortcuts) / Return to Launcher |
 
 ## Requirements
 
@@ -59,8 +84,32 @@ Copyright (C) 2026 elo6371 and contributors. Licensed under **GPL-3.0-only** —
 ### 快速使用
 
 1. 前往 [Releases](https://github.com/elo6371/tf2-demo-player-native/releases/latest) 下载 `tf2-demo-player-native-v0.1-win64.zip` 并解压。
-2. 双击 `tf2_demo_native.exe`，程序会自动定位本机 `Team Fortress 2/tf` 目录。
-3. 拖入或打开任意 6s / HL 的 POV 或 SourceTV `.dem` 文件即可开始复盘。
+2. 双击 `tf2_demo_native.exe`，程序会自动定位本机 `Team Fortress 2/tf` 目录（默认英文界面，可在右上角切换中文）。
+3. 拖入或点击 **Open Demo（打开 Demo）** 即可快速分析异常帧与对局数据；确认后点击 **Play Demo（播放 Demo）** 进入 3D 复盘工作区。
+
+### 入门操作速查表
+
+| 分类 | 按键 / 操作 | 功能说明 |
+| :--- | :--- | :--- |
+| **基本流程** | 拖入文件 / 点击 **打开 Demo** | 快速分析 `.dem` 录像，展示异常帧与对局数据 |
+| **基本流程** | 点击 **播放 Demo** / 点击异常行 | 加载 3D 地图并进入回放工作区（点异常行自动跳转） |
+| **播放控制** | `Space` / `P` | 播放 / 暂停（全屏模式下 `Space` 切换视角） |
+| **播放控制** | `←` / `→` | 快退 / 快进 5 秒 |
+| **播放控制** | `Z` / `C` / `X` | 减速 / 恢复 1x 常速 / 加速 |
+| **播放控制** | `R` | 切换倒放（POV 录像脱离主视角时按 `R` 回到主视角） |
+| **复盘跳转** | `U` / `Shift+U` | 跳到下一次 / 上一次 Uber 释放前 2 秒 |
+| **复盘跳转** | `[` / `]`（`Shift+[` / `Shift+]`） | 上一条 / 下一条异常（或切换回合） |
+| **复盘跳转** | `I` / `O` / `L` / `Shift+L` | 设 A-B 循环起点 / 终点 / 开关循环 / 清除循环 |
+| **复盘跳转** | `K` / `Shift+K` | 添加或移除时间书签 / 跳到下一个书签 |
+| **视角与观战** | `1`–`6` / `Shift+1`–`6` | 观战 RED / BLU 1–6 号位玩家（也可直接点右侧名单） |
+| **视角与观战** | `F9` / `F10` / `Home` | 切换自由飞行 / 回到跟随玩家 / 重置视角 |
+| **视角与观战** | `W A S D` + 鼠标拖动（自由视角） | 自由飞行与转向（按住 `Alt` 临时释放鼠标锁定） |
+| **视角与观战** | `F1`–`F8` / `Ctrl+F1`–`F8` | 跳转 / 保存 1–8 号镜头机位书签 |
+| **叠加显示** | `Q` / `M` / `E` | 开关人物透视描边 / 2D 战术地图总览 / 转播 HUD |
+| **数据面板** | `F8` | 打开 / 关闭对局数据面板（仿 `logs.tf` 排版） |
+| **音频控制** | `Ctrl+M` / `Ctrl+[` / `Ctrl+]` | 静音 / 降低音量 / 提高音量 |
+| **窗口模式** | `F11` 或 `Alt+Enter` | 切换全屏 / 窗口模式 |
+| **设置与返回** | `Ctrl+,` / `Esc` | 打开设置（语言、主题、自定义快捷键）/ 返回启动器 |
 
 ### 运行要求与协议
 
