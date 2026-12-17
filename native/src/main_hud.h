@@ -176,6 +176,7 @@ void hudApplyLive(HWND window, bool evidenceRun, bool hudOff, bool hudLive,
 void hudSetBroadcast(bool enabled);
 void hudSetBroadcastViewport(const RECT& viewport);
 void hudSetCrosshairViewport(const RECT& viewport);
+void hudSetThirdPerson(bool thirdPerson);
 void hudApplyWorkspaceOverlays(HWND window, const PlaybackHudState* vitals,
     const DemoNetworkSummary& summary, std::int32_t observedEntity, std::int32_t playbackTick);
 bool hudBroadcastEnabled();

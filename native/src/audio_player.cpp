@@ -140,8 +140,10 @@ public:
     }
     const float clampedVol = std::clamp(volume, 0.0f, 1.0f);
     const float clampedPan = std::clamp(pan, -1.0f, 1.0f);
+    if (playbackSpeed_ >= 2.0) return 0;
+    const double speedScale = std::clamp(playbackSpeed_, 0.25, 1.5);
     const float pitchScale = (pitch > 0 ? static_cast<float>(pitch) : 100.0f) / 100.0f;
-    const double step = (static_cast<double>(wav.sampleRate) / static_cast<double>(kMixRate)) * pitchScale;
+    const double step = (static_cast<double>(wav.sampleRate) / static_cast<double>(kMixRate)) * pitchScale * speedScale;
 
     std::lock_guard<std::mutex> lock(mutex_);
     Voice* slot = nullptr;
@@ -199,6 +201,26 @@ public:
         v.active = false;
         v.samples.clear();
         return;
+      }
+    }
+  }
+
+  void stopAll() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& v : voices_) {
+      v.active = false;
+      v.samples.clear();
+    }
+  }
+
+  void setPlaybackSpeed(double speed) {
+    const double clamped = std::clamp(speed, 0.1, 8.0);
+    std::lock_guard<std::mutex> lock(mutex_);
+    playbackSpeed_ = clamped;
+    if (clamped >= 2.0) {
+      for (auto& v : voices_) {
+        v.active = false;
+        v.samples.clear();
       }
     }
   }
@@ -287,6 +309,7 @@ private:
   std::array<WAVEHDR, kRingBuffers> headers_{};
   std::array<Voice, kMaxVoices> voices_{};
   std::uint64_t nextId_ = 0;
+  double playbackSpeed_ = 1.0;
 };
 
 } // namespace
@@ -588,6 +611,14 @@ void AudioPlayer::noteCleanupFailure(MMRESULT result, const char* operation) {
   // is still open, and play() restores its own root cause after calling stop().
   lastError_ = message;
   g_cleanupFailureCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+void AudioPlayer::stopAllRealTimeVoices() {
+  if (!g_installedBackend) RealTimeAudioMixer::instance().stopAll();
+}
+
+void AudioPlayer::setRealTimePlaybackSpeed(double speed) {
+  if (!g_installedBackend) RealTimeAudioMixer::instance().setPlaybackSpeed(speed);
 }
 
 void AudioPlayer::stop() {

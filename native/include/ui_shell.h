@@ -418,7 +418,7 @@ UiShellFullscreenHit hitTestUiShellFullscreenBar(
 
 void appendUiShellPlayerVitals(std::vector<UiShellOverlayShape>& shapes,
     const RECT& viewport, const PlaybackHudState& vitals, const std::string& observedName,
-    bool showNumbers = true);
+    bool showNumbers = true, bool thirdPerson = false);
 
 void appendUiShellControlPoints(std::vector<UiShellOverlayShape>& shapes,
     const std::vector<UiShellControlPoint>& points, int width, int height, float bottom);

@@ -481,6 +481,7 @@
       }
     }
     hudSetCrosshairViewport(crosshairViewport);
+    hudSetThirdPerson(g_cameraMode.mode() == tf2::native::CameraMode::ThirdPerson);
     hudSetCrosshairActive(!sniperZoomed && g_cliFirstPerson && !g_debugCamera && !chaseCameraActive()
       && g_cameraMode.mode() == tf2::native::CameraMode::FirstPerson && !hudOffCli
       && !shellFsHudHidden && !g_workspaceDeathCamera.valid && !overviewOpen,

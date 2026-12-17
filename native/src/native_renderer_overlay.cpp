@@ -1120,11 +1120,20 @@ bool Renderer::drawBulletTracerPass(const DirectX::XMFLOAT4X4& mvp) {
     const XMFLOAT3 a = normalize(segment.start);
     const XMFLOAT3 b = normalize(segment.end);
     const XMFLOAT3 along = subv(b, a);
-    const XMFLOAT3 middle = mulv(addv(a, b), 0.5f);
+    const float alongLenSq = along.x * along.x + along.y * along.y + along.z * along.z;
+    const XMFLOAT3 toEye = subv(eye, a);
+    const float proj = alongLenSq > 1.0e-10f
+      ? std::clamp((toEye.x * along.x + toEye.y * along.y + toEye.z * along.z) / alongLenSq, 0.0f, 1.0f)
+      : 0.5f;
+    const XMFLOAT3 closest = addv(a, mulv(along, proj));
+    const XMFLOAT3 deltaEye = subv(closest, eye);
+    const float dEye = std::sqrt(deltaEye.x * deltaEye.x + deltaEye.y * deltaEye.y + deltaEye.z * deltaEye.z);
+    const float dEyeWorld = fxScale > 1.0e-8f ? (dEye / fxScale) : 100.0f;
+    const float effectiveHalfWidth = std::min(segment.halfWidth, std::max(0.06f, dEyeWorld * 0.025f));
     // Across the strip: perpendicular to both the strip and the line of sight,
     // the same rule the gameplay-fx ribbons above use.
-    const XMFLOAT3 side = unitv(crossv(along, subv(middle, eye)), right);
-    const XMFLOAT3 half = mulv(side, segment.halfWidth * fxScale);
+    const XMFLOAT3 side = unitv(crossv(along, deltaEye), right);
+    const XMFLOAT3 half = mulv(side, effectiveHalfWidth * fxScale);
     const float startColour[4] = {segment.color[0], segment.color[1], segment.color[2], segment.color[3]};
     const float endColour[4] = {segment.color[0], segment.color[1], segment.color[2], segment.endAlpha};
     vertices.push_back(vertex(subv(a, half), startColour));

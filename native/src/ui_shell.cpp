@@ -1557,7 +1557,7 @@ UiShellFullscreenHit hitTestUiShellFullscreenBar(
 
 void appendUiShellPlayerVitals(std::vector<UiShellOverlayShape>& shapes,
     const RECT& viewport, const PlaybackHudState& vitals, const std::string& observedName,
-    bool showNumbers) {
+    bool showNumbers, bool thirdPerson) {
   const float width = static_cast<float>(viewport.right - viewport.left);
   const float height = static_cast<float>(viewport.bottom - viewport.top);
   if (width <= 0 || height <= 0) return;
@@ -1585,14 +1585,14 @@ void appendUiShellPlayerVitals(std::vector<UiShellOverlayShape>& shapes,
       hasClip ? numberPx * 0.56f : numberPx, std::to_string(vitals.reserveAmmo),
       hasClip ? UiShellOverlayAlign::Left : UiShellOverlayAlign::Right, width * 0.14f);
   }
-  draw(viewport.left + width * 0.5f, viewport.top + height * 0.58f,
-    std::clamp(height * 0.032f, 15.0f, 32.0f), observedName,
+  const float nameY = viewport.top + height * (thirdPerson ? 0.77f : 0.58f);
+  const float namePx = std::clamp(height * 0.032f, 15.0f, 32.0f);
+  draw(viewport.left + width * 0.5f, nameY, namePx, observedName,
     UiShellOverlayAlign::Center, width * 0.45f);
   if (showNumbers && vitals.uberKnown) {
     const int uberPct = std::clamp(static_cast<int>(std::lround(vitals.uberCharge * 100.0f)), 0, 100);
-    const float namePx = std::clamp(height * 0.032f, 15.0f, 32.0f);
     const float uberPx = std::clamp(height * 0.030f, 15.0f, 30.0f);
-    const float uberY = viewport.top + height * 0.58f + namePx * 1.22f;
+    const float uberY = nameY + namePx * (thirdPerson ? 1.15f : 1.22f);
     const std::string uberStr = "UBER " + std::to_string(uberPct) + "%";
     const bool full = uberPct >= 100;
     pushOverlayText(shapes, viewport.left + width * 0.5f + 2.0f, uberY + 2.0f, uberPx, uberStr,

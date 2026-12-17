@@ -755,6 +755,7 @@ DemoMatchStats buildDemoMatchStats(const DemoNetworkSummary& summary) {
         if (curMidfightWinner == 2) ++result.redMidfights;
         else if (curMidfightWinner == 3) ++result.bluMidfights;
         DemoMatchRoundStats rd{};
+        rd.startTick = roundStart >= 0 ? roundStart : serverTick;
         rd.durationTicks = rdDur;
         rd.winner = team;
         rd.bluWins = result.bluWins;
@@ -876,10 +877,10 @@ DemoMatchStats buildDemoMatchStats(const DemoNetworkSummary& summary) {
         ++medic->ubers;
         result.ubersRecorded = true;
         const auto mTeamIt = teams.find(medic->userId);
-        if (mTeamIt != teams.end()) {
-          if (mTeamIt->second == 2) ++curRedUbers;
-          else if (mTeamIt->second == 3) ++curBluUbers;
-        }
+        const std::int32_t mTeam = mTeamIt != teams.end() ? mTeamIt->second : 0;
+        if (mTeam == 2) ++curRedUbers;
+        else if (mTeam == 3) ++curBluUbers;
+        result.uberEvents.push_back({serverTick, mTeam, medic->userId, false});
         const auto bsIt = medicBuildStartTick.find(medic->userId);
         if (bsIt != medicBuildStartTick.end() && serverTick > bsIt->second) {
           const double buildSec = static_cast<double>(serverTick - bsIt->second) / tickRateEst;
@@ -896,6 +897,8 @@ DemoMatchStats buildDemoMatchStats(const DemoNetworkSummary& summary) {
         if (eventFieldBool(event, "ubercharge")) {
           ++medic->drops;
           result.ubersRecorded = true;
+          const auto mTeamIt = teams.find(medic->userId);
+          result.uberEvents.push_back({serverTick, mTeamIt != teams.end() ? mTeamIt->second : 0, medic->userId, true});
         }
         const auto lifeHealTotal = eventFieldInt(event, "healing");
         if (lifeHealTotal > 0) {

@@ -19,6 +19,7 @@
 #include <d3d11.h>
 #include <dwrite_3.h>
 #include <dxgi.h>
+#include <shellapi.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -1650,11 +1651,20 @@ struct D2dShellRuntime::Impl {
 
   int matchStatsScroll = 0;
   POINT matchStatsPointer{-1, -1};
+  enum class MatchStatsHitKind {
+    PlayerExpand = 0,
+    AnomalyBadge,
+    RoundJump,
+    ClassMatrixTab,
+    PlayerSpectate,
+  };
   struct MatchStatsHitTarget {
     UiRectF rect;
-    std::int32_t userId = 0;
-    bool isAnomalyBadge = false;
+    MatchStatsHitKind kind = MatchStatsHitKind::PlayerExpand;
+    std::int32_t payload = 0;
   };
+  int classMatrixTab = 0;  // 0 = Kills, 1 = Kills+Assists, 2 = Deaths
+  UiRectF missingMapBtnRect{};
   std::vector<std::int32_t> expandedMatchPlayers;
   std::vector<MatchStatsHitTarget> matchStatsHits;
   bool isPlayerExpanded(std::int32_t userId) const {
@@ -2386,12 +2396,29 @@ struct D2dShellRuntime::Impl {
       text(FontSlot::Small, view.status.integrity, integrityRect,
         UiPalette::Muted, DWRITE_TEXT_ALIGNMENT_LEADING);
     }
+    missingMapBtnRect = {};
     if (!view.status.error.empty()) {
+      const bool isMapError = view.status.error.find(L".bsp") != std::wstring::npos
+        || view.status.error.find(L"BSP") != std::wstring::npos
+        || view.status.error.find(L"bsp") != std::wstring::npos
+        || view.status.error.find(L"地图") != std::wstring::npos
+        || view.status.error.find(L"map") != std::wstring::npos
+        || view.status.error.find(L"Map") != std::wstring::npos;
+      const float dlBtnW = isMapError ? 176.0f * scale : 0.0f;
+      const float dlGap = isMapError ? 8.0f * scale : 0.0f;
       UiRectF errorRect{layout.statusPanel.x + 16.0f * scale,
         layout.progressBar.bottom() + 8.0f * scale,
-        layout.statusPanel.w - 32.0f * scale, 18.0f * scale};
+        (std::max)(40.0f * scale, layout.statusPanel.w - 32.0f * scale - dlBtnW - dlGap), 18.0f * scale};
       text(FontSlot::Small, view.status.error, errorRect, UiPalette::Bad,
         DWRITE_TEXT_ALIGNMENT_LEADING);
+      if (isMapError) {
+        missingMapBtnRect = {errorRect.right() + dlGap,
+          layout.progressBar.bottom() + 5.0f * scale,
+          dlBtnW, 22.0f * scale};
+        fill(missingMapBtnRect, UiPalette::Accent);
+        text(FontSlot::Small, uiEnglish() ? L"Download Comp Maps" : L"下载竞技地图包",
+          missingMapBtnRect, UiPalette::Background, DWRITE_TEXT_ALIGNMENT_CENTER);
+      }
     }
     if (callbacks.analyzeDemo) {
       const bool ready = view.canAnalyzeDemo;
@@ -2852,7 +2879,7 @@ struct D2dShellRuntime::Impl {
         accText, number(stats.capturesRecorded, player.captures)}, playerWidths, false, teamColor(player.team), 1, &player);
       const UiRectF pRect = currentRowRect(playerRowIdx);
       if (pRect.valid()) {
-        matchStatsHits.push_back({pRect, player.userId, false});
+        matchStatsHits.push_back({pRect, MatchStatsHitKind::PlayerExpand, player.userId});
       }
       if (isPlayerExpanded(player.userId)) {
         for (std::size_t cls = 1; cls < player.classes.size(); ++cls) {
@@ -2905,7 +2932,7 @@ struct D2dShellRuntime::Impl {
                     wRect.y + (wRect.h - badgeSize) * 0.5f, badgeSize, badgeSize};
                   fill(badge, UiPalette::Bad);
                   text(FontSlot::Small, L"!", badge, UiPalette::StatsWhite, DWRITE_TEXT_ALIGNMENT_CENTER);
-                  matchStatsHits.push_back({badge, player.userId, true});
+                  matchStatsHits.push_back({badge, MatchStatsHitKind::AnomalyBadge, player.userId});
                 }
               }
             }
@@ -2946,7 +2973,9 @@ struct D2dShellRuntime::Impl {
     }
     // Section 3: Per-Round Breakdown (logs.tf template: Round | Length | Score | BLU K | RED K | BLU UC | RED UC | BLU DA | RED DA | Midfight)
     if (!stats.rounds.empty()) {
-      heading(uiText(UiTextId::Rounds));
+      const std::wstring roundsTitle = std::wstring(uiText(UiTextId::Rounds))
+        + (uiEnglish() ? L"  (Click to jump)" : L"  (点击跳转回合)");
+      heading(roundsTitle.c_str());
       constexpr std::array<float, 10> roundWidths{0.07f, 0.10f, 0.10f, 0.08f, 0.08f, 0.08f, 0.08f, 0.14f, 0.14f, 0.13f};
       row(std::array<std::wstring, 10>{
         uiEnglish() ? L"Round" : L"回合", uiEnglish() ? L"Length" : L"时长",
@@ -2956,6 +2985,7 @@ struct D2dShellRuntime::Impl {
         roundWidths, true, UiPalette::StatsPaper, 0);
       for (std::size_t index = 0; index < stats.rounds.size(); ++index) {
         const auto& round = stats.rounds[index];
+        const std::size_t rRowIdx = rowIndex;
         row(std::array<std::wstring, 10>{
           std::to_wstring(index + 1),
           round.durationTicks >= 0 && secondsPerTick > 0.0
@@ -2967,6 +2997,10 @@ struct D2dShellRuntime::Impl {
           number(stats.damageRecorded, round.redDamage),
           round.midfightWinner == 2 ? L"RED" : (round.midfightWinner == 3 ? L"BLU" : L"—")},
           roundWidths, false, teamColor(round.winner), 1);
+        const UiRectF rRect = currentRowRect(rRowIdx);
+        if (rRect.valid() && round.startTick >= 0) {
+          matchStatsHits.push_back({rRect, MatchStatsHitKind::RoundJump, round.startTick});
+        }
       }
     }
     // Section 4: Per-Medic Detailed Cards + Heal Target Spread (logs.tf template)
@@ -3016,37 +3050,75 @@ struct D2dShellRuntime::Impl {
         }
       }
     }
-    // Section 5: Class Kills Matrix (logs.tf template: Team | Player | 9 Classes | K)
-    std::vector<const DemoMatchPlayerStats*> killers;
-    for (const auto& p : stats.players) {
-      if (p.kills > 0) killers.push_back(&p);
-    }
-    if (!killers.empty()) {
-      std::sort(killers.begin(), killers.end(), [](const DemoMatchPlayerStats* a, const DemoMatchPlayerStats* b) {
-        return a->kills != b->kills ? a->kills > b->kills : a->damage > b->damage;
-      });
-      heading(uiEnglish() ? L"Class Kills Matrix (logs.tf)" : L"兵种击杀矩阵 (logs.tf)");
-      constexpr std::array<float, 12> ckWidths{0.07f, 0.21f, 0.07f, 0.07f, 0.07f, 0.07f, 0.07f, 0.07f, 0.07f, 0.07f, 0.07f, 0.09f};
-      row(std::array<std::wstring, 12>{
-        uiText(UiTextId::PanelColTeam), uiText(UiTextId::PanelColPlayer),
-        L"SCT", L"SOL", L"PYR", L"DEM", L"HVY", L"ENG", L"MED", L"SNP", L"SPY", L"K"},
-        ckWidths, true, UiPalette::StatsPaper, 0);
-      // TF2 class IDs: 1=Scout, 3=Soldier, 7=Pyro, 4=Demo, 6=Heavy, 9=Engi, 5=Medic, 2=Sniper, 8=Spy
-      constexpr std::array<std::size_t, 9> kLogsTfClassOrder{1, 3, 7, 4, 6, 9, 5, 2, 8};
-      for (const auto* kp : killers) {
+    // Section 5: Class Matrix (logs.tf 3-tab switcher: Kills / Kills+Assists / Deaths)
+    if (!stats.players.empty()) {
+      const int activeTab = std::clamp(classMatrixTab, 0, 2);
+      const auto matrixCell = [activeTab](const DemoMatchPlayerStats& p, std::size_t clsIdx) -> std::uint64_t {
+        if (activeTab == 1) return p.killsByClass[clsIdx] + p.assistsByClass[clsIdx];
+        if (activeTab == 2) return p.deathsByClass[clsIdx];
+        return p.killsByClass[clsIdx];
+      };
+      const auto matrixTotal = [activeTab](const DemoMatchPlayerStats& p) -> std::uint64_t {
+        if (activeTab == 1) return p.kills + p.assists;
+        if (activeTab == 2) return p.deaths;
+        return p.kills;
+      };
+      std::vector<const DemoMatchPlayerStats*> killers;
+      for (const auto& p : stats.players) {
+        if (matrixTotal(p) > 0) killers.push_back(&p);
+      }
+      if (!killers.empty()) {
+        std::sort(killers.begin(), killers.end(), [&](const DemoMatchPlayerStats* a, const DemoMatchPlayerStats* b) {
+          const auto ta = matrixTotal(*a);
+          const auto tb = matrixTotal(*b);
+          return ta != tb ? ta > tb : a->damage > b->damage;
+        });
+        heading(uiEnglish() ? L"Class Matrix (logs.tf)" : L"兵种对战矩阵 (logs.tf)");
+        // 3 clickable tabs
+        const std::size_t tabRowIdx = rowIndex;
+        ++rowIndex;
+        const UiRectF tabBar = currentRowRect(tabRowIdx);
+        if (tabBar.valid()) {
+          const wchar_t* tabLabels[3] = {
+            uiEnglish() ? L"Kills" : L"击杀",
+            uiEnglish() ? L"Kills+Assists" : L"击杀+助攻",
+            uiEnglish() ? L"Deaths" : L"阵亡",
+          };
+          const float tabW = 104.0f * scale;
+          const float tabGap = 6.0f * scale;
+          for (int t = 0; t < 3; ++t) {
+            const UiRectF tr{tabBar.x + static_cast<float>(t) * (tabW + tabGap),
+              tabBar.y + 2.0f * scale, tabW, tabBar.h - 4.0f * scale};
+            fill(tr, t == activeTab ? UiPalette::Accent : UiPalette::Line);
+            text(FontSlot::Small, tabLabels[t], tr,
+              t == activeTab ? UiPalette::StatsWhite : UiPalette::Text,
+              DWRITE_TEXT_ALIGNMENT_CENTER);
+            matchStatsHits.push_back({tr, MatchStatsHitKind::ClassMatrixTab, t});
+          }
+        }
+        constexpr std::array<float, 12> ckWidths{0.07f, 0.21f, 0.07f, 0.07f, 0.07f, 0.07f, 0.07f, 0.07f, 0.07f, 0.07f, 0.07f, 0.09f};
+        const wchar_t* totalCol = activeTab == 1 ? L"K+A" : (activeTab == 2 ? L"D" : L"K");
         row(std::array<std::wstring, 12>{
-          teamName(kp->team), widenUtf8(kp->name),
-          std::to_wstring(kp->killsByClass[kLogsTfClassOrder[0]]),
-          std::to_wstring(kp->killsByClass[kLogsTfClassOrder[1]]),
-          std::to_wstring(kp->killsByClass[kLogsTfClassOrder[2]]),
-          std::to_wstring(kp->killsByClass[kLogsTfClassOrder[3]]),
-          std::to_wstring(kp->killsByClass[kLogsTfClassOrder[4]]),
-          std::to_wstring(kp->killsByClass[kLogsTfClassOrder[5]]),
-          std::to_wstring(kp->killsByClass[kLogsTfClassOrder[6]]),
-          std::to_wstring(kp->killsByClass[kLogsTfClassOrder[7]]),
-          std::to_wstring(kp->killsByClass[kLogsTfClassOrder[8]]),
-          std::to_wstring(kp->kills)},
-          ckWidths, false, teamColor(kp->team), 1);
+          uiText(UiTextId::PanelColTeam), uiText(UiTextId::PanelColPlayer),
+          L"SCT", L"SOL", L"PYR", L"DEM", L"HVY", L"ENG", L"MED", L"SNP", L"SPY", totalCol},
+          ckWidths, true, UiPalette::StatsPaper, 0);
+        // TF2 class IDs: 1=Scout, 3=Soldier, 7=Pyro, 4=Demo, 6=Heavy, 9=Engi, 5=Medic, 2=Sniper, 8=Spy
+        constexpr std::array<std::size_t, 9> kLogsTfClassOrder{1, 3, 7, 4, 6, 9, 5, 2, 8};
+        for (const auto* kp : killers) {
+          row(std::array<std::wstring, 12>{
+            teamName(kp->team), widenUtf8(kp->name),
+            std::to_wstring(matrixCell(*kp, kLogsTfClassOrder[0])),
+            std::to_wstring(matrixCell(*kp, kLogsTfClassOrder[1])),
+            std::to_wstring(matrixCell(*kp, kLogsTfClassOrder[2])),
+            std::to_wstring(matrixCell(*kp, kLogsTfClassOrder[3])),
+            std::to_wstring(matrixCell(*kp, kLogsTfClassOrder[4])),
+            std::to_wstring(matrixCell(*kp, kLogsTfClassOrder[5])),
+            std::to_wstring(matrixCell(*kp, kLogsTfClassOrder[6])),
+            std::to_wstring(matrixCell(*kp, kLogsTfClassOrder[7])),
+            std::to_wstring(matrixCell(*kp, kLogsTfClassOrder[8])),
+            std::to_wstring(matrixTotal(*kp))},
+            ckWidths, false, teamColor(kp->team), 1);
+        }
       }
     }
     if (hovered) {
@@ -3466,6 +3538,23 @@ struct D2dShellRuntime::Impl {
         fill({mark.x, y, 1.5f * scale, mark.above || mark.below ? height : 2.0f * scale},
           mark.team == 2 ? UiPalette::Red : mark.team == 3 ? UiPalette::Blu : UiPalette::Muted);
       }
+      // Gold Uber deployment / red-capped Uber drop markers on timeline kill track.
+      if (callbacks.matchStats && model.viewTo > model.viewFrom) {
+        if (const auto* ms = callbacks.matchStats(callbacks.user); ms && ms->valid && !ms->uberEvents.empty()) {
+          const float spanTicks = static_cast<float>(model.viewTo - model.viewFrom);
+          const float uberGold[4] = {1.0f, 0.84f, 0.18f, 0.96f};
+          const float uberDrop[4] = {1.0f, 0.30f, 0.24f, 0.96f};
+          const float trackTop = layout.strip.y + pitch + 2.0f * scale;
+          const float trackH = pitch - 4.0f * scale;
+          for (const auto& ue : ms->uberEvents) {
+            const std::int32_t serverTick = ue.tick - model.serverToEntryOffset;
+            if (serverTick < model.viewFrom || serverTick > model.viewTo) continue;
+            const float frac = static_cast<float>(serverTick - model.viewFrom) / spanTicks;
+            const float ux = strip.trackX0 + frac * w;
+            fillRgb({ux - 1.0f * scale, trackTop, 2.5f * scale, trackH}, ue.dropped ? uberDrop : uberGold);
+          }
+        }
+      }
       const float aliveColour[] = {0.56f, 0.76f, 0.36f, 1.0f};
       for (const auto& [span, alive] : model.presenceSpans) {
         if (alive) fillRgb(span, aliveColour);
@@ -3635,7 +3724,7 @@ struct D2dShellRuntime::Impl {
       const float y = static_cast<float>(static_cast<short>(HIWORD(lp))) / (scale > 0.0f ? scale : 1.0f);
       for (auto it = self->matchStatsHits.rbegin(); it != self->matchStatsHits.rend(); ++it) {
         if (!it->rect.contains(x, y)) continue;
-        if (it->isAnomalyBadge) {
+        if (it->kind == MatchStatsHitKind::AnomalyBadge) {
           self->resultsOpen = true;
           self->workspaceAnomalyScroll = 0;
           if (!self->workspaceModel.visibleAnomalies.empty()
@@ -3647,11 +3736,46 @@ struct D2dShellRuntime::Impl {
             InvalidateRect(owner, nullptr, FALSE);
             SetForegroundWindow(owner);
           }
+        } else if (it->kind == MatchStatsHitKind::RoundJump) {
+          if (self->callbacks.seekTick && it->payload >= 0) {
+            self->callbacks.seekTick(self->callbacks.user, it->payload);
+            const HWND owner = GetWindow(popup, GW_OWNER);
+            if (owner) {
+              InvalidateRect(owner, nullptr, FALSE);
+              SetForegroundWindow(owner);
+            }
+          }
+        } else if (it->kind == MatchStatsHitKind::ClassMatrixTab) {
+          self->classMatrixTab = std::clamp(it->payload, 0, 2);
+          InvalidateRect(popup, nullptr, FALSE);
         } else {
-          self->togglePlayerExpanded(it->userId);
+          self->togglePlayerExpanded(it->payload);
           InvalidateRect(popup, nullptr, FALSE);
         }
         return 0;
+      }
+      break;
+    }
+    case WM_RBUTTONUP: {
+      const float scale = static_cast<float>(GetDpiForWindow(popup)) / 96.0f;
+      const float x = static_cast<float>(static_cast<short>(LOWORD(lp))) / (scale > 0.0f ? scale : 1.0f);
+      const float y = static_cast<float>(static_cast<short>(HIWORD(lp))) / (scale > 0.0f ? scale : 1.0f);
+      for (auto it = self->matchStatsHits.rbegin(); it != self->matchStatsHits.rend(); ++it) {
+        if (!it->rect.contains(x, y)) continue;
+        if (it->kind == MatchStatsHitKind::PlayerExpand && self->callbacks.followEntity) {
+          for (const auto& pr : self->workspaceModel.players) {
+            if (pr.userId == it->payload && pr.entity > 0) {
+              self->callbacks.followEntity(self->callbacks.user, pr.entity);
+              const HWND owner = GetWindow(popup, GW_OWNER);
+              if (owner) {
+                InvalidateRect(owner, nullptr, FALSE);
+                SetForegroundWindow(owner);
+              }
+              return 0;
+            }
+          }
+        }
+        break;
       }
       break;
     }
@@ -4803,6 +4927,12 @@ bool D2dShellRuntime::handleMessage(HWND window, UINT message, WPARAM wParam,
       InvalidateRect(window, nullptr, FALSE);
       if (hasMatch && layout.matchStatsButton.contains(x, y)) {
         impl_->toggleMatchStats(window);
+        return true;
+      }
+      if (impl_->missingMapBtnRect.valid() && impl_->missingMapBtnRect.contains(x, y)) {
+        ShellExecuteW(nullptr, L"open",
+          L"https://github.com/elo6371/tf2-comp-maps/releases/tag/v2026.12",
+          nullptr, nullptr, SW_SHOWNORMAL);
         return true;
       }
       if (pressedAnalyzeDemo && layout.analyzeDemoButton.contains(x, y) && analyzeAvailable) {

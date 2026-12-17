@@ -218,7 +218,15 @@ struct DemoMatchPlayerStats {
   std::array<DemoMatchClassStats, 10> classes;
 };
 
+struct DemoMatchUberEvent {
+  std::int32_t tick = 0;
+  std::int32_t team = 0;
+  std::int32_t medicUserId = 0;
+  bool dropped = false;
+};
+
 struct DemoMatchRoundStats {
+  std::int32_t startTick = -1;
   std::int32_t durationTicks = -1;
   std::int32_t winner = -1;
   std::uint64_t bluWins = 0;
@@ -252,6 +260,7 @@ struct DemoMatchStats {
   std::uint64_t bluMidfights = 0;
   std::vector<DemoMatchPlayerStats> players;
   std::vector<DemoMatchRoundStats> rounds;
+  std::vector<DemoMatchUberEvent> uberEvents;
 };
 
 DemoMatchStats buildDemoMatchStats(const DemoNetworkSummary& summary);

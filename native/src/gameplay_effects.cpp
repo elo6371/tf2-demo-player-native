@@ -200,7 +200,7 @@ void buildBeam(GameplayFxDrawList& list, const FxPlayer& medic, const FxPlayer& 
   const V3 start = muzzlePoint(medic, 46.0f, 22.0f, 7.0f);
   const V3 end = add(originOf(target), V3{0.0f, 0.0f, 42.0f});
   const float distance = length(sub(end, start));
-  if (!(distance > 1.0f) || distance > 2400.0f) return;
+  if (!(distance > 1.0f) || distance > 720.0f) return;
   const V3 aim = medic.hasEye ? aimForward(medic.eyePitch, medic.eyeYaw)
                               : normalizeOr(sub(end, start), V3{1.0f, 0.0f, 0.0f});
   const V3 control = add(start, scale(aim, distance * 0.45f));

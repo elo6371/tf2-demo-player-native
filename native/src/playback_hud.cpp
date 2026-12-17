@@ -36,6 +36,32 @@ bool readIntProperty(const EntityState& state, const char* key, std::int32_t& ou
 
 } // namespace
 
+std::unordered_map<std::int32_t, MedigunUberEntry> buildMedigunUberMap(
+    const std::vector<EntityState>& states) {
+  std::unordered_map<std::int32_t, MedigunUberEntry> out;
+  constexpr std::uint32_t kEntityHandleIndexMask = 0x7ffu;
+  for (std::size_t idx = 1; idx < states.size(); ++idx) {
+    const auto& ent = states[idx];
+    if (ent.classId < 0) continue;
+    const EntityPropertyValue* charge = findNamed(ent, "m_flChargeLevel");
+    if (!charge || charge->type != SendPropType::Float || !std::isfinite(charge->x)) continue;
+    std::int32_t ownerHandle = -1;
+    std::int32_t ownerEnt = -1;
+    if (readIntProperty(ent, "m_hOwnerEntity", ownerHandle) && ownerHandle >= 0) {
+      ownerEnt = static_cast<std::int32_t>(static_cast<std::uint32_t>(ownerHandle) & kEntityHandleIndexMask);
+    } else if (readIntProperty(ent, "m_hOwner", ownerHandle) && ownerHandle >= 0) {
+      ownerEnt = static_cast<std::int32_t>(static_cast<std::uint32_t>(ownerHandle) & kEntityHandleIndexMask);
+    }
+    if (ownerEnt <= 0) continue;
+    MedigunUberEntry entry;
+    entry.charge = charge->x;
+    std::int32_t rel = 0;
+    if (readIntProperty(ent, "m_bChargeRelease", rel)) entry.active = rel != 0;
+    out[ownerEnt] = entry;
+  }
+  return out;
+}
+
 PlaybackHudState readPlaybackHud(const std::vector<EntityState>& states, std::int32_t viewEntity) {
   PlaybackHudState hud;
   if (viewEntity < 0 || static_cast<std::size_t>(viewEntity) >= states.size()) return hud;

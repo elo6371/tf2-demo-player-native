@@ -3,6 +3,7 @@
 #include "demo_header.h"
 
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 namespace tf2::native {
@@ -24,6 +25,14 @@ struct PlaybackHudState {
   bool uberActive = false;
   float uberCharge = 0.0f;
 };
+
+struct MedigunUberEntry {
+  float charge = 0.0f;
+  bool active = false;
+};
+
+std::unordered_map<std::int32_t, MedigunUberEntry> buildMedigunUberMap(
+    const std::vector<EntityState>& states);
 
 PlaybackHudState readPlaybackHud(const std::vector<EntityState>& states, std::int32_t viewEntity);
 

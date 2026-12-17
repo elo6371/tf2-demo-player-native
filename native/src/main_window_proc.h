@@ -1357,6 +1357,63 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
       if ((lParam & (1u << 30)) == 0u) g_d2dBroadcastEnabled = !g_d2dBroadcastEnabled;
       return 0;
     }
+    // 6s / HL review hotkeys:
+    //   1-6          : spectate RED player 1..6
+    //   Shift+1-6    : spectate BLU player 1..6
+    //   U / Shift+U  : jump to next / previous Uber deployment (2s run-up)
+    if (g_playback.enabled && !isTextFieldFocused()
+        && (lParam & (1u << 30)) == 0u
+        && (GetKeyState(VK_CONTROL) & 0x8000) == 0
+        && (GetKeyState(VK_MENU) & 0x8000) == 0
+        && (windowFullscreen() || g_d2dRuntime.stage() == tf2::native::ShellStage::Workspace)) {
+      const bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+      if (wParam >= '1' && wParam <= '6') {
+        const int targetTeam = shiftHeld ? 3 : 2;
+        const int slotIndex = static_cast<int>(wParam - '1');
+        int seen = 0;
+        for (const auto& row : g_workspacePlayerRows) {
+          if (row.team != targetTeam || row.entity <= 0) continue;
+          if (seen == slotIndex) {
+            followQueuePush(tf2::native::FollowAction::Select, row.entity, g_activePane);
+            return 0;
+          }
+          ++seen;
+        }
+      } else if (wParam == 'U' && g_launcherImport.matchStats.valid
+          && !g_launcherImport.matchStats.uberEvents.empty()) {
+        const auto& events = g_launcherImport.matchStats.uberEvents;
+        const std::int32_t leadTicks = static_cast<std::int32_t>(std::lround(
+          (g_playback.tickRate > 0.0 ? g_playback.tickRate : 66.66) * 2.0));
+        std::int32_t targetTick = -1;
+        if (!shiftHeld) {
+          for (const auto& ue : events) {
+            if (ue.tick > g_playback.tick + leadTicks + 16) {
+              targetTick = (std::max)(0, ue.tick - leadTicks);
+              break;
+            }
+          }
+          if (targetTick < 0) targetTick = (std::max)(0, events.front().tick - leadTicks);
+        } else {
+          for (auto it = events.rbegin(); it != events.rend(); ++it) {
+            if (it->tick < g_playback.tick - 33) {
+              targetTick = (std::max)(0, it->tick - leadTicks);
+              break;
+            }
+          }
+          if (targetTick < 0) targetTick = (std::max)(0, events.back().tick - leadTicks);
+        }
+        if (targetTick >= 0) {
+          tf2::native::PlaybackRequest request;
+          request.kind = tf2::native::PlaybackRequestKind::Scrub;
+          request.tick = targetTick;
+          request.source = shiftHeld ? "key-shift-u-uber" : "key-u-uber";
+          request.fromKeyboard = true;
+          request.textFieldFocused = g_textFieldFocused;
+          applyPlaybackRequest(request);
+          return 0;
+        }
+      }
+    }
     // SET-1 (wiring for F): Ctrl+, opens the owned settings panel. Checked before
     // the repeat filter because isSettingsPanelOpenHotkey rejects repeats itself.
     if (g_d2dRuntime.enabled() && (lParam & (1u << 30)) == 0u
@@ -1670,11 +1727,44 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
       traceFmt("review: active=0 reason=escape restoreServerTick=%d items=%zu", restoreTick,
                g_timelineReview.itemCount());
     } else if ((wParam == VK_PRIOR || wParam == VK_NEXT || wParam == VK_OEM_4 || wParam == VK_OEM_6) && g_playback.enabled) {
+      const int direction = (wParam == VK_NEXT || wParam == VK_OEM_6) ? 1 : -1;
+      const bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+      const bool roundStepPreferred = (wParam == VK_OEM_4 || wParam == VK_OEM_6)
+        && (shiftHeld || tf2::native::main_internal::hudTimelineAnomalyCount() == 0);
+      if (roundStepPreferred && g_launcherImport.matchStats.valid
+          && !g_launcherImport.matchStats.rounds.empty()) {
+        const auto& rounds = g_launcherImport.matchStats.rounds;
+        std::int32_t targetTick = -1;
+        if (direction > 0) {
+          for (const auto& rd : rounds) {
+            if (rd.startTick >= 0 && rd.startTick > g_playback.tick + 33) {
+              targetTick = rd.startTick;
+              break;
+            }
+          }
+        } else {
+          for (auto it = rounds.rbegin(); it != rounds.rend(); ++it) {
+            if (it->startTick >= 0 && it->startTick < g_playback.tick - 99) {
+              targetTick = it->startTick;
+              break;
+            }
+          }
+        }
+        if (targetTick >= 0) {
+          tf2::native::PlaybackRequest request;
+          request.kind = tf2::native::PlaybackRequestKind::Scrub;
+          request.tick = targetTick;
+          request.source = direction > 0 ? "key-next-round" : "key-prev-round";
+          request.fromKeyboard = true;
+          request.textFieldFocused = g_textFieldFocused;
+          applyPlaybackRequest(request);
+        }
+        return 0;
+      }
       // A3b (section 9 line 238): previous/next exception. PgUp/PgDn were name-table
       // only in keybinds.cpp and never bound, so this pair was free. Selecting one opens
       // the per-tick row around it and seeks to three seconds before it, so the run-up to
       // the exception is on screen when it happens.
-      const int direction = (wParam == VK_NEXT || wParam == VK_OEM_6) ? 1 : -1;
       std::int32_t jumpTick = -1;
       const int selected = tf2::native::main_internal::hudTimelineStepFocus(direction,
           g_playback.tick, jumpTick);

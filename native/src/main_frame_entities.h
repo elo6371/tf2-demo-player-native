@@ -640,6 +640,7 @@
             cachedWorkspaceRosterMode = curSpecMode;
             const auto roster = tf2::native::mapOverviewBuildInput(currentEntityStates,
               demoNetworkSummary, demoHeader.mapName, 0, 0, g_playback.tick, g_playback.tickRate);
+            const auto medigunUbers = tf2::native::buildMedigunUberMap(currentEntityStates);
             for (const auto& player : roster.players) {
               tf2::native::D2dPlayerRow row;
               row.entity = player.entity;
@@ -654,11 +655,11 @@
                   sceneTick, &sceneDormantByIndex, &currentEntityStates));
               row.name = player.nameKnown ? player.name : "#" + std::to_string(player.entity);
               if (row.alive && row.cls == 5 && row.entity > 0) {
-                const auto medicHud = tf2::native::readPlaybackHud(currentEntityStates, row.entity);
-                if (medicHud.uberKnown) {
+                const auto uberIt = medigunUbers.find(row.entity);
+                if (uberIt != medigunUbers.end()) {
                   row.uberKnown = true;
-                  row.uberPercent = std::clamp(static_cast<int>(std::lround(medicHud.uberCharge * 100.0f)), 0, 100);
-                  row.uberActive = medicHud.uberActive;
+                  row.uberPercent = std::clamp(static_cast<int>(std::lround(uberIt->second.charge * 100.0f)), 0, 100);
+                  row.uberActive = uberIt->second.active;
                 }
               }
               tf2::native::DemoUserInfoEntry identity;
@@ -1862,6 +1863,31 @@
               ++entityTintFallbackInstances;
               ++entityTintFallbackKeyCounts[(player ? "player:" : "prop:")
                 + entityMeshNormalizedPath];
+            }
+            // Uber invulnerable glow tint (TF_COND_INVULNERABLE = bit 5 in m_nPlayerCond).
+            if (player && !budgetDeferred && instance.entityIndex > 0
+                && static_cast<std::size_t>(instance.entityIndex) < currentEntityStates.size()) {
+              bool uberInvuln = false;
+              const auto& pProps = currentEntityStates[static_cast<std::size_t>(instance.entityIndex)].properties;
+              for (const auto& [pk, pv] : pProps) {
+                if (pv.type != tf2::native::SendPropType::Int) continue;
+                const bool isCond = pk == "m_nPlayerCond" || pk == "_condition_bits"
+                  || (pk.size() > 14 && pk.compare(pk.size() - 14, 14, ".m_nPlayerCond") == 0)
+                  || (pk.size() > 16 && pk.compare(pk.size() - 16, 16, "._condition_bits") == 0);
+                if (isCond && ((static_cast<std::uint32_t>(pv.intValue & 0xFFFFFFFFll) & (1u << 5)) != 0u)) {
+                  uberInvuln = true;
+                  break;
+                }
+              }
+              if (uberInvuln) {
+                if (instance.transform.hasTeam && instance.transform.team == 2) {
+                  draw.color[0] = 1.45f; draw.color[1] = 0.55f; draw.color[2] = 0.48f;
+                } else if (instance.transform.hasTeam && instance.transform.team == 3) {
+                  draw.color[0] = 0.52f; draw.color[1] = 0.92f; draw.color[2] = 1.50f;
+                } else {
+                  draw.color[0] = 1.35f; draw.color[1] = 1.35f; draw.color[2] = 1.10f;
+                }
+              }
             }
             // T60: the skin family is the paint index, not a tint. Family 0 is
             // red and family 1 is blu in every class model's table; an entity

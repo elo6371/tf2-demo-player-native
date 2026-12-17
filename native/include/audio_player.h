@@ -109,6 +109,8 @@ public:
   void updatePitch(std::uint8_t pitch);
   void setDeviceId(UINT deviceId) { deviceId_ = deviceId; }
   void stop();
+  static void stopAllRealTimeVoices();
+  static void setRealTimePlaybackSpeed(double speed);
   bool playing() const;
   bool finished() const;
   const std::string& lastError() const { return lastError_; }

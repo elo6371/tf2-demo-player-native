@@ -107,6 +107,7 @@
     const bool pauseChanged = g_playback.paused != lastPaused;
     if (pauseChanged) {
       if (g_playback.paused) {
+        tf2::native::AudioPlayer::stopAllRealTimeVoices();
         soundScheduler.stop();
         for (auto& player : hitFeedbackPlayers) player.stop();
       }
@@ -131,6 +132,7 @@
       // not know about, so it is applied here and reported back.
       g_playbackControl.noteExternalCursor(g_playback.tick);
       g_playbackControl.syncTransport(g_playback.paused, g_playback.reverse, g_playback.speed);
+      tf2::native::AudioPlayer::setRealTimePlaybackSpeed(g_playback.speed);
       // D-95 (S): armed at an explicit tick, advance exactly the ticks this frame is
       // allowed to take and derive the elapsed time from them, so the same argv
       // reaches the pin after the same number of frames on any machine. The value is
@@ -292,6 +294,7 @@
         soundScheduler.advance(soundTimeline, g_playback.tick);
         const bool pane1 = g_paneSplit && g_activePane == 1u;
         const auto mode = pane1 ? g_pane1CameraMode.mode() : g_cameraMode.mode();
+        if (sought) tf2::native::AudioPlayer::stopAllRealTimeVoices();
         if (!sought && !g_playback.paused && lastAudioTick >= 0 && g_playback.tick > lastAudioTick
             && mode == tf2::native::CameraMode::FirstPerson && !povFeedbackEvents.empty()
             && firstPacketTick >= 0 && soundScheduler.masterVolume() > 0.0f) {

@@ -2601,6 +2601,8 @@ void hudUpdateSceneText(Renderer& renderer, const DemoNetworkSummary& demoNetwor
 void hudSetBroadcast(bool enabled) { g_hudBroadcast = enabled; }
 void hudSetBroadcastViewport(const RECT& viewport) { g_hudBroadcastViewport = viewport; }
 void hudSetCrosshairViewport(const RECT& viewport) { g_hudCrosshairViewport = viewport; }
+static bool g_hudThirdPerson = false;
+void hudSetThirdPerson(bool thirdPerson) { g_hudThirdPerson = thirdPerson; }
 void hudApplyWorkspaceOverlays(HWND window, const PlaybackHudState* vitals,
     const DemoNetworkSummary& summary, std::int32_t observedEntity, std::int32_t playbackTick) {
   g_workspaceObservedEntity = observedEntity;
@@ -2635,7 +2637,7 @@ void hudApplyWorkspaceOverlays(HWND window, const PlaybackHudState* vitals,
     const RECT& viewport = g_hudCrosshairViewport.right > g_hudCrosshairViewport.left
       ? g_hudCrosshairViewport : g_hudBroadcastViewport;
     tf2::native::appendUiShellPlayerVitals(shapes, viewport, *vitals,
-      name.known ? name.display : std::string{});
+      name.known ? name.display : std::string{}, true, g_hudThirdPerson);
     appendUiShellShapes(shapes, primitives);
   }
   if (!primitives.empty()) g_renderer->setHudPrimitives(primitives);
@@ -3280,9 +3282,11 @@ void hudApplyLive(HWND window, bool evidenceRun, bool hudOff, bool hudLive,
       ? g_hudCrosshairViewport : fullscreenViewport;
     const std::string observedName = name.known && !nameFallback ? name.display : std::string{};
     if (!overviewOpen) {
-      tf2::native::appendUiShellPlayerVitals(fsOverlay.shapes, viewport, target, observedName);
+      tf2::native::appendUiShellPlayerVitals(fsOverlay.shapes, viewport, target, observedName,
+        true, g_hudThirdPerson);
       key += "\nfullscreen-vitals:" + hudVitalsLine(target, '-') + '\n'
-        + (target.uberKnown ? std::to_string(static_cast<int>(std::lround(target.uberCharge * 100.0f))) : "-") + '\n'
+        + (target.uberKnown ? std::to_string(static_cast<int>(std::lround(target.uberCharge * 100.0f))) : "-")
+        + (g_hudThirdPerson ? ":3p" : ":1p") + '\n'
         + observedName + '\n' + playerDetails;
     }
     key += ':' + std::to_string(viewport.right - viewport.left);

@@ -74,7 +74,7 @@ void writeCacheRows(std::ostream& output, const std::vector<T>& rows) {
 }
 
 constexpr std::uint32_t kAnalysisCacheVersion = 0x37414d44; // DMA7 (LZMS compressed analysis cache)
-constexpr std::uint32_t kQuickAnalysisCacheVersion = 0x42414d44; // DMAA (serverTick event alignment + teleport FP fix)
+constexpr std::uint32_t kQuickAnalysisCacheVersion = 0x43414d44; // DMAA (serverTick event alignment + teleport FP fix)
 
 struct QuickAnalysisCache {
   tf2::native::UiMotionAnalysis motionAnalysis;
@@ -266,12 +266,21 @@ bool readQuickAnalysisCache(const std::filesystem::path& path, QuickAnalysisCach
   if (!readCacheValue(input, rCount) || rCount > 512u) return false;
   ms.rounds.resize(rCount);
   for (auto& rd : ms.rounds) {
-    if (!readCacheValue(input, rd.durationTicks) || !readCacheValue(input, rd.winner)
+    if (!readCacheValue(input, rd.startTick) || !readCacheValue(input, rd.durationTicks) || !readCacheValue(input, rd.winner)
         || !readCacheValue(input, rd.bluWins) || !readCacheValue(input, rd.redWins)
         || !readCacheValue(input, rd.bluKills) || !readCacheValue(input, rd.redKills)
         || !readCacheValue(input, rd.bluUbers) || !readCacheValue(input, rd.redUbers)
         || !readCacheValue(input, rd.bluDamage) || !readCacheValue(input, rd.redDamage)
         || !readCacheValue(input, rd.midfightWinner)) return false;
+  }
+  std::uint32_t ueCount = 0;
+  if (!readCacheValue(input, ueCount) || ueCount > 1024u) return false;
+  ms.uberEvents.resize(ueCount);
+  for (auto& ue : ms.uberEvents) {
+    std::uint8_t dr = 0;
+    if (!readCacheValue(input, ue.tick) || !readCacheValue(input, ue.team)
+        || !readCacheValue(input, ue.medicUserId) || !readCacheValue(input, dr)) return false;
+    ue.dropped = dr != 0;
   }
   return input.peek() == std::char_traits<char>::eof();
 }
@@ -394,6 +403,7 @@ bool writeQuickAnalysisCache(const std::filesystem::path& path, const QuickAnaly
   writeCacheValue(output, rCount);
   for (std::uint32_t i = 0; i < rCount; ++i) {
     const auto& rd = ms.rounds[i];
+    writeCacheValue(output, rd.startTick);
     writeCacheValue(output, rd.durationTicks);
     writeCacheValue(output, rd.winner);
     writeCacheValue(output, rd.bluWins);
@@ -405,6 +415,14 @@ bool writeQuickAnalysisCache(const std::filesystem::path& path, const QuickAnaly
     writeCacheValue(output, rd.bluDamage);
     writeCacheValue(output, rd.redDamage);
     writeCacheValue(output, rd.midfightWinner);
+  }
+  const std::uint32_t ueCount = static_cast<std::uint32_t>((std::min<std::size_t>)(ms.uberEvents.size(), 1024u));
+  writeCacheValue(output, ueCount);
+  for (std::uint32_t ui = 0; ui < ueCount; ++ui) {
+    writeCacheValue(output, ms.uberEvents[ui].tick);
+    writeCacheValue(output, ms.uberEvents[ui].team);
+    writeCacheValue(output, ms.uberEvents[ui].medicUserId);
+    writeCacheValue(output, static_cast<std::uint8_t>(ms.uberEvents[ui].dropped ? 1u : 0u));
   }
   const std::string raw = output.str();
   std::vector<std::uint8_t> compBuf;
