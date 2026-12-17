@@ -665,8 +665,10 @@ bool samplePoseGrid(const AnimationBinding& binding, const AnimationSequence& se
     if ((request.interpolateGridCycle || interpolateActionCycle)
         && hasCycle && std::isfinite(cycle) && cellAnim.frameCount > 1) {
       const double phase = sequence.looping ? cycle - std::floor(cycle) : std::clamp(cycle, 0.0f, 1.0f);
-      const double cursor = phase * (cellAnim.frameCount - 1);
-      cellSample = sampleInterpolatedPose(model, cell, cursor);
+      const double cursor = phase * (sequence.looping
+        ? static_cast<double>(cellAnim.frameCount)
+        : static_cast<double>(cellAnim.frameCount - 1));
+      cellSample = sampleInterpolatedPose(model, cell, cursor, sequence.looping);
     } else {
       std::int32_t cellTick = request.tick;
       if (!cycleToSampleTick(cellAnim, request, hasCycle, cycle, cellTick, reason)) return false;
@@ -1186,8 +1188,11 @@ static bool sampleAnimationBasePose(const AnimationBinding* binding,
   }
   if (!result.poseGridApplied) {
     const auto sample = request.interpolateBaseCycle && request.hasCycle && std::isfinite(request.cycle)
+        && anim.frameCount > 1
       ? sampleInterpolatedPose(binding->anims, sequence.animDesc,
-          static_cast<double>(request.cycle) * anim.frameCount, sequence.looping)
+          static_cast<double>(request.cycle) * (sequence.looping
+            ? static_cast<double>(anim.frameCount)
+            : static_cast<double>(anim.frameCount - 1)), sequence.looping)
       : sampleAnimDescCached(binding->anims, sequence.animDesc, sequence.looping, sampleTick, request.tickRate);
     if (sample.status != AnimationStatus::Ok) {
       return refuse(AnimationInputStatus::SampleFailed, sample.reason);
@@ -1256,13 +1261,23 @@ static bool sampleAnimationBasePose(const AnimationBinding* binding,
         }
       }
       if (!layerSampled) {
-        std::int32_t layerTick = request.tick;
-        std::string tickReason;
-        if (!cycleToSampleTick(layerAnim, request, layerHasCycle, layerCycle, layerTick, tickReason)) {
-          ++dropped;
-          continue;
+        if (request.interpolateBaseCycle && layerHasCycle && std::isfinite(layerCycle)
+            && layerAnim.frameCount > 1) {
+          const double phase = layerSequence.looping
+            ? layerCycle - std::floor(layerCycle) : std::clamp(layerCycle, 0.0f, 1.0f);
+          const double cursor = phase * (layerSequence.looping
+            ? static_cast<double>(layerAnim.frameCount)
+            : static_cast<double>(layerAnim.frameCount - 1));
+          layerSample = sampleInterpolatedPose(binding->anims, layerSequence.animDesc, cursor, layerSequence.looping);
+        } else {
+          std::int32_t layerTick = request.tick;
+          std::string tickReason;
+          if (!cycleToSampleTick(layerAnim, request, layerHasCycle, layerCycle, layerTick, tickReason)) {
+            ++dropped;
+            continue;
+          }
+          layerSample = sampleAnimDescCached(binding->anims, layerSequence.animDesc, layerSequence.looping, layerTick, request.tickRate);
         }
-        layerSample = sampleAnimDescCached(binding->anims, layerSequence.animDesc, layerSequence.looping, layerTick, request.tickRate);
         if (layerSample.status != AnimationStatus::Ok) { ++dropped; continue; }
         layerPose.position = layerSample.localPosition;
         layerPose.rotation = layerSample.localRotation;
@@ -1329,8 +1344,11 @@ static bool sampleAnimationBasePose(const AnimationBinding* binding,
       }
       if (!baseBlendOk) {
         const auto fallbackSample = request.interpolateBaseCycle && request.hasCycle && std::isfinite(request.cycle)
+            && anim.frameCount > 1
           ? sampleInterpolatedPose(binding->anims, sequence.animDesc,
-              static_cast<double>(request.cycle) * anim.frameCount, sequence.looping)
+              static_cast<double>(request.cycle) * (sequence.looping
+                ? static_cast<double>(anim.frameCount)
+                : static_cast<double>(anim.frameCount - 1)), sequence.looping)
           : sampleAnimDescCached(binding->anims, sequence.animDesc, sequence.looping, sampleTick, request.tickRate);
         pose.position = fallbackSample.localPosition;
         pose.rotation = fallbackSample.localRotation;
@@ -1454,22 +1472,25 @@ float applySequenceTransition(const AnimationBinding& binding,
         })));
   const bool actionCancelled = current.action.sequence >= 0 && current.action.weight > 0.2f
     && (request.action.sequence < 0 || request.action.weight <= 0.0f);
+  const bool actionSwitched = current.action.sequence >= 0 && request.action.sequence >= 0
+    && current.action.sequence != request.action.sequence && current.action.weight > 0.1f;
   if (transition.binding != nullptr
-      && (current.sequence != request.sequence || weaponChanged || layersChanged || actionCancelled)) {
+      && (current.sequence != request.sequence || weaponChanged || layersChanged
+        || actionCancelled || actionSwitched)) {
     const auto& from = binding.anims.sequences[static_cast<std::size_t>(transition.current.sequence)];
     const auto& to = binding.anims.sequences[static_cast<std::size_t>(request.sequence)];
     if ((to.flags & kStudioSnapFlag) != 0 && !weaponChanged) {
       transition.outgoing.clear();
     } else if (std::isfinite(from.fadeOutSeconds) && std::isfinite(to.fadeInSeconds)) {
-      float duration = (std::min)(from.fadeOutSeconds, to.fadeInSeconds);
+      float duration = (std::max)(from.fadeOutSeconds, to.fadeInSeconds);
       if (weaponChanged) {
         // ANIM-2: preserve lower-body gait across weapon switches even when MDL fadeIn is 0.
-        duration = std::clamp(duration > 0.0f ? duration : 0.14f, 0.08f, 0.22f);
-      } else if (actionCancelled && current.sequence == request.sequence && !layersChanged) {
-        duration = 0.12f;
-      } else if (duration <= 0.0f && (to.flags & kStudioSnapFlag) == 0) {
-        // ANIM-1: subtle crossfade for sequence switches (e.g. 1P ViewModel idle/fire/reload) with 0 MDL fadeIn.
-        duration = 0.07f;
+        duration = std::clamp(duration > 0.0f ? duration : 0.16f, 0.10f, 0.22f);
+      } else if ((actionCancelled || actionSwitched) && current.sequence == request.sequence && !layersChanged) {
+        duration = actionSwitched ? 0.10f : 0.12f;
+      } else if ((to.flags & kStudioSnapFlag) == 0) {
+        // ANIM-1: smooth crossfade for sequence transitions (stand/run/crouch/jump/land) even when one MDL fade is 0.
+        duration = std::clamp(duration > 0.0f ? duration : 0.14f, 0.10f, 0.22f);
       }
       if (duration > 0.0f) {
         if (transition.outgoing.size() >= 3u) {
@@ -1529,9 +1550,6 @@ AnimationSampleResult buildAnimationSkinMatrices(const AnimationBinding* binding
     if (transition != nullptr) *transition = {};
     return result;
   }
-  if (transition != nullptr) {
-    result.outgoingSequenceWeight = applySequenceTransition(*binding, request, *transition, demoSeconds, pose);
-  }
   const auto refuse = [&](AnimationInputStatus status, const std::string& reason) {
     refuseAnimationSample(result, status, reason);
     if (transition != nullptr) *transition = {};
@@ -1547,6 +1565,9 @@ AnimationSampleResult buildAnimationSkinMatrices(const AnimationBinding* binding
   if (!result.actionApplied && !actionReason.empty()) {
     result.actionReason = actionReason;
     result.blendReason = "action layer skipped: " + actionReason;
+  }
+  if (transition != nullptr) {
+    result.outgoingSequenceWeight = applySequenceTransition(*binding, request, *transition, demoSeconds, pose);
   }
 
   // T108: publish the blended local pose next to the matrices it produced. It is

@@ -3279,6 +3279,8 @@
                 request.cycle = chosenCycle;
                 request.transitionCycleRate = chosenCycleRate;
                 request.hasPlaybackRate = false;
+                request.interpolateBaseCycle = smoothStvAnimation;
+                request.interpolateGridCycle = smoothStvAnimation;
                 // T105-n17: submit the blend. The state layers above hand-pick a
                 // single clip, so their frames keep the single-sequence path and
                 // stay bit-identical to the pre-blend build; everything else goes
