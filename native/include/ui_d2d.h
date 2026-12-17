@@ -438,6 +438,9 @@ struct D2dPlayerRow {
   std::string name;
   std::int32_t userId = 0;
   bool inPvs = true;
+  bool uberKnown = false;
+  std::int32_t uberPercent = 0;
+  bool uberActive = false;
 };
 
 struct D2dWorkspaceInput {

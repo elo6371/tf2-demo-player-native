@@ -2373,10 +2373,16 @@ struct D2dShellRuntime::Impl {
         std::to_wstring(static_cast<unsigned>(std::lround(view.status.progress * 100.0f))) + L"%",
         percent, UiPalette::Muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
     }
+    const auto* stats = callbacks.matchStats ? callbacks.matchStats(callbacks.user) : nullptr;
+    const bool statsReady = stats != nullptr && stats->valid;
     {
+      const float fullIntegrityW = layout.statusPanel.w - 32.0f * scale;
+      const float integrityW = statsReady
+        ? (std::max)(0.0f, layout.matchStatsButton.x - (layout.statusPanel.x + 16.0f * scale) - 10.0f * scale)
+        : fullIntegrityW;
       UiRectF integrityRect{layout.statusPanel.x + 16.0f * scale,
         layout.progressBar.bottom() + 8.0f * scale,
-        layout.statusPanel.w - 32.0f * scale, 18.0f * scale};
+        integrityW, 18.0f * scale};
       text(FontSlot::Small, view.status.integrity, integrityRect,
         UiPalette::Muted, DWRITE_TEXT_ALIGNMENT_LEADING);
     }
@@ -2412,15 +2418,7 @@ struct D2dShellRuntime::Impl {
     }
 
     fill(layout.anomalyPanel, UiPalette::Panel);
-    const auto* stats = callbacks.matchStats ? callbacks.matchStats(callbacks.user) : nullptr;
-    const bool statsReady = stats != nullptr && stats->valid;
     if (statsReady) {
-      const UiRectF matchLine{layout.analyzeMatchButton.x, layout.progressBar.bottom() + 8.0f * scale,
-        layout.analyzeMatchButton.w, 18.0f * scale};
-      text(FontSlot::Small, uiText(UiTextId::RedPrefix) + std::to_wstring(stats->redWins) + L" : "
-        + std::to_wstring(stats->bluWins) + uiText(UiTextId::BluKillsPrefix) + std::to_wstring(stats->kills)
-        + L" · " + std::to_wstring(stats->players.size()) + uiText(UiTextId::PlayersSuffix),
-        matchLine, UiPalette::Text, DWRITE_TEXT_ALIGNMENT_TRAILING);
       fill(layout.matchStatsButton, matchStatsWindow ? UiPalette::Highlight : UiPalette::Line);
       text(FontSlot::Small, uiText(UiTextId::MatchStats), layout.matchStatsButton, UiPalette::Text,
         DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -2602,19 +2600,33 @@ struct D2dShellRuntime::Impl {
       stroke(classRect, UiPalette::Line, 1.0f, false);
       text(FontSlot::Small, classes[classIndex], classRect, UiPalette::Muted,
         DWRITE_TEXT_ALIGNMENT_CENTER);
-      const float badgeReserve = outOfPvs ? 132.0f * scale : 86.0f * scale;
+      const bool showUber = player.alive && player.cls == 5 && player.uberKnown;
+      const float badgeReserve = (outOfPvs ? 132.0f : 86.0f) * scale + (showUber ? 42.0f * scale : 0.0f);
       const float nameWidth = (std::max)(0.0f, row.w - badgeReserve);
       const UiRectF nameRect{row.x + 40.0f * scale, row.y, nameWidth, row.h - 2.0f * scale};
       text(FontSlot::Small, widenUtf8(player.name), nameRect,
         (player.alive && !outOfPvs) ? UiPalette::Text : UiPalette::Muted,
         DWRITE_TEXT_ALIGNMENT_LEADING);
       if (outOfPvs) {
-        const UiRectF badgeRect{row.x + row.w - 94.0f * scale, row.y, 48.0f * scale, row.h};
+        const UiRectF badgeRect{row.x + row.w - (showUber ? 136.0f : 94.0f) * scale, row.y, 48.0f * scale, row.h};
         const bool darkTheme = uiThemeIsDark(uiTheme());
         const float amber[4]{darkTheme ? 0.96f : 0.74f, darkTheme ? 0.62f : 0.40f,
           darkTheme ? 0.04f : 0.02f, darkTheme ? 0.92f : 0.96f};
         textRgb(FontSlot::Small, uiEnglish() ? L"[OOV]" : L"[\u89c6\u91ce\u5916]",
           badgeRect, amber, DWRITE_TEXT_ALIGNMENT_TRAILING);
+      }
+      if (showUber) {
+        const UiRectF uberRect{row.x + row.w - 86.0f * scale, row.y, 40.0f * scale, row.h};
+        const std::wstring uberText = std::to_wstring(std::clamp(player.uberPercent, 0, 100)) + L"%";
+        const bool fullUber = player.uberPercent >= 100 || player.uberActive;
+        const bool darkTheme = uiThemeIsDark(uiTheme());
+        const float uberColor[4] = {
+          fullUber ? 1.00f : (darkTheme ? 0.45f : 0.10f),
+          fullUber ? 0.84f : (darkTheme ? 0.86f : 0.52f),
+          fullUber ? 0.24f : (darkTheme ? 0.96f : 0.72f),
+          1.0f
+        };
+        textRgb(FontSlot::Small, uberText, uberRect, uberColor, DWRITE_TEXT_ALIGNMENT_TRAILING);
       }
       const UiRectF healthRect{row.x + row.w - 44.0f * scale, row.y,
         38.0f * scale, row.h};
@@ -2666,11 +2678,18 @@ struct D2dShellRuntime::Impl {
     }
     std::size_t medicRows = 0;
     for (const auto& p : stats.players) {
-      if (p.healing > 0 || p.ubers > 0 || p.drops > 0) ++medicRows;
+      if (p.healing > 0 || p.ubers > 0 || p.drops > 0) {
+        medicRows += 6 + (p.healTargets.empty() ? 0 : 1 + (std::min<std::size_t>)(p.healTargets.size(), 8u));
+      }
+    }
+    std::size_t killerRows = 0;
+    for (const auto& p : stats.players) {
+      if (p.kills > 0) ++killerRows;
     }
     const std::size_t count = stats.players.size() + extra + 6
-      + (medicRows > 0 ? medicRows + 2 : 0)
-      + (stats.rounds.empty() ? 0 : stats.rounds.size() + 2);
+      + (stats.rounds.empty() ? 0 : stats.rounds.size() + 2)
+      + (medicRows > 0 ? medicRows + 1 : 0)
+      + (killerRows > 0 ? killerRows + 2 : 0);
     return count > visible ? count - visible : 0;
   }
 
@@ -2905,50 +2924,129 @@ struct D2dShellRuntime::Impl {
         total.drops += player.drops;
       }
     }
+    // Section 2: Team Summary (logs.tf template: Team | Kills | Damage | Charges | Drops | Caps | Midfights)
     heading(uiText(UiTextId::TeamSummary));
-    constexpr std::array<float, 9> teamWidths{0.12f, 0.10f, 0.10f, 0.10f, 0.14f, 0.14f, 0.14f, 0.08f, 0.08f};
-    row(std::array<std::wstring, 9>{uiText(UiTextId::PanelColTeam), uiText(UiTextId::OverlayKillLabel), uiText(UiTextId::Assists), uiText(UiTextId::Deaths), uiText(UiTextId::Damage), uiText(UiTextId::DamageTaken), uiText(UiTextId::Healing), L"Ubers", L"Drops"},
-      teamWidths, true, UiPalette::StatsPaper, teamWidths.size());
-    for (const int team : {3, 2}) {
+    constexpr std::array<float, 7> teamWidths{0.14f, 0.13f, 0.17f, 0.14f, 0.14f, 0.14f, 0.14f};
+    row(std::array<std::wstring, 7>{
+      uiText(UiTextId::PanelColTeam), uiText(UiTextId::OverlayKillLabel),
+      uiText(UiTextId::Damage), uiEnglish() ? L"Charges" : L"Uber",
+      uiEnglish() ? L"Drops" : L"掉Uber", uiEnglish() ? L"Caps" : L"占点",
+      uiEnglish() ? L"Midfights" : L"中点胜场"},
+      teamWidths, true, UiPalette::StatsPaper, 1);
+    for (const int team : {2, 3}) {
       const auto& total = totals[team - 2];
-      row(std::array<std::wstring, 9>{teamName(team), std::to_wstring(total.kills),
-        std::to_wstring(total.assists), std::to_wstring(total.deaths),
-        number(stats.damageRecorded, total.damage), number(stats.damageRecorded, total.damageTaken),
-        number(stats.healingRecorded, total.healing),
-        number(stats.ubersRecorded, total.ubers), number(stats.ubersRecorded, total.drops)},
-        teamWidths, false, teamColor(team), teamWidths.size());
+      const std::uint64_t teamCaps = team == 2 ? stats.redCaps : stats.bluCaps;
+      const std::uint64_t teamMids = team == 2 ? stats.redMidfights : stats.bluMidfights;
+      row(std::array<std::wstring, 7>{teamName(team), std::to_wstring(total.kills),
+        number(stats.damageRecorded, total.damage),
+        number(stats.ubersRecorded, total.ubers), number(stats.ubersRecorded, total.drops),
+        number(stats.capturesRecorded, teamCaps),
+        stats.rounds.empty() ? L"—" : std::to_wstring(teamMids)},
+        teamWidths, false, teamColor(team), 1);
     }
+    // Section 3: Per-Round Breakdown (logs.tf template: Round | Length | Score | BLU K | RED K | BLU UC | RED UC | BLU DA | RED DA | Midfight)
+    if (!stats.rounds.empty()) {
+      heading(uiText(UiTextId::Rounds));
+      constexpr std::array<float, 10> roundWidths{0.07f, 0.10f, 0.10f, 0.08f, 0.08f, 0.08f, 0.08f, 0.14f, 0.14f, 0.13f};
+      row(std::array<std::wstring, 10>{
+        uiEnglish() ? L"Round" : L"回合", uiEnglish() ? L"Length" : L"时长",
+        uiEnglish() ? L"Score" : L"比分", L"BLU K", L"RED K",
+        L"BLU UC", L"RED UC", L"BLU DA", L"RED DA",
+        uiEnglish() ? L"Midfight" : L"中点"},
+        roundWidths, true, UiPalette::StatsPaper, 0);
+      for (std::size_t index = 0; index < stats.rounds.size(); ++index) {
+        const auto& round = stats.rounds[index];
+        row(std::array<std::wstring, 10>{
+          std::to_wstring(index + 1),
+          round.durationTicks >= 0 && secondsPerTick > 0.0
+            ? formatDuration(static_cast<float>(round.durationTicks * secondsPerTick)) : L"—",
+          std::to_wstring(round.bluWins) + L" - " + std::to_wstring(round.redWins),
+          std::to_wstring(round.bluKills), std::to_wstring(round.redKills),
+          std::to_wstring(round.bluUbers), std::to_wstring(round.redUbers),
+          number(stats.damageRecorded, round.bluDamage),
+          number(stats.damageRecorded, round.redDamage),
+          round.midfightWinner == 2 ? L"RED" : (round.midfightWinner == 3 ? L"BLU" : L"—")},
+          roundWidths, false, teamColor(round.winner), 1);
+      }
+    }
+    // Section 4: Per-Medic Detailed Cards + Heal Target Spread (logs.tf template)
     std::vector<const DemoMatchPlayerStats*> medics;
     for (const auto& p : stats.players) {
       if (p.healing > 0 || p.ubers > 0 || p.drops > 0) medics.push_back(&p);
     }
     if (!medics.empty()) {
-      heading(uiEnglish() ? L"Medic Stats (logs.tf)" : L"医生治疗统计 (logs.tf)");
-      constexpr std::array<float, 7> medWidths{0.08f, 0.24f, 0.16f, 0.16f, 0.12f, 0.12f, 0.12f};
-      row(std::array<std::wstring, 7>{uiText(UiTextId::PanelColTeam), uiText(UiTextId::PanelColPlayer),
-        uiText(UiTextId::Healing), L"Heal/M", L"Ubers", L"Drops", uiText(UiTextId::Deaths)},
-        medWidths, true, UiPalette::StatsPaper, 1);
+      heading(uiEnglish() ? L"Medic Stats & Heal Spread (logs.tf)" : L"医生详细统计与治疗分配 (logs.tf)");
+      constexpr std::array<float, 4> medKvWidths{0.32f, 0.24f, 0.24f, 0.20f};
+      constexpr std::array<float, 4> htWidths{0.44f, 0.18f, 0.22f, 0.16f};
       for (const auto* med : medics) {
         const std::wstring healPerMin = (stats.healingRecorded && matchMinutes > 0.0)
-          ? std::to_wstring(std::llround(med->healing / matchMinutes)) : L"—";
-        row(std::array<std::wstring, 7>{teamName(med->team), widenUtf8(med->name),
-          number(stats.healingRecorded, med->healing), healPerMin,
-          number(stats.ubersRecorded, med->ubers), number(stats.ubersRecorded, med->drops),
-          std::to_wstring(med->deaths)}, medWidths, false, teamColor(med->team), 1);
+          ? std::to_wstring(std::llround(med->healing / matchMinutes)) + L"/m" : L"—";
+        const std::wstring buildText = med->avgUberBuildSec > 0.5
+          ? std::to_wstring(std::llround(med->avgUberBuildSec)) + L"s" : L"—";
+        row(std::array<std::wstring, 4>{
+          teamName(med->team), widenUtf8(med->name),
+          (uiEnglish() ? L"Healing: " : L"治疗: ") + number(stats.healingRecorded, med->healing) + L" (" + healPerMin + L")",
+          L"UC " + number(stats.ubersRecorded, med->ubers) + L" / D " + number(stats.ubersRecorded, med->drops)},
+          medKvWidths, false, teamColor(med->team), 1);
+        row(std::array<std::wstring, 4>{
+          uiEnglish() ? L"  Avg Build Time" : L"  平均攒Uber", buildText,
+          uiEnglish() ? L"Deaths After Charge" : L"  交Uber后阵亡", std::to_wstring(med->deathsAfterCharge)},
+          medKvWidths, true, UiPalette::StatsPaper, 0);
+        if (!med->healTargets.empty()) {
+          row(std::array<std::wstring, 4>{
+            uiEnglish() ? L"  Heal Target" : L"  治疗对象",
+            uiEnglish() ? L"Class" : L"兵种",
+            uiEnglish() ? L"Heals" : L"治疗量", L"%"},
+            htWidths, true, UiPalette::StatsPaper, 0);
+          std::uint64_t totalTargetHeals = 0;
+          for (const auto& ht : med->healTargets) totalTargetHeals += ht.healing;
+          const std::size_t maxHt = (std::min<std::size_t>)(med->healTargets.size(), 8u);
+          for (std::size_t hi = 0; hi < maxHt; ++hi) {
+            const auto& ht = med->healTargets[hi];
+            const std::wstring clsName = (ht.targetClass >= 1 && ht.targetClass <= 9)
+              ? std::wstring(kPlayerClassNames[ht.targetClass]) : L"—";
+            const std::wstring pct = totalTargetHeals > 0
+              ? std::to_wstring(std::llround(100.0 * static_cast<double>(ht.healing) / static_cast<double>(totalTargetHeals))) + L"%"
+              : L"—";
+            row(std::array<std::wstring, 4>{
+              L"  " + widenUtf8(ht.targetName), clsName,
+              std::to_wstring(ht.healing), pct},
+              htWidths, false, UiPalette::StatsPaper, 0);
+          }
+        }
       }
     }
-    if (!stats.rounds.empty()) {
-      heading(uiText(UiTextId::Rounds));
-      constexpr std::array<float, 4> roundWidths{0.22f, 0.30f, 0.24f, 0.24f};
-      row(std::array<std::wstring, 4>{uiText(UiTextId::Winner), uiText(UiTextId::Rounds), uiText(UiTextId::Duration), L"BLU : RED"},
-        roundWidths, true, UiPalette::StatsPaper, roundWidths.size());
-      for (std::size_t index = 0; index < stats.rounds.size(); ++index) {
-        const auto& round = stats.rounds[index];
-        row(std::array<std::wstring, 4>{teamName(round.winner), std::to_wstring(index + 1),
-          round.durationTicks >= 0 && secondsPerTick > 0.0
-            ? formatDuration(static_cast<float>(round.durationTicks * secondsPerTick)) : L"—",
-          std::to_wstring(round.bluWins) + L" : " + std::to_wstring(round.redWins)},
-          roundWidths, false, teamColor(round.winner), roundWidths.size());
+    // Section 5: Class Kills Matrix (logs.tf template: Team | Player | 9 Classes | K)
+    std::vector<const DemoMatchPlayerStats*> killers;
+    for (const auto& p : stats.players) {
+      if (p.kills > 0) killers.push_back(&p);
+    }
+    if (!killers.empty()) {
+      std::sort(killers.begin(), killers.end(), [](const DemoMatchPlayerStats* a, const DemoMatchPlayerStats* b) {
+        return a->kills != b->kills ? a->kills > b->kills : a->damage > b->damage;
+      });
+      heading(uiEnglish() ? L"Class Kills Matrix (logs.tf)" : L"兵种击杀矩阵 (logs.tf)");
+      constexpr std::array<float, 12> ckWidths{0.07f, 0.21f, 0.07f, 0.07f, 0.07f, 0.07f, 0.07f, 0.07f, 0.07f, 0.07f, 0.07f, 0.09f};
+      row(std::array<std::wstring, 12>{
+        uiText(UiTextId::PanelColTeam), uiText(UiTextId::PanelColPlayer),
+        L"SCT", L"SOL", L"PYR", L"DEM", L"HVY", L"ENG", L"MED", L"SNP", L"SPY", L"K"},
+        ckWidths, true, UiPalette::StatsPaper, 0);
+      // TF2 class IDs: 1=Scout, 3=Soldier, 7=Pyro, 4=Demo, 6=Heavy, 9=Engi, 5=Medic, 2=Sniper, 8=Spy
+      constexpr std::array<std::size_t, 9> kLogsTfClassOrder{1, 3, 7, 4, 6, 9, 5, 2, 8};
+      for (const auto* kp : killers) {
+        row(std::array<std::wstring, 12>{
+          teamName(kp->team), widenUtf8(kp->name),
+          std::to_wstring(kp->killsByClass[kLogsTfClassOrder[0]]),
+          std::to_wstring(kp->killsByClass[kLogsTfClassOrder[1]]),
+          std::to_wstring(kp->killsByClass[kLogsTfClassOrder[2]]),
+          std::to_wstring(kp->killsByClass[kLogsTfClassOrder[3]]),
+          std::to_wstring(kp->killsByClass[kLogsTfClassOrder[4]]),
+          std::to_wstring(kp->killsByClass[kLogsTfClassOrder[5]]),
+          std::to_wstring(kp->killsByClass[kLogsTfClassOrder[6]]),
+          std::to_wstring(kp->killsByClass[kLogsTfClassOrder[7]]),
+          std::to_wstring(kp->killsByClass[kLogsTfClassOrder[8]]),
+          std::to_wstring(kp->kills)},
+          ckWidths, false, teamColor(kp->team), 1);
       }
     }
     if (hovered) {

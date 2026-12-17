@@ -109,11 +109,8 @@ public:
   void updatePitch(std::uint8_t pitch);
   void setDeviceId(UINT deviceId) { deviceId_ = deviceId; }
   void stop();
-  bool playing() const { return playback_ != nullptr; }
-  bool finished() const {
-    return playback_ != nullptr
-      && (playback_->buffers[playback_->bufferCount - 1].header.dwFlags & WHDR_DONE) != 0;
-  }
+  bool playing() const;
+  bool finished() const;
   const std::string& lastError() const { return lastError_; }
   // True while the device has not let go of this voice's buffer. play() refuses
   // instead of retrying, activeVoiceCount() does not count the voice, and stop()
@@ -151,6 +148,7 @@ private:
 
   UINT deviceId_ = WAVE_MAPPER;
   PlaybackState* playback_ = nullptr;
+  std::uint64_t mixerVoiceId_ = 0;
   // Buffer is retained because the driver refused to release it. Bounded: one
   // per voice, at most kVoiceCount per scheduler.
   bool stuck_ = false;

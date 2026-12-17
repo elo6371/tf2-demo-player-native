@@ -207,6 +207,19 @@ void AuditContextGuard::build(const DemoMotionCensus& census, const DemoNetworkS
   }
 
   if (summary == nullptr) return;
+  const auto eventTickToServerTick = [&](std::int32_t entryTick) -> std::int32_t {
+    if (summary->firstDataEntryTick >= 0 && entryTick >= summary->firstDataEntryTick) {
+      const std::size_t idx = static_cast<std::size_t>(entryTick - summary->firstDataEntryTick);
+      if (idx < summary->packetServerTicks.size() && idx < summary->packetServerTickKnown.size()
+          && summary->packetServerTickKnown[idx] != 0) {
+        return summary->packetServerTicks[idx];
+      }
+    }
+    if (summary->firstDataNetTick >= 0 && summary->firstDataEntryTick >= 0) {
+      return entryTick + (summary->firstDataNetTick - summary->firstDataEntryTick);
+    }
+    return entryTick;
+  };
 
   std::unordered_map<int, std::int32_t> userIdToEntity;
   for (const auto& ui : summary->userInfos) {
@@ -226,35 +239,40 @@ void AuditContextGuard::build(const DemoMotionCensus& census, const DemoNetworkS
   };
 
   for (const DemoGameEvent& ev : summary->gameEvents) {
-    if (ev.name == "teamplay_round_start" || ev.name == "teamplay_restart_round" || ev.name == "teamplay_round_win" || ev.name == "teamplay_round_stalemate") {
-      globalRoundSwitches_.push_back({ev.tick - w, ev.tick + w, AuditWhitelistReason::RoundSwitch});
-    } else if (ev.name == "player_spawn") {
-      const std::int32_t ent = resolveEntity(parseEventInt(ev, "userid"), ev.tick);
+    const std::int32_t evTick = eventTickToServerTick(ev.tick);
+    if (ev.name == "teamplay_round_start" || ev.name == "teamplay_round_active"
+        || ev.name == "teamplay_restart_round" || ev.name == "teamplay_round_win"
+        || ev.name == "teamplay_round_stalemate" || ev.name == "teamplay_stalemate"
+        || ev.name == "teamplay_point_captured") {
+      const std::int32_t rw = (std::max<std::int32_t>)(w, 45);
+      globalRoundSwitches_.push_back({evTick - rw, evTick + rw, AuditWhitelistReason::RoundSwitch});
+    } else if (ev.name == "player_spawn" || ev.name == "player_team") {
+      const std::int32_t ent = resolveEntity(parseEventInt(ev, "userid"), evTick);
       if (ent > 0) {
-        addRange(moveRangesByEntity_, ent, ev.tick, AuditWhitelistReason::Respawn);
-        addRange(viewRangesByEntity_, ent, ev.tick, AuditWhitelistReason::Respawn);
+        addRange(moveRangesByEntity_, ent, evTick, AuditWhitelistReason::Respawn);
+        addRange(viewRangesByEntity_, ent, evTick, AuditWhitelistReason::Respawn);
       }
     } else if (ev.name == "player_death") {
-      const std::int32_t ent = resolveEntity(parseEventInt(ev, "userid"), ev.tick);
+      const std::int32_t ent = resolveEntity(parseEventInt(ev, "userid"), evTick);
       if (ent > 0) {
-        addRange(viewRangesByEntity_, ent, ev.tick, AuditWhitelistReason::SpectatorOrDeathCam);
+        addRange(viewRangesByEntity_, ent, evTick, AuditWhitelistReason::SpectatorOrDeathCam);
       }
     } else if (ev.name == "player_teleported") {
-      const std::int32_t ent = resolveEntity(parseEventInt(ev, "userid"), ev.tick);
+      const std::int32_t ent = resolveEntity(parseEventInt(ev, "userid"), evTick);
       if (ent > 0) {
-        addRange(moveRangesByEntity_, ent, ev.tick, AuditWhitelistReason::Teleporter);
-        addRange(viewRangesByEntity_, ent, ev.tick, AuditWhitelistReason::Teleporter);
+        addRange(moveRangesByEntity_, ent, evTick, AuditWhitelistReason::Teleporter);
+        addRange(viewRangesByEntity_, ent, evTick, AuditWhitelistReason::Teleporter);
       }
     } else if (ev.name == "player_changeclass" || ev.name == "post_inventory_application") {
-      const std::int32_t ent = resolveEntity(parseEventInt(ev, "userid"), ev.tick);
+      const std::int32_t ent = resolveEntity(parseEventInt(ev, "userid"), evTick);
       if (ent > 0) {
-        addRange(moveRangesByEntity_, ent, ev.tick, AuditWhitelistReason::ClassOrLoadout);
+        addRange(moveRangesByEntity_, ent, evTick, AuditWhitelistReason::ClassOrLoadout);
       }
     } else if (ev.name == "player_hurt") {
-      const std::int32_t victim = resolveEntity(parseEventInt(ev, "userid"), ev.tick);
+      const std::int32_t victim = resolveEntity(parseEventInt(ev, "userid"), evTick);
       const std::string weapon = parseEventStr(ev, "weapon");
       if (victim > 0 && isBlastWeaponName(weapon)) {
-        addRange(blastHurtByEntity_, victim, ev.tick, AuditWhitelistReason::BlastJump);
+        addRange(blastHurtByEntity_, victim, evTick, AuditWhitelistReason::BlastJump);
       }
     }
   }
@@ -459,6 +477,27 @@ MotionDetectReport detectMotionAnomalies(const std::vector<DemoTickAuditPacketRo
     }
     const DemoMotionTickSample* prevS = nullptr;
     const DemoMotionTickSample* curS = findSampleAt(rate.entity, rate.tick, prevS);
+    if (curS == nullptr && summary != nullptr) {
+      const AuditWhitelistReason wl = guard.checkMoveWhitelist(
+          rate.entity, rate.tick, 1, 0.0, 0.0, 0.0, static_cast<double>(rate.perTick),
+          0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0u, 0u);
+      if (wl != AuditWhitelistReason::None) {
+        if (wl == AuditWhitelistReason::RoundSwitch) ++report.whitelistedRoundSwitches;
+        else ++report.whitelistedRespawns;
+        continue;
+      }
+      if (!census.playerSamples.empty()) {
+        // Without a live player sample at this tick we cannot verify the entity was
+        // an alive, non-spectating player; skip ungrounded jump candidates.
+        ++report.whitelistedPvsOrGaps;
+        continue;
+      }
+    }
+    if (curS != nullptr && (curS->observerMode != 0 || curS->team == 1 || curS->life != 0
+        || (prevS != nullptr && (prevS->observerMode != 0 || prevS->team == 1 || prevS->life != 0)))) {
+      ++report.whitelistedRespawns;
+      continue;
+    }
     if (curS != nullptr) {
       const std::int32_t dt = prevS != nullptr ? (curS->tick - prevS->tick) : 1;
       const double px = curS->x;
@@ -599,7 +638,19 @@ MotionDetectReport detectMotionAnomalies(const std::vector<DemoTickAuditPacketRo
         const std::int32_t victim = resolveEnt(parseEventInt(ev, "userid"));
         if (attacker > 0 && victim > 0 && attacker != victim) {
           HitOrKillEvent hk;
-          hk.tick = ev.tick;
+          std::int32_t evTick = ev.tick;
+          if (summary->firstDataEntryTick >= 0 && ev.tick >= summary->firstDataEntryTick) {
+            const std::size_t idx = static_cast<std::size_t>(ev.tick - summary->firstDataEntryTick);
+            if (idx < summary->packetServerTicks.size() && idx < summary->packetServerTickKnown.size()
+                && summary->packetServerTickKnown[idx] != 0) {
+              evTick = summary->packetServerTicks[idx];
+            } else if (summary->firstDataNetTick >= 0) {
+              evTick = ev.tick + (summary->firstDataNetTick - summary->firstDataEntryTick);
+            }
+          } else if (summary->firstDataNetTick >= 0 && summary->firstDataEntryTick >= 0) {
+            evTick = ev.tick + (summary->firstDataNetTick - summary->firstDataEntryTick);
+          }
+          hk.tick = evTick;
           hk.attackerEntity = attacker;
           hk.victimEntity = victim;
           hk.isKill = (ev.name == "player_death");

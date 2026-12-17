@@ -3,7 +3,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstring>
 #include <limits>
+#include <mutex>
+#include <thread>
 #include <utility>
 
 namespace tf2::native {
@@ -55,6 +58,236 @@ void writeS16(std::uint8_t* bytes, std::int32_t sample) {
   bytes[0] = static_cast<std::uint8_t>(bounded & 0xff);
   bytes[1] = static_cast<std::uint8_t>((bounded >> 8) & 0xff);
 }
+
+// Persistent single-handle WinMM software mixer for production playback.
+// Eliminates per-sound waveOutOpen/waveOutClose stalls on the render thread
+// and avoids shared WASAPI session volume interference across voices.
+class RealTimeAudioMixer final {
+public:
+  static constexpr std::uint32_t kMixRate = 44100;
+  static constexpr std::size_t kMixFrames = 882; // 20ms per buffer
+  static constexpr std::size_t kRingBuffers = 4;
+  static constexpr std::size_t kMaxVoices = 24;
+
+  static RealTimeAudioMixer& instance() {
+    static RealTimeAudioMixer mixer;
+    return mixer;
+  }
+
+  ~RealTimeAudioMixer() { shutdown(); }
+
+  bool ensureStarted(UINT deviceId, std::string& errOut) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (running_ && (deviceId_ == deviceId || deviceId == WAVE_MAPPER)) return true;
+    WAVEFORMATEX fmt{};
+    fmt.wFormatTag = WAVE_FORMAT_PCM;
+    fmt.nChannels = 2;
+    fmt.nSamplesPerSec = kMixRate;
+    fmt.wBitsPerSample = 16;
+    fmt.nBlockAlign = 4;
+    fmt.nAvgBytesPerSec = kMixRate * 4;
+    ++g_waveOutOpenCallCount;
+    g_deviceOpenAttempts.fetch_add(1, std::memory_order_relaxed);
+    MMRESULT res = waveOutOpen(&hwo_, deviceId, &fmt, 0, 0, CALLBACK_NULL);
+    if (res != MMSYSERR_NOERROR && deviceId != WAVE_MAPPER && g_deviceRecover.load(std::memory_order_relaxed)) {
+      ++g_waveOutOpenCallCount;
+      g_deviceOpenAttempts.fetch_add(1, std::memory_order_relaxed);
+      res = waveOutOpen(&hwo_, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL);
+      deviceId = WAVE_MAPPER;
+    }
+    if (res != MMSYSERR_NOERROR) {
+      errOut = mmError(res, "waveOutOpen");
+      hwo_ = nullptr;
+      return false;
+    }
+    g_deviceOpenedCount.fetch_add(1, std::memory_order_relaxed);
+    deviceId_ = deviceId;
+    for (std::size_t i = 0; i < kRingBuffers; ++i) {
+      ringPcm_[i].assign(kMixFrames * 2, 0);
+      std::memset(&headers_[i], 0, sizeof(WAVEHDR));
+      headers_[i].lpData = reinterpret_cast<LPSTR>(ringPcm_[i].data());
+      headers_[i].dwBufferLength = static_cast<DWORD>(ringPcm_[i].size() * sizeof(std::int16_t));
+      waveOutPrepareHeader(hwo_, &headers_[i], sizeof(WAVEHDR));
+      headers_[i].dwFlags |= WHDR_DONE;
+    }
+    stopRequested_.store(false, std::memory_order_release);
+    running_ = true;
+    worker_ = std::thread([this]() { mixLoop(); });
+    return true;
+  }
+
+  std::uint64_t playVoice(UINT deviceId, const WavPcmData& wav, float volume, float pan,
+      std::uint8_t pitch, std::string& errOut) {
+    if (!ensureStarted(deviceId, errOut)) return 0;
+    const std::size_t bytesPerSample = wav.bitsPerSample / 8u;
+    const std::size_t frameBytes = static_cast<std::size_t>(wav.channels) * bytesPerSample;
+    if (frameBytes == 0 || wav.pcm.size() < frameBytes) return 0;
+    const std::size_t frameCount = wav.pcm.size() / frameBytes;
+    std::vector<float> stereo;
+    stereo.resize(frameCount * 2);
+    const std::uint8_t* src = wav.pcm.data();
+    for (std::size_t i = 0; i < frameCount; ++i) {
+      float l = 0.0f, r = 0.0f;
+      if (wav.bitsPerSample == 16) {
+        l = static_cast<float>(readS16(src + i * frameBytes)) / 32768.0f;
+        r = wav.channels == 2 ? static_cast<float>(readS16(src + i * frameBytes + 2)) / 32768.0f : l;
+      } else {
+        l = (static_cast<float>(src[i * frameBytes]) - 128.0f) / 128.0f;
+        r = wav.channels == 2 ? (static_cast<float>(src[i * frameBytes + 1]) - 128.0f) / 128.0f : l;
+      }
+      stereo[i * 2] = l;
+      stereo[i * 2 + 1] = r;
+    }
+    const float clampedVol = std::clamp(volume, 0.0f, 1.0f);
+    const float clampedPan = std::clamp(pan, -1.0f, 1.0f);
+    const float pitchScale = (pitch > 0 ? static_cast<float>(pitch) : 100.0f) / 100.0f;
+    const double step = (static_cast<double>(wav.sampleRate) / static_cast<double>(kMixRate)) * pitchScale;
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    Voice* slot = nullptr;
+    for (auto& v : voices_) {
+      if (!v.active) { slot = &v; break; }
+    }
+    if (!slot) {
+      slot = &voices_[0];
+      for (auto& v : voices_) {
+        if (v.id < slot->id) slot = &v;
+      }
+    }
+    slot->id = ++nextId_;
+    slot->samples = std::move(stereo);
+    slot->frameCount = frameCount;
+    slot->pos = 0.0;
+    slot->baseRate = static_cast<double>(wav.sampleRate) / static_cast<double>(kMixRate);
+    slot->step = step > 0.01 ? step : 1.0;
+    slot->gainL = clampedVol * (clampedPan > 0.0f ? (1.0f - clampedPan) : 1.0f);
+    slot->gainR = clampedVol * (clampedPan < 0.0f ? (1.0f + clampedPan) : 1.0f);
+    slot->active = true;
+    return slot->id;
+  }
+
+  void updateGain(std::uint64_t id, float gain, float pan) {
+    if (id == 0) return;
+    const float clampedVol = std::clamp(gain, 0.0f, 1.0f);
+    const float clampedPan = std::clamp(pan, -1.0f, 1.0f);
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& v : voices_) {
+      if (v.active && v.id == id) {
+        v.gainL = clampedVol * (clampedPan > 0.0f ? (1.0f - clampedPan) : 1.0f);
+        v.gainR = clampedVol * (clampedPan < 0.0f ? (1.0f + clampedPan) : 1.0f);
+        return;
+      }
+    }
+  }
+
+  void updatePitch(std::uint64_t id, std::uint8_t pitch) {
+    if (id == 0 || pitch == 0) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& v : voices_) {
+      if (v.active && v.id == id) {
+        v.step = v.baseRate * (static_cast<double>(pitch) / 100.0);
+        return;
+      }
+    }
+  }
+
+  void stopVoice(std::uint64_t id) {
+    if (id == 0) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& v : voices_) {
+      if (v.active && v.id == id) {
+        v.active = false;
+        v.samples.clear();
+        return;
+      }
+    }
+  }
+
+  bool isActive(std::uint64_t id) const {
+    if (id == 0) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& v : voices_) {
+      if (v.active && v.id == id) return true;
+    }
+    return false;
+  }
+
+private:
+  struct Voice {
+    std::uint64_t id = 0;
+    std::vector<float> samples;
+    std::size_t frameCount = 0;
+    double pos = 0.0;
+    double baseRate = 1.0;
+    double step = 1.0;
+    float gainL = 1.0f;
+    float gainR = 1.0f;
+    bool active = false;
+  };
+
+  void shutdown() {
+    stopRequested_.store(true, std::memory_order_release);
+    if (worker_.joinable()) worker_.join();
+    if (hwo_) {
+      waveOutReset(hwo_);
+      for (std::size_t i = 0; i < kRingBuffers; ++i) {
+        waveOutUnprepareHeader(hwo_, &headers_[i], sizeof(WAVEHDR));
+      }
+      waveOutClose(hwo_);
+      g_deviceClosedCount.fetch_add(1, std::memory_order_relaxed);
+      hwo_ = nullptr;
+    }
+    running_ = false;
+  }
+
+  void mixLoop() {
+    std::array<float, kMixFrames * 2> mixBuf{};
+    while (!stopRequested_.load(std::memory_order_acquire)) {
+      bool wroteAny = false;
+      for (std::size_t b = 0; b < kRingBuffers; ++b) {
+        if ((headers_[b].dwFlags & WHDR_DONE) == 0) continue;
+        mixBuf.fill(0.0f);
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          for (auto& v : voices_) {
+            if (!v.active || v.frameCount == 0) continue;
+            for (std::size_t f = 0; f < kMixFrames; ++f) {
+              const std::size_t idx = static_cast<std::size_t>(v.pos);
+              if (idx >= v.frameCount) { v.active = false; v.samples.clear(); break; }
+              const std::size_t idx2 = idx + 1 < v.frameCount ? idx + 1 : idx;
+              const float frac = static_cast<float>(v.pos - static_cast<double>(idx));
+              const float sl = v.samples[idx * 2] * (1.0f - frac) + v.samples[idx2 * 2] * frac;
+              const float sr = v.samples[idx * 2 + 1] * (1.0f - frac) + v.samples[idx2 * 2 + 1] * frac;
+              mixBuf[f * 2] += sl * v.gainL;
+              mixBuf[f * 2 + 1] += sr * v.gainR;
+              v.pos += v.step;
+            }
+          }
+        }
+        auto& out = ringPcm_[b];
+        for (std::size_t i = 0; i < kMixFrames * 2; ++i) {
+          const float clamped = std::clamp(mixBuf[i], -1.0f, 1.0f);
+          out[i] = static_cast<std::int16_t>(clamped * 32767.0f);
+        }
+        headers_[b].dwFlags &= ~WHDR_DONE;
+        waveOutWrite(hwo_, &headers_[b], sizeof(WAVEHDR));
+        wroteAny = true;
+      }
+      if (!wroteAny) Sleep(5);
+    }
+  }
+
+  mutable std::mutex mutex_;
+  HWAVEOUT hwo_ = nullptr;
+  UINT deviceId_ = WAVE_MAPPER;
+  bool running_ = false;
+  std::atomic<bool> stopRequested_{false};
+  std::thread worker_;
+  std::array<std::vector<std::int16_t>, kRingBuffers> ringPcm_;
+  std::array<WAVEHDR, kRingBuffers> headers_{};
+  std::array<Voice, kMaxVoices> voices_{};
+  std::uint64_t nextId_ = 0;
+};
 
 } // namespace
 
@@ -206,6 +439,15 @@ bool AudioPlayer::play(const WavPcmData& wav, float volume, float pan, std::uint
     lastError_ = "WAV format is unsupported by the native output path";
     return false;
   }
+  if (g_installedBackend == nullptr && (deviceId_ == WAVE_MAPPER || deviceId_ < waveOutGetNumDevs())) {
+    std::string err;
+    const std::uint64_t id = RealTimeAudioMixer::instance().playVoice(deviceId_, wav, volume, pan, pitch, err);
+    if (id != 0) {
+      mixerVoiceId_ = id;
+      return true;
+    }
+    if (!err.empty()) { lastError_ = err; return false; }
+  }
 
   std::vector<std::uint8_t> mixedPcm = wav.pcm;
   std::uint16_t outputChannels = wav.channels;
@@ -307,6 +549,10 @@ bool AudioPlayer::play(const WavPcmData& wav, float volume, float pan, std::uint
 }
 
 void AudioPlayer::updateGain(float gain, float pan) {
+  if (mixerVoiceId_ != 0) {
+    RealTimeAudioMixer::instance().updateGain(mixerVoiceId_, gain, pan);
+    return;
+  }
   const auto setVolume = winMmBackend().setVolume;
   if (playback_ && playback_->adjustableGain && !stuck_ && !finished() && setVolume) {
     setVolume(playback_->output, winMmStereoGain(gain, pan));
@@ -314,6 +560,10 @@ void AudioPlayer::updateGain(float gain, float pan) {
 }
 
 void AudioPlayer::updatePitch(std::uint8_t pitch) {
+  if (mixerVoiceId_ != 0) {
+    RealTimeAudioMixer::instance().updatePitch(mixerVoiceId_, pitch);
+    return;
+  }
   const auto setRate = winMmBackend().setPlaybackRate;
   if (pitch != 0 && playback_ && !stuck_ && !finished() && setRate) {
     const auto base = static_cast<DWORD>(playback_->initialPitch);
@@ -341,6 +591,10 @@ void AudioPlayer::noteCleanupFailure(MMRESULT result, const char* operation) {
 }
 
 void AudioPlayer::stop() {
+  if (mixerVoiceId_ != 0) {
+    RealTimeAudioMixer::instance().stopVoice(mixerVoiceId_);
+    mixerVoiceId_ = 0;
+  }
   if (playback_ == nullptr) {
     stuck_ = false;
     return;
@@ -402,6 +656,17 @@ void AudioPlayer::stop() {
   // buffer per voice, i.e. at most kVoiceCount per scheduler; it does not grow
   // with the number of calls, which is what separates this from a leak.
   stuck_ = true;
+}
+
+bool AudioPlayer::playing() const {
+  if (mixerVoiceId_ != 0) return RealTimeAudioMixer::instance().isActive(mixerVoiceId_);
+  return playback_ != nullptr;
+}
+
+bool AudioPlayer::finished() const {
+  if (mixerVoiceId_ != 0) return !RealTimeAudioMixer::instance().isActive(mixerVoiceId_);
+  return playback_ != nullptr
+    && (playback_->buffers[playback_->bufferCount - 1].header.dwFlags & WHDR_DONE) != 0;
 }
 
 void AudioEventScheduler::reset(std::int32_t tick) {

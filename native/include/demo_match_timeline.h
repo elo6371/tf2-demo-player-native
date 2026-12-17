@@ -180,6 +180,13 @@ struct DemoMatchClassStats {
   std::vector<DemoMatchWeaponStats> weapons;
 };
 
+struct DemoMatchHealTarget {
+  std::int32_t targetUserId = 0;
+  std::int32_t targetClass = 0;
+  std::string targetName;
+  std::uint64_t healing = 0;
+};
+
 struct DemoMatchPlayerStats {
   std::int32_t userId = 0;
   std::int32_t team = 0;
@@ -193,14 +200,21 @@ struct DemoMatchPlayerStats {
   std::uint64_t healthPacks = 0;
   std::uint64_t headshots = 0;
   std::uint64_t backstabs = 0;
+  std::uint64_t airshots = 0;
   std::uint64_t healingReceived = 0;
   std::uint64_t ubers = 0;
   std::uint64_t drops = 0;
   std::uint64_t captures = 0;
   std::uint64_t shots = 0;
   std::uint64_t hits = 0;
+  double avgUberBuildSec = 0.0;
+  std::uint64_t deathsAfterCharge = 0;
   bool povInViewOnly = false;
   bool hasHighAccuracyAnomaly = false;
+  std::array<std::uint64_t, 10> killsByClass{};
+  std::array<std::uint64_t, 10> assistsByClass{};
+  std::array<std::uint64_t, 10> deathsByClass{};
+  std::vector<DemoMatchHealTarget> healTargets;
   std::array<DemoMatchClassStats, 10> classes;
 };
 
@@ -209,6 +223,13 @@ struct DemoMatchRoundStats {
   std::int32_t winner = -1;
   std::uint64_t bluWins = 0;
   std::uint64_t redWins = 0;
+  std::uint64_t bluKills = 0;
+  std::uint64_t redKills = 0;
+  std::uint64_t bluUbers = 0;
+  std::uint64_t redUbers = 0;
+  std::uint64_t bluDamage = 0;
+  std::uint64_t redDamage = 0;
+  std::int32_t midfightWinner = 0;
 };
 
 struct DemoMatchStats {
@@ -225,6 +246,10 @@ struct DemoMatchStats {
   std::uint64_t kills = 0;
   std::uint64_t redWins = 0;
   std::uint64_t bluWins = 0;
+  std::uint64_t redCaps = 0;
+  std::uint64_t bluCaps = 0;
+  std::uint64_t redMidfights = 0;
+  std::uint64_t bluMidfights = 0;
   std::vector<DemoMatchPlayerStats> players;
   std::vector<DemoMatchRoundStats> rounds;
 };

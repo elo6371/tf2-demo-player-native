@@ -255,14 +255,16 @@
     });
   }
   std::unordered_map<std::string, tf2::native::WavPcmData> soundCache;
+  std::unordered_set<std::string> soundMissingCache;
   constexpr std::size_t kSoundCacheLimit = 32u * 1024u * 1024u;
   constexpr std::size_t kSoundCacheEntryLimit = 512u;
   std::size_t soundCacheBytes = 0;
   std::size_t soundResolutionFailures = 0;
-  soundScheduler.setResolver([&soundArchives, &soundCache, &soundCacheBytes,
+  soundScheduler.setResolver([&soundArchives, &soundCache, &soundMissingCache, &soundCacheBytes,
       &soundResolutionFailures](const std::string& name, tf2::native::WavPcmData& out) {
     const auto cached = soundCache.find(name);
     if (cached != soundCache.end()) { out = cached->second; return true; }
+    if (soundMissingCache.count(name) != 0) return false;
     std::string failure;
     for (const auto& archive : soundArchives) {
       tf2::native::SoundResource resource;
@@ -297,6 +299,7 @@
       traceFmt("audio: resource-refused name=%s reason=%s", name.c_str(),
         failure.empty() ? "sound not found in registered VPK archives" : failure.c_str());
     }
+    if (soundMissingCache.size() < 2048u) soundMissingCache.insert(name);
     return false;
   });
   // T31: one line per MP3 event that reached a playback decision. Without it

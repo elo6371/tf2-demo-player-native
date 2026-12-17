@@ -177,19 +177,17 @@ SpatialMix computeSpatialMixSourceLevel(const float source[3], const float liste
   // level, which is the documented fallback for an unresolved level.
   const float storedLevel = std::clamp(static_cast<float>(soundLevel), 0.0f, 511.0f);
   const float level = storedLevel > 0.0f ? storedLevel : referenceDb;
-  // Upstream: scale = 10^((REFERENCE_DB - level)/20) / REFERENCE_DISTANCE, so
-  // the radius the inverse ratio is taken against is the reciprocal of scale.
-  // Written as the radius rather than the scale because relative = d/radius is
-  // then the same expression the fixed-reference path already uses.
-  const float referenceRadius =
-    referenceDistance * std::pow(10.0f, (level - referenceDb) / 20.0f);
-  if (!std::isfinite(referenceRadius) || referenceRadius <= 0.0f) return {};
+  // Source-engine SNDLVL attenuation: SNDLVL_TO_ATTN(dB) = 20 / (dB - 50).
+  // Avoids the old 10^((140-75)/20)=1778x blowup where 140dB gunfire stayed
+  // at gain=1.0 across the entire map.
+  const float attn = std::clamp(level > 50.0f ? (20.0f / (level - 50.0f)) : 4.0f, 0.22f, 4.0f);
+  const float refDist = std::clamp(80.0f / attn, 60.0f, 260.0f);
+  const float maxDist = std::clamp(1100.0f / attn, 900.0f, 3400.0f);
+  if (distance >= maxDist) return {};
   SpatialMix result;
-  // Same 0.1 guard as computeSpatialMixReference: a source on top of the
-  // listener answers 1 instead of asking for 1/0, and past the guard the curve
-  // is the plain inverse ratio and never reaches zero.
-  const float relative = distance / referenceRadius;
-  result.gain = relative > 0.1f ? std::min(1.0f / relative, 1.0f) : 1.0f;
+  const float inv = distance <= refDist ? 1.0f : (refDist / distance);
+  const float tail = 1.0f - std::clamp((distance - refDist) / (maxDist - refDist), 0.0f, 1.0f);
+  result.gain = std::clamp(inv * std::sqrt(tail), 0.0f, 1.0f);
   const float horizontalDistance = std::hypot(dx, dy);
   if (horizontalDistance > 0.0001f) result.pan = std::clamp(dy / horizontalDistance, -1.0f, 1.0f);
   return result;

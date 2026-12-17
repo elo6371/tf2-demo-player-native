@@ -2919,6 +2919,7 @@ void hudApplyLive(HWND window, bool evidenceRun, bool hudOff, bool hudLive,
     if (shellFs) {
       broadcastInput.observedEntity = name.entity >= 1
         ? static_cast<std::int32_t>(name.entity) : -1;
+      broadcastInput.showObservedCard = false;
       broadcastInput.observedNameKnown = name.known && !nameFallback;
       broadcastInput.observedName = broadcastInput.observedNameKnown ? name.display : std::string{};
       broadcastInput.observedClipKnown = target.clipKnown;
@@ -3278,9 +3279,10 @@ void hudApplyLive(HWND window, bool evidenceRun, bool hudOff, bool hudLive,
     const RECT& viewport = g_hudCrosshairViewport.right > g_hudCrosshairViewport.left
       ? g_hudCrosshairViewport : fullscreenViewport;
     const std::string observedName = name.known && !nameFallback ? name.display : std::string{};
-    if (!overviewOpen && !(broadcast.active && broadcast.visible)) {
+    if (!overviewOpen) {
       tf2::native::appendUiShellPlayerVitals(fsOverlay.shapes, viewport, target, observedName);
       key += "\nfullscreen-vitals:" + hudVitalsLine(target, '-') + '\n'
+        + (target.uberKnown ? std::to_string(static_cast<int>(std::lround(target.uberCharge * 100.0f))) : "-") + '\n'
         + observedName + '\n' + playerDetails;
     }
     key += ':' + std::to_string(viewport.right - viewport.left);

@@ -1588,6 +1588,19 @@ void appendUiShellPlayerVitals(std::vector<UiShellOverlayShape>& shapes,
   draw(viewport.left + width * 0.5f, viewport.top + height * 0.58f,
     std::clamp(height * 0.032f, 15.0f, 32.0f), observedName,
     UiShellOverlayAlign::Center, width * 0.45f);
+  if (showNumbers && vitals.uberKnown) {
+    const int uberPct = std::clamp(static_cast<int>(std::lround(vitals.uberCharge * 100.0f)), 0, 100);
+    const float namePx = std::clamp(height * 0.032f, 15.0f, 32.0f);
+    const float uberPx = std::clamp(height * 0.030f, 15.0f, 30.0f);
+    const float uberY = viewport.top + height * 0.58f + namePx * 1.22f;
+    const std::string uberStr = "UBER " + std::to_string(uberPct) + "%";
+    const bool full = uberPct >= 100;
+    pushOverlayText(shapes, viewport.left + width * 0.5f + 2.0f, uberY + 2.0f, uberPx, uberStr,
+      0.0f, 0.0f, 0.0f, 0.92f, UiShellOverlayAlign::Center, width * 0.35f, UiShellOverlayFont::UiBold);
+    pushOverlayText(shapes, viewport.left + width * 0.5f, uberY, uberPx, uberStr,
+      full ? 1.0f : 0.48f, full ? 0.86f : 0.90f, full ? 0.25f : 1.0f, 1.0f,
+      UiShellOverlayAlign::Center, width * 0.35f, UiShellOverlayFont::UiBold);
+  }
 }
 
 void appendUiShellFullscreenVitals(std::vector<UiShellOverlayShape>& shapes,

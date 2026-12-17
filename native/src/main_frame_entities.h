@@ -267,12 +267,19 @@
           // Y-up animated door models (e.g. main_entrance_door.mdl, door_slide_large_dynamic.mdl)
           // author both VVD bind vertices and bone[0] in Y-up model space (hull = (z, x, y)).
           // Compose the model-to-Source basis permutation inside the already Source-space world matrix.
-          const bool yUpAnimatedDoor = path == "models/props_well/main_entrance_door.mdl"
-            || path == "models/props_gameplay/door_slide_large_dynamic.mdl";
-          if (yUpAnimatedDoor) {
+          if (path == "models/props_well/main_entrance_door.mdl") {
             for (std::size_t row = 0; row < 3; ++row) {
               auto* basis = draw.localPositionRows + 4 * row;
               std::rotate(basis, basis + 1, basis + 3);
+            }
+          } else if (path == "models/props_gameplay/door_slide_large_dynamic.mdl") {
+            // VVD X=thickness(+-29)->forward(b0), Y=height(+-64)->up(b2), Z=width(+-96)->right(-b1).
+            for (std::size_t row = 0; row < 3; ++row) {
+              auto* basis = draw.localPositionRows + 4 * row;
+              const float oldB1 = basis[1];
+              const float oldB2 = basis[2];
+              basis[1] = oldB2;
+              basis[2] = -oldB1;
             }
           }
           // Map-model VVD positions are Source Z-up, including animated props
@@ -646,6 +653,13 @@
                   g_recordingClassification, demoNetworkSummary, static_cast<std::size_t>(player.entity),
                   sceneTick, &sceneDormantByIndex, &currentEntityStates));
               row.name = player.nameKnown ? player.name : "#" + std::to_string(player.entity);
+              if (row.alive && row.cls == 5 && row.entity > 0) {
+                const auto medicHud = tf2::native::readPlaybackHud(currentEntityStates, row.entity);
+                if (medicHud.uberKnown) {
+                  row.uberKnown = true;
+                  row.uberPercent = std::clamp(static_cast<int>(std::lround(medicHud.uberCharge * 100.0f)), 0, 100);
+                }
+              }
               tf2::native::DemoUserInfoEntry identity;
               if (player.entity > 0 && tf2::native::findUserInfoAtTick(demoNetworkSummary, sceneTick,
                   static_cast<std::uint32_t>(player.entity - 1), identity)) {
@@ -834,7 +848,7 @@
             continue;
           }
           if (!g_spectateShowCorpses
-              && ((tf2::native::main_internal::g_cliHideRagdolls && candidate.className == "CTFRagdoll")
+              && (candidate.className == "CTFRagdoll"
                   || g_spectateDirector.hidesModel(static_cast<std::int32_t>(candidate.entityIndex)))) {
             ++g_spectateHiddenInstances;
             if (!corpseSignature.empty()) corpseSignature += ',';
@@ -4895,6 +4909,72 @@
         }
         traceFmt("scene: setInstances draws=%zu markers=%zu playerDraws=%zu propDraws=%zu playerBudget=%zu propBudget=%zu",
           draws.size(), fallbackMarkers.size(), playerDraws, propDraws, playerBudget, propBudget);
+        {
+          // Freeze dying players at their last alive pose and fade alpha 1->0 over 0.12s.
+          struct DeadPlayerFadeEntry {
+            tf2::native::EntityModelDrawInstance draw;
+            std::vector<std::array<float, 16>> bones;
+            std::int32_t lastAliveTick = -1;
+            std::int32_t deathStartTick = -1;
+            bool dying = false;
+          };
+          static std::unordered_map<std::int32_t, DeadPlayerFadeEntry> s_deadPlayerFades;
+          static std::int32_t s_lastFadeTick = -1;
+          if (s_lastFadeTick >= 0 && (sceneTick < s_lastFadeTick || sceneTick - s_lastFadeTick > 66)) {
+            s_deadPlayerFades.clear();
+          }
+          s_lastFadeTick = sceneTick;
+          std::unordered_set<std::int32_t> aliveDrawnEntities;
+          for (const auto& d : draws) {
+            if (d.entityIndex <= 0 || d.entityIndex > 33) continue;
+            if (d.mapStaticProp || g_spectateDirector.hidesModel(d.entityIndex)) continue;
+            aliveDrawnEntities.insert(d.entityIndex);
+            auto& entry = s_deadPlayerFades[d.entityIndex];
+            entry.draw = d;
+            entry.bones.clear();
+            if (d.skinningEnabled && d.boneCount > 0 && d.boneOffset + d.boneCount <= entityBoneMatrices.size()) {
+              entry.bones.assign(entityBoneMatrices.begin() + d.boneOffset,
+                entityBoneMatrices.begin() + d.boneOffset + d.boneCount);
+            }
+            entry.lastAliveTick = sceneTick;
+            entry.dying = false;
+            entry.deathStartTick = -1;
+          }
+          const double fadeTickRate = g_playback.tickRate > 0.0 ? g_playback.tickRate : 66.6667;
+          const double fadeDurationSec = 0.12;
+          for (auto it = s_deadPlayerFades.begin(); it != s_deadPlayerFades.end();) {
+            const std::int32_t entIdx = it->first;
+            if (aliveDrawnEntities.count(entIdx) != 0) { ++it; continue; }
+            const bool hiddenByCam = (g_spectateCameraHiddenEntity >= 0 && entIdx == g_spectateCameraHiddenEntity)
+              || (g_paneSplit && g_pane1CameraHiddenEntity >= 0 && entIdx == g_pane1CameraHiddenEntity);
+            if (hiddenByCam || !g_spectateDirector.hidesModel(entIdx)) {
+              it = s_deadPlayerFades.erase(it);
+              continue;
+            }
+            if (!it->second.dying) {
+              it->second.dying = true;
+              it->second.deathStartTick = sceneTick;
+            }
+            const double elapsedSec = static_cast<double>(sceneTick - it->second.deathStartTick) / fadeTickRate;
+            if (elapsedSec < 0.0 || elapsedSec >= fadeDurationSec) {
+              it = s_deadPlayerFades.erase(it);
+              continue;
+            }
+            const float alpha = std::clamp(static_cast<float>(1.0 - elapsedSec / fadeDurationSec), 0.0f, 1.0f);
+            if (alpha > 0.02f) {
+              auto faded = it->second.draw;
+              faded.color[3] = alpha;
+              faded.cloakOpacity = alpha;
+              if (faded.skinningEnabled && !it->second.bones.empty()) {
+                faded.boneOffset = static_cast<std::uint32_t>(entityBoneMatrices.size());
+                faded.boneCount = static_cast<std::uint16_t>(it->second.bones.size());
+                entityBoneMatrices.insert(entityBoneMatrices.end(), it->second.bones.begin(), it->second.bones.end());
+              }
+              draws.push_back(std::move(faded));
+            }
+            ++it;
+          }
+        }
         if (idPassWithholdsProps) {
           traceFmt("scene: idPass withholds mapModels=%zu staticProps=%zu cosmetics=%zu:"
                    " this pass paints only instances that carry an id",
@@ -5251,7 +5331,33 @@
           prop.boneOffset = static_cast<std::uint32_t>(entityBoneMatrices.size());
           prop.boneCount = static_cast<std::uint16_t>(pose.skinMatrices.size());
           prop.skinningEnabled = true;
-          entityBoneMatrices.insert(entityBoneMatrices.end(), pose.skinMatrices.begin(), pose.skinMatrices.end());
+          if (path == "models/props_gameplay/resupply_locker.mdl" && !pose.skinMatrices.empty()) {
+            // Cancel spurious root-bone -90deg X rotation from poseToBone[0] so the
+            // resupply locker stays upright inside spawn instead of lying horizontally
+            // through adjacent walls, while preserving relative door open animations.
+            const auto& r0 = pose.skinMatrices[0]; // column-major 4x4
+            std::array<float, 16> invR0{};
+            invR0[0] = r0[0]; invR0[1] = r0[4]; invR0[2] = r0[8];  invR0[3] = 0.0f;
+            invR0[4] = r0[1]; invR0[5] = r0[5]; invR0[6] = r0[9];  invR0[7] = 0.0f;
+            invR0[8] = r0[2]; invR0[9] = r0[6]; invR0[10] = r0[10]; invR0[11] = 0.0f;
+            invR0[12] = -(invR0[0] * r0[12] + invR0[4] * r0[13] + invR0[8] * r0[14]);
+            invR0[13] = -(invR0[1] * r0[12] + invR0[5] * r0[13] + invR0[9] * r0[14]);
+            invR0[14] = -(invR0[2] * r0[12] + invR0[6] * r0[13] + invR0[10] * r0[14]);
+            invR0[15] = 1.0f;
+            for (const auto& sm : pose.skinMatrices) {
+              std::array<float, 16> fixed{};
+              for (int col = 0; col < 4; ++col) {
+                for (int row = 0; row < 4; ++row) {
+                  float sum = 0.0f;
+                  for (int k = 0; k < 4; ++k) sum += invR0[k * 4 + row] * sm[col * 4 + k];
+                  fixed[col * 4 + row] = sum;
+                }
+              }
+              entityBoneMatrices.push_back(fixed);
+            }
+          } else {
+            entityBoneMatrices.insert(entityBoneMatrices.end(), pose.skinMatrices.begin(), pose.skinMatrices.end());
+          }
           if (!captureFramePath.empty()) {
             traceFmt("map: %s pose entity=%d sequence=%d cycle=%.5f bones=%u frame=%d/%d source=%s",
               building ? "building" : "locker",
