@@ -7,7 +7,7 @@
 namespace tf2::native {
 
 namespace {
-bool english = false;
+bool english = true;
 }
 
 void setUiEnglish(bool value) { english = value; }

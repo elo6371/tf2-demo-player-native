@@ -132,11 +132,11 @@ std::filesystem::path settingsPath() {
 
 bool loadUiEnglish() {
   const auto file = settingsPath();
-  if (file.empty()) return false;
+  if (file.empty()) return true;
   wchar_t language[8]{};
   GetPrivateProfileStringW(L"ui", L"language", L"", language, 8, file.c_str());
   if (language[0]) return lstrcmpiW(language, L"en") == 0;
-  return GetPrivateProfileIntW(L"display", L"english", 0, file.c_str()) != 0;
+  return GetPrivateProfileIntW(L"display", L"english", 1, file.c_str()) != 0;
 }
 
 bool saveUiEnglish(bool english) {
