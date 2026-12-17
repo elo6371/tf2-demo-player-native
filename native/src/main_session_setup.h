@@ -777,7 +777,9 @@
     }
   }
   const bool reviewLauncherImport = g_d2dShellMode && interactivePlayback
-    && (launcherImport || commandDemo.empty());
+    && (launcherImport || commandDemo.empty()
+        || (captureFramePath.empty() && !demoTickAuditRequested
+            && resultsSelectCli < 0 && g_uiListClickCli < 0));
   const bool analysisScanEnabled = analysisScanRequested || interactivePlayback || reviewLauncherImport;
   const bool defaultEntityInterp =
       interactiveLighting && !tf2::native::main_internal::g_cliEntityInterpSpecified;

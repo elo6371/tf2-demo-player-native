@@ -37,6 +37,7 @@ bool runLauncherImport(HWND window, LauncherSurface& surface, D2dShellRuntime& r
         const double statsStartMs = traceNowMs();
         state.progress = 100;
         state.load = LauncherLoad::Results;
+        if (!state.skipAnalysis) state.selection = -2;
         if (state.skipAnalysis) {
           state.playbackKills = buildMatchTimeline(session.networkSummary, nullptr).kills;
         } else if (state.analyzeMatch) {

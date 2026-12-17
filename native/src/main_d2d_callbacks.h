@@ -77,6 +77,10 @@ tf2::native::UiSnapshot d2dSnapshotCallback(void*) {
     snapshot.integrity = {};
     snapshot.preparingPlayback = g_launcherImport.load == LauncherLoad::Preparing || g_launcherImport.skipAnalysis;
   }
+  if (g_launcherImport.load == LauncherLoad::Results
+      && snapshot.screen == tf2::native::UiScreen::Player) {
+    snapshot.screen = tf2::native::UiScreen::ImportReview;
+  }
   if (!g_launcherImport.error.empty() && g_launcherImport.load == LauncherLoad::ChooseDemo) {
     snapshot.screen = tf2::native::UiScreen::Error;
     snapshot.error = g_launcherImport.error;
