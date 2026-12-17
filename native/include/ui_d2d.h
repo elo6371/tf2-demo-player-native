@@ -441,6 +441,7 @@ struct D2dPlayerRow {
   bool uberKnown = false;
   std::int32_t uberPercent = 0;
   bool uberActive = false;
+  int medigunKind = 0;  // 0=Uber, 1=Kritz, 2=Quick-Fix, 3=Vaccinator
 };
 
 struct D2dWorkspaceInput {
@@ -487,6 +488,10 @@ struct D2dWorkspaceInput {
   bool povHeldTargetDead = false;
   std::string povHeldTargetName;
   std::int32_t povBannerElapsedMs = 0;
+  bool abLoopEnabled = false;
+  std::int32_t abLoopStartTick = -1;
+  std::int32_t abLoopEndTick = -1;
+  std::vector<std::int32_t> tickBookmarks;
 };
 
 struct D2dTimelineKillMark {
@@ -561,6 +566,10 @@ struct D2dWorkspaceModel {
   bool povHeldTargetDead = false;
   std::string povHeldTargetName;
   std::int32_t povBannerElapsedMs = 0;
+  bool abLoopEnabled = false;
+  std::int32_t abLoopStartTick = -1;
+  std::int32_t abLoopEndTick = -1;
+  std::vector<std::int32_t> tickBookmarks;
 };
 
 // Pure: no device, no window. The probe asserts it at 96/144/192 DPI.

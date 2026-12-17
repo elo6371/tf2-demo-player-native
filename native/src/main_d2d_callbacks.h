@@ -108,6 +108,10 @@ bool d2dOpenDemoPath(std::filesystem::path path) {
     g_launcherImport.error.clear();
     g_launcherImport.matchStats = {};
     g_launcherImport.playbackKills.clear();
+    g_playback.abLoopEnabled = false;
+    g_playback.abLoopStartTick = -1;
+    g_playback.abLoopEndTick = -1;
+    g_playback.tickBookmarks.clear();
     g_launcherImport.progress = 0;
     g_launcherImport.skipAnalysis = false;
     g_launcherImport.selection = -2;
@@ -352,6 +356,10 @@ void d2dWorkspaceDataCallback(void*, tf2::native::D2dWorkspaceInput& input) {
   input.povTargetLeftPvs = g_povTargetLeftPvs;
   input.povHeldTargetDead = g_povHeldTargetDead;
   input.povHeldTargetName = g_povHeldTargetName;
+  input.abLoopEnabled = g_playback.abLoopEnabled;
+  input.abLoopStartTick = g_playback.abLoopStartTick;
+  input.abLoopEndTick = g_playback.abLoopEndTick;
+  input.tickBookmarks = g_playback.tickBookmarks;
   if (input.isPovDemo) {
     if (!g_povWorkspaceTimerStarted) {
       g_povWorkspaceOpenedAt = std::chrono::steady_clock::now();

@@ -326,6 +326,7 @@ WorkspaceCameraPose g_pane1FreeCamera;
 tf2::native::FreeCamMouseLockState g_freeCamLock;
 std::int32_t g_fullscreenFreeTarget[2] = {-1, -1};
 bool g_freeCameraSmoothEnabled = true;
+float g_freeCameraSpeedScale = 1.0f;
 bool g_rawFreeLookActive = false;
 tf2::native::FreeCameraDampedLook g_freeCameraDampedLook;
 bool g_cameraSplineSmoothEnabled = true;

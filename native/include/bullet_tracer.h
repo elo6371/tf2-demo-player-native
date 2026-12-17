@@ -14,6 +14,7 @@
 #include <vector>
 
 namespace tf2::native {
+struct BspMap;
 
 struct BulletTracerBuildRequest {
   // -1 = all players; >= 0 keeps only events whose entityIndex matches.
@@ -35,6 +36,7 @@ std::vector<BulletTracerSegment> buildBulletTracerSegments(
   std::int32_t sceneTick,
   double tickRate,
   const BulletTracerBuildRequest& request = {},
-  BulletTracerBuildStats* stats = nullptr);
+  BulletTracerBuildStats* stats = nullptr,
+  const BspMap* bspMap = nullptr);
 
 } // namespace tf2::native

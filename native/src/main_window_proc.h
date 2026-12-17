@@ -742,8 +742,11 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     if (message == WM_LBUTTONDOWN && g_playback.enabled) {
       const int bhX = static_cast<int>(static_cast<short>(LOWORD(lParam)));
       const int bhY = static_cast<int>(static_cast<short>(HIWORD(lParam)));
-      const std::int32_t bhEntity =
+      std::int32_t bhEntity =
         tf2::native::main_internal::hudBroadcastHitTestPlayer(bhX, bhY);
+      if (bhEntity < 1) {
+        bhEntity = tf2::native::main_internal::hudKillfeedHitTestPlayer(bhX, bhY, false);
+      }
       if (bhEntity >= 1) {
         g_shellBarClickConsumed = true;
         if (g_paneSplit && g_activePane == 1u) {
@@ -914,6 +917,30 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     if (g_freeCamLock.locked && !g_freeCamLock.altSuspended) return 0;
     const int clickX = static_cast<int>(static_cast<short>(LOWORD(lParam)));
     const int clickY = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+    if (g_playback.enabled) {
+      const std::int32_t kfVictim =
+        tf2::native::main_internal::hudKillfeedHitTestPlayer(clickX, clickY, true);
+      if (kfVictim >= 1) {
+        if (g_paneSplit && g_activePane == 1u) {
+          g_pane1PendingPick = kfVictim;
+          if (g_pane1CameraMode.mode() == tf2::native::CameraMode::FreeLook) {
+            g_pane1CameraMode.setMode(tf2::native::CameraMode::FirstPerson);
+          }
+        } else {
+          g_followPendingEntity = kfVictim;
+          g_spectateManualTarget = kfVictim;
+          g_povDesiredTargetEntity = kfVictim;
+          if (g_workspaceCameraEnabled) {
+            g_workspaceFollowOverride = true;
+            g_workspaceDeathCamera.valid = false;
+            if (g_cameraMode.mode() == tf2::native::CameraMode::FreeLook) {
+              g_cameraMode.setMode(tf2::native::CameraMode::FirstPerson);
+            }
+          }
+        }
+        return 0;
+      }
+    }
     activateSplitPaneAtClientPoint(clickX, clickY, "mouse-right");
     g_orbiting = true;
     g_lastMouse = POINT{clickX, clickY};
@@ -994,6 +1021,14 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     activateSplitPaneAtClientPoint(wheelPoint.x, wheelPoint.y, "wheel");
     if (g_renderer) {
       const float wheelSteps = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)) / static_cast<float>(WHEEL_DELTA);
+      const bool activePaneFreeLook = (g_paneSplit && g_activePane == 1u)
+        ? (g_pane1CameraMode.mode() == tf2::native::CameraMode::FreeLook)
+        : (g_cameraMode.mode() == tf2::native::CameraMode::FreeLook);
+      if (activePaneFreeLook) {
+        const float factor = wheelSteps > 0.0f ? 1.15f : (1.0f / 1.15f);
+        g_freeCameraSpeedScale = std::clamp(g_freeCameraSpeedScale * factor, 0.25f, 4.0f);
+        return 0;
+      }
       // U4 step 3: the wheel zooms the selected pane, like the drag orbits it.
       if (g_paneSplit && g_activePane == 1u) {
         g_renderer->zoomPaneCamera(1u, wheelSteps);
@@ -1407,6 +1442,69 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
           request.kind = tf2::native::PlaybackRequestKind::Scrub;
           request.tick = targetTick;
           request.source = shiftHeld ? "key-shift-u-uber" : "key-u-uber";
+          request.fromKeyboard = true;
+          request.textFieldFocused = g_textFieldFocused;
+          applyPlaybackRequest(request);
+          return 0;
+        }
+      } else if (wParam == 'I') {
+        g_playback.abLoopStartTick = g_playback.tick;
+        if (g_playback.abLoopEndTick > g_playback.abLoopStartTick) {
+          g_playback.abLoopEnabled = true;
+        }
+        InvalidateRect(window, nullptr, FALSE);
+        return 0;
+      } else if (wParam == 'O') {
+        g_playback.abLoopEndTick = g_playback.tick;
+        if (g_playback.abLoopStartTick >= 0 && g_playback.abLoopEndTick > g_playback.abLoopStartTick) {
+          g_playback.abLoopEnabled = true;
+        }
+        InvalidateRect(window, nullptr, FALSE);
+        return 0;
+      } else if (wParam == 'L') {
+        if (shiftHeld) {
+          g_playback.abLoopEnabled = false;
+          g_playback.abLoopStartTick = -1;
+          g_playback.abLoopEndTick = -1;
+        } else if (g_playback.abLoopStartTick >= 0
+            && g_playback.abLoopEndTick > g_playback.abLoopStartTick) {
+          g_playback.abLoopEnabled = !g_playback.abLoopEnabled;
+        } else {
+          const std::int32_t halfSpan = static_cast<std::int32_t>(std::lround(
+            (g_playback.tickRate > 0.0 ? g_playback.tickRate : 66.66) * 5.0));
+          g_playback.abLoopStartTick = (std::max)(0, g_playback.tick - halfSpan);
+          g_playback.abLoopEndTick = (std::min)(
+            (std::max)(g_playback.endTick, g_playback.tick + 1), g_playback.tick + halfSpan);
+          g_playback.abLoopEnabled = g_playback.abLoopEndTick > g_playback.abLoopStartTick;
+        }
+        InvalidateRect(window, nullptr, FALSE);
+        return 0;
+      } else if (wParam == 'K') {
+        if (!shiftHeld) {
+          auto& bms = g_playback.tickBookmarks;
+          auto it = std::find_if(bms.begin(), bms.end(), [](std::int32_t t) {
+            return std::abs(t - g_playback.tick) <= 33;
+          });
+          if (it != bms.end()) {
+            bms.erase(it);
+          } else {
+            bms.push_back(g_playback.tick);
+            std::sort(bms.begin(), bms.end());
+          }
+          InvalidateRect(window, nullptr, FALSE);
+          return 0;
+        } else if (!g_playback.tickBookmarks.empty()) {
+          std::int32_t nextBm = g_playback.tickBookmarks.front();
+          for (const std::int32_t t : g_playback.tickBookmarks) {
+            if (t > g_playback.tick + 16) {
+              nextBm = t;
+              break;
+            }
+          }
+          tf2::native::PlaybackRequest request;
+          request.kind = tf2::native::PlaybackRequestKind::Scrub;
+          request.tick = nextBm;
+          request.source = "key-shift-k-bookmark";
           request.fromKeyboard = true;
           request.textFieldFocused = g_textFieldFocused;
           applyPlaybackRequest(request);

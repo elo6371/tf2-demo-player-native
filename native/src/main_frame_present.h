@@ -396,7 +396,7 @@
             tf2::native::computeFreeCameraStep(g_pane1FreeCamera.eye,
               g_pane1FreeCamera.pitch, g_pane1FreeCamera.yaw, forward, right,
               tf2::native::freeCameraStepDistance(keyDown(VK_SHIFT) != 0,
-                forward != 0 && right != 0, static_cast<float>(elapsed)));
+                forward != 0 && right != 0, static_cast<float>(elapsed)) * g_freeCameraSpeedScale);
           }
         }
       }
@@ -642,7 +642,7 @@
             tf2::native::computeFreeCameraStep(camera.eye, camera.pitch, camera.yaw,
               forward, right,
               tf2::native::freeCameraStepDistance(keyDown(VK_SHIFT) != 0,
-                forward != 0 && right != 0, static_cast<float>(elapsed)));
+                forward != 0 && right != 0, static_cast<float>(elapsed)) * g_freeCameraSpeedScale);
           }
           if (g_workspaceFreeDrag && g_freeCamLock.dragPane == 0u) {
             g_freeCameraDampedLook.step(camera.pitch, camera.yaw,

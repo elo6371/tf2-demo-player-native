@@ -211,6 +211,16 @@
           g_playbackControl.noteExternalCursor(g_playback.tick);
           g_playbackControl.resetAccumulator();
         }
+        if (g_playback.abLoopEnabled && !g_playback.reverse
+            && g_playback.abLoopStartTick >= 0
+            && g_playback.abLoopEndTick > g_playback.abLoopStartTick
+            && g_playback.tick >= g_playback.abLoopEndTick) {
+          g_playback.tick = g_playback.abLoopStartTick;
+          g_playbackControl.noteExternalCursor(g_playback.tick);
+          g_playbackControl.resetAccumulator();
+          tf2::native::AudioPlayer::stopAllRealTimeVoices();
+          soundScheduler.reset(g_playback.tick);
+        }
       }
       if (!g_playback.reverse) {
         // T93-C (T85 defect C): a seek is a discontinuity in EITHER direction.

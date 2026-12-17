@@ -29,6 +29,7 @@ struct PlaybackHudState {
 struct MedigunUberEntry {
   float charge = 0.0f;
   bool active = false;
+  int medigunKind = 0;  // 0=Uber, 1=Kritzkrieg, 2=Quick-Fix, 3=Vaccinator
 };
 
 std::unordered_map<std::int32_t, MedigunUberEntry> buildMedigunUberMap(

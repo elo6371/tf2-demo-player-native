@@ -12,6 +12,7 @@
 // and the --capture-tick pin, which report back through noteExternalCursor().
 
 #include <cstdint>
+#include <vector>
 
 #include "demo_header.h"
 #include "playback_control.h"
@@ -29,6 +30,10 @@ struct PlaybackState {
   std::int32_t anchorLookupTick = -1;
   bool anchorValid = false;
   tf2::native::DemoIndexEntry anchor{};
+  bool abLoopEnabled = false;
+  std::int32_t abLoopStartTick = -1;
+  std::int32_t abLoopEndTick = -1;
+  std::vector<std::int32_t> tickBookmarks;
 };
 
 extern PlaybackState g_playback;

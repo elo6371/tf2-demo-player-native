@@ -373,11 +373,21 @@ struct UiShellFullscreenOverlayInput {
   float killfeedAvoidLeft = 0.0f;
 };
 
+struct UiShellKillfeedHitRect {
+  float left = 0.0f;
+  float top = 0.0f;
+  float right = 0.0f;
+  float bottom = 0.0f;
+  std::int32_t attackerEntity = -1;
+  std::int32_t victimEntity = -1;
+};
+
 struct UiShellFullscreenOverlayDraw {
   std::vector<UiShellOverlayShape> shapes;
   UiShellFullscreenBarLayout barLayout;
   float barAlpha = 0.0f;
   std::size_t killfeedCount = 0;
+  std::vector<UiShellKillfeedHitRect> killfeedHits;
 };
 
 float computeUiShellBarAlpha(std::uint64_t idleMs, bool paused, bool pinnedVisible);
@@ -402,7 +412,8 @@ void appendUiShellKillfeedShapes(
     std::vector<UiShellOverlayShape>& out,
     const std::vector<UiShellKillfeedEntry>& rows,
     const UiShellKillfeedLayout& layout,
-    const KillIconAtlas* atlas = nullptr);
+    const KillIconAtlas* atlas = nullptr,
+    std::vector<UiShellKillfeedHitRect>* hitRectsOut = nullptr);
 
 UiShellFullscreenBarLayout layoutUiShellFullscreenBar(int clientW, int clientH);
 

@@ -158,6 +158,12 @@ struct FamilyReloadPick {
   std::string crouchStartLabel;
   std::string crouchLoopLabel;
   std::string crouchEndLabel;
+  std::int32_t airStart = -1;
+  std::int32_t airLoop = -1;
+  std::int32_t airEnd = -1;
+  std::string airStartLabel;
+  std::string airLoopLabel;
+  std::string airEndLabel;
   std::int32_t swimStart = -1;
   std::int32_t swimLoop = -1;
   std::int32_t swimEnd = -1;
@@ -232,6 +238,27 @@ inline FamilyReloadPick pickFamilyReloadSequences(std::size_t sequenceCount,
     "reloadcrouch_" + f + "_end"
   }, &out.crouchEndLabel);
 
+  out.airStart = firstOf({
+    "ReloadAirwalk_" + f,
+    "layer_reload_airwalk_arms_" + f,
+    "layer_reload_flaregun_airwalk_" + f,
+    f + "_airwalk_reload_start",
+    f + "_reload_airwalk",
+    "a_" + f + "_reload_airwalk"
+  }, &out.airStartLabel);
+  out.airLoop = firstOf({
+    "ReloadAirwalk_" + f + "_loop",
+    f + "_airwalk_reload_loop",
+    "a_" + f + "_reload_airwalk_loop",
+    f + "_reload_airwalk_loop"
+  }, &out.airLoopLabel);
+  out.airEnd = firstOf({
+    "ReloadAirwalk_" + f + "_end",
+    f + "_airwalk_reload_end",
+    "a_" + f + "_reload_airwalk_end",
+    f + "_reload_airwalk_end"
+  }, &out.airEndLabel);
+
   out.swimStart = firstOf({
     "ReloadSwim_" + f,
     "layer_reload_swimming_arms_" + f,
@@ -266,7 +293,8 @@ inline GestureClipInfo resolvePlayerGestureClip(
     const std::string& poseWeaponClassName,
     const std::string& modelPath,
     const std::string& weaponPoseFamily,
-    double tickRate) {
+    double tickRate,
+    bool stanceAirborne = false) {
   GestureClipInfo info;
   const bool stanceCrouched = stance == GestureStance::Crouch;
   std::int32_t sequence = -1;
@@ -296,14 +324,20 @@ inline GestureClipInfo resolvePlayerGestureClip(
       [&](std::size_t i) { return sequences[i].animDesc >= 0 ? 1 : 0; },
       abLabel, nullptr);
   } else if (activity == GestureActivity::Reload) {
-    sequence = stanceCrouched && choice.reloadStartCrouched >= 0
-      ? choice.reloadStartCrouched : choice.reloadStart;
+    sequence = stanceAirborne && choice.reloadStartAirborne >= 0
+      ? choice.reloadStartAirborne
+      : (stanceCrouched && choice.reloadStartCrouched >= 0
+          ? choice.reloadStartCrouched : choice.reloadStart);
   } else if (activity == GestureActivity::ReloadLoop) {
-    sequence = stanceCrouched && choice.reloadLoopCrouched >= 0
-      ? choice.reloadLoopCrouched : choice.reloadLoop;
+    sequence = stanceAirborne && choice.reloadLoopAirborne >= 0
+      ? choice.reloadLoopAirborne
+      : (stanceCrouched && choice.reloadLoopCrouched >= 0
+          ? choice.reloadLoopCrouched : choice.reloadLoop);
   } else if (activity == GestureActivity::ReloadEnd) {
-    sequence = stanceCrouched && choice.reloadEndCrouched >= 0
-      ? choice.reloadEndCrouched : choice.reloadEnd;
+    sequence = stanceAirborne && choice.reloadEndAirborne >= 0
+      ? choice.reloadEndAirborne
+      : (stanceCrouched && choice.reloadEndCrouched >= 0
+          ? choice.reloadEndCrouched : choice.reloadEnd);
   } else if (activity == GestureActivity::DoubleJump) {
     sequence = choice.doubleJump;
   } else if (activity == GestureActivity::AttackPost

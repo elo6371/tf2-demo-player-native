@@ -91,9 +91,12 @@
             }
           }
         };
-        std::unordered_set<std::size_t> mapNetworkEntities;
-        std::vector<tf2::native::EntityModelDrawInstance> mapNetworkDraws;
-        std::unordered_map<std::size_t, std::size_t> sapperParents;
+        static std::unordered_set<std::size_t> mapNetworkEntities;
+        static std::vector<tf2::native::EntityModelDrawInstance> mapNetworkDraws;
+        static std::unordered_map<std::size_t, std::size_t> sapperParents;
+        mapNetworkEntities.clear();
+        mapNetworkDraws.clear();
+        sapperParents.clear();
         // T62: the entity-id capture pass (view 9) measures bodies by their id
         // colour. Every instance that carries no id -- map models, BSP static
         // props, cosmetics -- is submitted with its OWN palette colour, which for
@@ -660,6 +663,7 @@
                   row.uberKnown = true;
                   row.uberPercent = std::clamp(static_cast<int>(std::lround(uberIt->second.charge * 100.0f)), 0, 100);
                   row.uberActive = uberIt->second.active;
+                  row.medigunKind = uberIt->second.medigunKind;
                 }
               }
               tf2::native::DemoUserInfoEntry identity;
@@ -822,7 +826,8 @@
         // pointed somewhere else entirely still has to say "this player's model is
         // not in this frame". Skipping inside the loop could only prove that the
         // instances we skipped were the ones we skipped.
-        std::vector<tf2::native::ModelInstance> drawCandidates;
+        static std::vector<tf2::native::ModelInstance> drawCandidates;
+        drawCandidates.clear();
         std::string corpseSignature;
         std::string cameraSignature;
         drawCandidates.reserve(modelInstances.size());
@@ -1066,8 +1071,10 @@
           int weaponSkinOverride = -1;
           int extraSkinOverride = -1;
         };
-        std::unordered_map<std::int32_t, HeldWeapon> heldByPlayer;
-        std::unordered_set<std::int32_t> heldWeaponEntities;
+        static std::unordered_map<std::int32_t, HeldWeapon> heldByPlayer;
+        static std::unordered_set<std::int32_t> heldWeaponEntities;
+        heldByPlayer.clear();
+        heldWeaponEntities.clear();
         std::size_t attachRefused = 0;
         std::size_t attachNoHoldPoint = 0;
         std::size_t attachNoWorldMesh = 0;
@@ -1516,6 +1523,17 @@
             if (livePacked.hasRenderMode && livePacked.renderMode == 10) {
               continue;
             }
+            if (playerWeaponAttachEnabled && !player) {
+              if (livePacked.hasEffects && (livePacked.effects & 0x01) != 0) {
+                continue;
+              }
+              if (livePacked.hasMoveParent && livePacked.moveParent > 0) {
+                const std::uint32_t parentSlot = static_cast<std::uint32_t>(livePacked.moveParent) & 0x7ffu;
+                if (parentSlot > 0u && parentSlot <= 33u) {
+                  continue;
+                }
+              }
+            }
           }
           if ((playerWeaponAttachEnabled || interactivePlayback)
               && static_cast<std::size_t>(instance.entityIndex) < currentEntityStates.size()) {
@@ -1551,7 +1569,11 @@
               continue;
             }
             const bool isWeaponModelPath = instance.modelPath.rfind("models/weapons/", 0) == 0
-              || instance.modelPath.rfind("models\\weapons\\", 0) == 0;
+              || instance.modelPath.rfind("models\\weapons\\", 0) == 0
+              || instance.modelPath.rfind("models/workshop/weapons/", 0) == 0
+              || instance.modelPath.rfind("models\\workshop\\weapons\\", 0) == 0
+              || instance.modelPath.rfind("models/workshop_partner/weapons/", 0) == 0
+              || instance.modelPath.rfind("models\\workshop_partner\\weapons\\", 0) == 0;
             const bool weaponCandidate = !liveProjectile && !isDroppedPickup
               && (liveClass->rfind("CWeapon", 0) == 0
                   || liveClass->rfind("CTFWeapon", 0) == 0
@@ -1864,21 +1886,34 @@
               ++entityTintFallbackKeyCounts[(player ? "player:" : "prop:")
                 + entityMeshNormalizedPath];
             }
-            // Uber invulnerable glow tint (TF_COND_INVULNERABLE = bit 5 in m_nPlayerCond).
+            // Player combat status glow tint:
+            //   TF_COND_INVULNERABLE (bit 5)  -> bright metallic team Uber sheen
+            //   TF_COND_CRITBOOSTED (11,33-40,44,56,105) -> pulsing Kritzkrieg crit tint
+            //   Mini-Crit / Jarate (16,19,24) -> golden-yellow tint
             if (player && !budgetDeferred && instance.entityIndex > 0
                 && static_cast<std::size_t>(instance.entityIndex) < currentEntityStates.size()) {
-              bool uberInvuln = false;
+              std::uint32_t pCond[4] = {0u, 0u, 0u, 0u};
               const auto& pProps = currentEntityStates[static_cast<std::size_t>(instance.entityIndex)].properties;
               for (const auto& [pk, pv] : pProps) {
                 if (pv.type != tf2::native::SendPropType::Int) continue;
-                const bool isCond = pk == "m_nPlayerCond" || pk == "_condition_bits"
-                  || (pk.size() > 14 && pk.compare(pk.size() - 14, 14, ".m_nPlayerCond") == 0)
-                  || (pk.size() > 16 && pk.compare(pk.size() - 16, 16, "._condition_bits") == 0);
-                if (isCond && ((static_cast<std::uint32_t>(pv.intValue & 0xFFFFFFFFll) & (1u << 5)) != 0u)) {
-                  uberInvuln = true;
-                  break;
-                }
+                const std::uint32_t bits = static_cast<std::uint32_t>(pv.intValue & 0xFFFFFFFFll);
+                const auto hasSuffix = [&](const char* suf, std::size_t len) {
+                  return pk == suf || (pk.size() > len + 1 && pk[pk.size() - len - 1] == '.'
+                    && pk.compare(pk.size() - len, len, suf) == 0);
+                };
+                if (hasSuffix("m_nPlayerCond", 13) || hasSuffix("_condition_bits", 15)) pCond[0] |= bits;
+                else if (hasSuffix("m_nPlayerCondEx", 15)) pCond[1] |= bits;
+                else if (hasSuffix("m_nPlayerCondEx2", 16)) pCond[2] |= bits;
+                else if (hasSuffix("m_nPlayerCondEx3", 16)) pCond[3] |= bits;
               }
+              const auto hasCondBit = [&](std::uint32_t b) {
+                return b < 128u && ((pCond[b / 32u] >> (b % 32u)) & 1u) != 0u;
+              };
+              const bool uberInvuln = hasCondBit(5u);
+              const bool critBoost = hasCondBit(11u) || hasCondBit(33u) || hasCondBit(34u)
+                || hasCondBit(35u) || hasCondBit(37u) || hasCondBit(38u) || hasCondBit(39u)
+                || hasCondBit(40u) || hasCondBit(44u) || hasCondBit(56u) || hasCondBit(105u);
+              const bool miniCritOrJarate = hasCondBit(16u) || hasCondBit(19u) || hasCondBit(24u);
               if (uberInvuln) {
                 if (instance.transform.hasTeam && instance.transform.team == 2) {
                   draw.color[0] = 1.45f; draw.color[1] = 0.55f; draw.color[2] = 0.48f;
@@ -1887,6 +1922,17 @@
                 } else {
                   draw.color[0] = 1.35f; draw.color[1] = 1.35f; draw.color[2] = 1.10f;
                 }
+              } else if (critBoost) {
+                const float pulse = 0.85f + 0.25f * std::sin(static_cast<float>(sceneTick) * 0.25f);
+                if (instance.transform.hasTeam && instance.transform.team == 2) {
+                  draw.color[0] = 1.38f * pulse; draw.color[1] = 0.42f * pulse; draw.color[2] = 0.42f * pulse;
+                } else if (instance.transform.hasTeam && instance.transform.team == 3) {
+                  draw.color[0] = 0.44f * pulse; draw.color[1] = 0.78f * pulse; draw.color[2] = 1.42f * pulse;
+                } else {
+                  draw.color[0] = 1.30f * pulse; draw.color[1] = 1.15f * pulse; draw.color[2] = 0.50f * pulse;
+                }
+              } else if (miniCritOrJarate) {
+                draw.color[0] = 1.25f; draw.color[1] = 1.12f; draw.color[2] = 0.45f;
               }
             }
             // T60: the skin family is the paint index, not a tint. Family 0 is
@@ -2306,6 +2352,9 @@
                     choice.reloadStartCrouched = rocketReload("ReloadCrouch_PRIMARY", choice.reloadStartCrouchedLabel);
                     choice.reloadLoopCrouched = rocketReload("ReloadCrouch_PRIMARY_loop", choice.reloadLoopCrouchedLabel);
                     choice.reloadEndCrouched = rocketReload("ReloadCrouch_PRIMARY_end", choice.reloadEndCrouchedLabel);
+                    choice.reloadStartAirborne = rocketReload("ReloadAirwalk_PRIMARY", choice.reloadStartAirborneLabel);
+                    choice.reloadLoopAirborne = rocketReload("ReloadAirwalk_PRIMARY_loop", choice.reloadLoopAirborneLabel);
+                    choice.reloadEndAirborne = rocketReload("ReloadAirwalk_PRIMARY_end", choice.reloadEndAirborneLabel);
                   }
                   if (demoGrenadeReload || stickyReload || scoutPistolReload) {
                     const auto pickReload = [&](const char* wanted, std::string& selectedLabel) {
@@ -2321,6 +2370,7 @@
                         choice.reloadStart = pickReload("ReloadStand_SECONDARY", choice.reloadStartLabel);
                       }
                       choice.reloadStartCrouched = pickReload("ReloadCrouch_SECONDARY", choice.reloadStartCrouchedLabel);
+                      choice.reloadStartAirborne = pickReload("ReloadAirwalk_SECONDARY", choice.reloadStartAirborneLabel);
                       std::string swimLabel;
                       choice.swimReloadStart = pickReload("ReloadSwim_SECONDARY", swimLabel);
                       choice.reloadLoop = choice.reloadLoopCrouched = choice.swimReloadLoop = -1;
@@ -2336,6 +2386,9 @@
                       choice.reloadStartCrouched = pickReload("SECONDARY_crouch_reload", choice.reloadStartCrouchedLabel);
                       choice.reloadLoopCrouched = pickReload("a_SECONDARY_crouch_reload_loop", choice.reloadLoopCrouchedLabel);
                       choice.reloadEndCrouched = pickReload("a_SECONDARY_crouch_reload_end", choice.reloadEndCrouchedLabel);
+                      choice.reloadStartAirborne = pickReload("SECONDARY_reload_airwalk", choice.reloadStartAirborneLabel);
+                      choice.reloadLoopAirborne = pickReload("a_SECONDARY_reload_airwalk_loop", choice.reloadLoopAirborneLabel);
+                      choice.reloadEndAirborne = pickReload("a_SECONDARY_reload_airwalk_end", choice.reloadEndAirborneLabel);
                       std::string swimLabel;
                       choice.swimReloadStart = pickReload("SECONDARY_swim_reload", swimLabel);
                       choice.swimReloadLoop = pickReload("a_SECONDARY_swim_reload_loop", swimLabel);
@@ -2347,6 +2400,9 @@
                       choice.reloadStartCrouched = pickReload("PRIMARY_crouch_reload", choice.reloadStartCrouchedLabel);
                       choice.reloadLoopCrouched = pickReload("a_PRIMARY_crouch_reload_loop", choice.reloadLoopCrouchedLabel);
                       choice.reloadEndCrouched = pickReload("a_PRIMARY_crouch_reload_end", choice.reloadEndCrouchedLabel);
+                      choice.reloadStartAirborne = pickReload("PRIMARY_reload_airwalk", choice.reloadStartAirborneLabel);
+                      choice.reloadLoopAirborne = pickReload("a_PRIMARY_reload_airwalk_loop", choice.reloadLoopAirborneLabel);
+                      choice.reloadEndAirborne = pickReload("a_PRIMARY_reload_airwalk_end", choice.reloadEndAirborneLabel);
                       std::string swimLabel;
                       choice.swimReloadStart = pickReload("PRIMARY_swim_reload", swimLabel);
                       choice.swimReloadLoop = pickReload("a_PRIMARY_swim_reload_loop", swimLabel);
@@ -2370,6 +2426,14 @@
                       choice.reloadLoopCrouchedLabel = famReload.crouchLoop >= 0 ? famReload.crouchLoopLabel : "";
                       choice.reloadEndCrouched = famReload.crouchEnd;
                       choice.reloadEndCrouchedLabel = famReload.crouchEnd >= 0 ? famReload.crouchEndLabel : "";
+                    }
+                    if (famReload.airStart >= 0) {
+                      choice.reloadStartAirborne = famReload.airStart;
+                      choice.reloadStartAirborneLabel = famReload.airStartLabel;
+                      choice.reloadLoopAirborne = famReload.airLoop;
+                      choice.reloadLoopAirborneLabel = famReload.airLoop >= 0 ? famReload.airLoopLabel : "";
+                      choice.reloadEndAirborne = famReload.airEnd;
+                      choice.reloadEndAirborneLabel = famReload.airEnd >= 0 ? famReload.airEndLabel : "";
                     }
                     if (famReload.swimStart >= 0) {
                       choice.swimReloadStart = famReload.swimStart;
@@ -3141,6 +3205,9 @@
                   }
                 }
               }
+              const bool playerIsAirborne = playerAirAnimationEnabled
+                && (runtime.air.phase == tf2::native::PlayerAirPhase::Takeoff
+                    || runtime.air.phase == tf2::native::PlayerAirPhase::Airborne);
               const auto* fxPlayer = g_gameplayFxReadingValid
                 ? g_gameplayFxReading.player(instance.entityIndex) : nullptr;
               std::int64_t minigunWeaponState = 0;
@@ -3325,13 +3392,16 @@
                       actionSequence = choice.attackPrimary;
                     } else if (event.event == tf2::native::kPlayerAnimEventReload) {
                       action = tf2::native::PlayerActionKind::ReloadStart;
-                      actionSequence = choice.reloadStart;
+                      actionSequence = (playerIsAirborne && choice.reloadStartAirborne >= 0)
+                        ? choice.reloadStartAirborne : choice.reloadStart;
                     } else if (event.event == tf2::native::kPlayerAnimEventReloadLoop) {
                       action = tf2::native::PlayerActionKind::ReloadLoop;
-                      actionSequence = choice.reloadLoop;
+                      actionSequence = (playerIsAirborne && choice.reloadLoopAirborne >= 0)
+                        ? choice.reloadLoopAirborne : choice.reloadLoop;
                     } else if (event.event == tf2::native::kPlayerAnimEventReloadEnd) {
                       action = tf2::native::PlayerActionKind::ReloadEnd;
-                      actionSequence = choice.reloadEnd;
+                      actionSequence = (playerIsAirborne && choice.reloadEndAirborne >= 0)
+                        ? choice.reloadEndAirborne : choice.reloadEnd;
                     }
                     if (actionSequence >= 0
                         && static_cast<std::size_t>(actionSequence) < binding->anims.sequences.size()) {
@@ -3452,7 +3522,8 @@
                         choice, *binding, activity, stance, eventData,
                         gestureMeleeWeapon, gestureContext.deployed(),
                         gestureWeaponClass, poseWeapon.weaponClassName,
-                        instance.modelPath, weaponPoseFamily, tickRate);
+                        instance.modelPath, weaponPoseFamily, tickRate,
+                        playerIsAirborne);
                     };
                     while (runtime.gestureEventCursor
                         < static_cast<std::int32_t>(gestureEvents->second.size())
@@ -3675,7 +3746,20 @@
                     const tf2::native::GestureSlotReading& topSlot = gestureFrame.slots[
                       static_cast<std::size_t>(top)];
                     if (topSlot.sequence >= 0) {
-                      request.action.sequence = topSlot.sequence;
+                      std::int32_t liveSeq = topSlot.sequence;
+                      if (playerIsAirborne) {
+                        if (topSlot.activity == tf2::native::GestureActivity::Reload
+                            && choice.reloadStartAirborne >= 0) {
+                          liveSeq = choice.reloadStartAirborne;
+                        } else if (topSlot.activity == tf2::native::GestureActivity::ReloadLoop
+                            && choice.reloadLoopAirborne >= 0) {
+                          liveSeq = choice.reloadLoopAirborne;
+                        } else if (topSlot.activity == tf2::native::GestureActivity::ReloadEnd
+                            && choice.reloadEndAirborne >= 0) {
+                          liveSeq = choice.reloadEndAirborne;
+                        }
+                      }
+                      request.action.sequence = liveSeq;
                       request.action.event = -1;
                       request.action.eventTick = topSlot.startTick;
                       request.action.cycle = topSlot.cycle;
@@ -3780,6 +3864,7 @@
               && heldByPlayer.count(static_cast<std::int32_t>(instance.entityIndex)) != 0;
             bool attachReady = false;
             tf2::native::EntityModelDrawInstance attachDraw;
+            std::vector<std::array<float, 12>> ownerBoneModelMatrices;
             // task-41: the cosmetic instances this body carries, built inside the
             // pose block (they need the body's sampled bone frames) and pushed
             // after the body's own draw below.
@@ -4516,6 +4601,7 @@
                     [&] {
                       const bool isMinigun = held->second.lookup.weaponClassName == "CTFMinigun";
                       const bool isFists = held->second.lookup.weaponClassName == "CTFFists";
+                      ownerBoneModelMatrices = sampled.boneModelMatrices;
                       const auto weaponBones = entityWearableBindingsByCacheKey.find(
                         held->second.weaponCacheKey);
                       const auto ownerNames = entityBoneNamesByCacheKey.find(cacheKey);
@@ -4746,21 +4832,45 @@
                 ++attachDrawn;
                 if (const auto heldExtra = heldByPlayer.find(static_cast<std::int32_t>(instance.entityIndex));
                     heldExtra != heldByPlayer.end() && !heldExtra->second.extraCacheKey.empty()) {
-                  auto extraDraw = attachDraw;
-                  extraDraw.cacheKey = heldExtra->second.extraCacheKey;
-                  extraDraw.skinningEnabled = false;
-                  extraDraw.boneOffset = 0;
-                  extraDraw.boneCount = 0;
-                  // Restore rigid hand holdMatrix when attachDraw was bonemerged (which
-                  // cleared hasLocalMatrix), otherwise extraDraw would sit at (0,0,0) at the player's feet.
-                  extraDraw.hasLocalMatrix = true;
-                  std::uint32_t extraFamilyCount = 0;
-                  const auto ef = entitySkinFamilyCountByKey.find(heldExtra->second.extraCacheKey);
-                  if (ef != entitySkinFamilyCountByKey.end()) extraFamilyCount = ef->second;
-                  const std::uint32_t extraReqSkin = heldExtra->second.extraSkinOverride >= 0
-                    ? static_cast<std::uint32_t>(heldExtra->second.extraSkinOverride) : requestedSkinFamily;
-                  extraDraw.skinFamily = tf2::native::effectiveSkinFamily(extraFamilyCount, extraReqSkin);
-                  draws.push_back(std::move(extraDraw));
+                  bool alreadyInCosmetics = false;
+                  if (const auto oc = cosmeticsByOwner.find(static_cast<std::int32_t>(instance.entityIndex));
+                      oc != cosmeticsByOwner.end()) {
+                    for (const auto& c : oc->second) {
+                      if (c.cacheKey == heldExtra->second.extraCacheKey) {
+                        alreadyInCosmetics = true;
+                        break;
+                      }
+                    }
+                  }
+                  if (!alreadyInCosmetics) {
+                    auto extraDraw = attachDraw;
+                    extraDraw.cacheKey = heldExtra->second.extraCacheKey;
+                    extraDraw.skinningEnabled = false;
+                    extraDraw.boneOffset = 0;
+                    extraDraw.boneCount = 0;
+                    extraDraw.hasLocalMatrix = true;
+                    const auto extraBones = entityWearableBindingsByCacheKey.find(heldExtra->second.extraCacheKey);
+                    const auto ownerNames = entityBoneNamesByCacheKey.find(cacheKey);
+                    if (extraBones != entityWearableBindingsByCacheKey.end()
+                        && ownerNames != entityBoneNamesByCacheKey.end()) {
+                      const auto em = tf2::native::buildWearableBoneMatrices(
+                        extraBones->second, ownerNames->second, ownerBoneModelMatrices);
+                      if (em.ownerPoseAvailable && em.bones > 0 && em.mergedBones == em.bones) {
+                        extraDraw.hasLocalMatrix = false;
+                        extraDraw.skinningEnabled = true;
+                        extraDraw.boneOffset = static_cast<std::uint32_t>(entityBoneMatrices.size());
+                        extraDraw.boneCount = static_cast<std::uint32_t>(em.matrices.size());
+                        entityBoneMatrices.insert(entityBoneMatrices.end(), em.matrices.begin(), em.matrices.end());
+                      }
+                    }
+                    std::uint32_t extraFamilyCount = 0;
+                    const auto ef = entitySkinFamilyCountByKey.find(heldExtra->second.extraCacheKey);
+                    if (ef != entitySkinFamilyCountByKey.end()) extraFamilyCount = ef->second;
+                    const std::uint32_t extraReqSkin = heldExtra->second.extraSkinOverride >= 0
+                      ? static_cast<std::uint32_t>(heldExtra->second.extraSkinOverride) : requestedSkinFamily;
+                    extraDraw.skinFamily = tf2::native::effectiveSkinFamily(extraFamilyCount, extraReqSkin);
+                    draws.push_back(std::move(extraDraw));
+                  }
                 }
               } else {
                 ++attachOverBudget;
@@ -5120,8 +5230,10 @@
         }
         // The regenerate trigger animates the cabinet doors through the prop's
         // networked sequence and cycle. Its origin and yaw remain in the map matrix.
-        std::unordered_map<std::size_t, std::array<float, 12>> sapperWorld;
-        std::vector<tf2::native::EntityModelDrawInstance> sentryShields;
+        static std::unordered_map<std::size_t, std::array<float, 12>> sapperWorld;
+        static std::vector<tf2::native::EntityModelDrawInstance> sentryShields;
+        sapperWorld.clear();
+        sentryShields.clear();
         for (std::size_t index = 0; index < mapNetworkSubmitted; ++index) {
           auto& prop = mapNetworkDraws[index];
           if (prop.entityIndex < 0

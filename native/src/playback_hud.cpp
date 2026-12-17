@@ -57,6 +57,12 @@ std::unordered_map<std::int32_t, MedigunUberEntry> buildMedigunUberMap(
     entry.charge = charge->x;
     std::int32_t rel = 0;
     if (readIntProperty(ent, "m_bChargeRelease", rel)) entry.active = rel != 0;
+    std::int32_t defIdx = -1;
+    if (readIntProperty(ent, "m_iItemDefinitionIndex", defIdx)) {
+      if (defIdx == 35) entry.medigunKind = 1;       // Kritzkrieg
+      else if (defIdx == 411) entry.medigunKind = 2; // Quick-Fix
+      else if (defIdx == 998) entry.medigunKind = 3; // Vaccinator
+    }
     out[ownerEnt] = entry;
   }
   return out;

@@ -2319,6 +2319,7 @@ struct BroadcastHudHitRow {
   int bottom = 0;
 };
 std::vector<BroadcastHudHitRow> g_broadcastHudHitRows;
+std::vector<tf2::native::UiShellKillfeedHitRect> g_killfeedHitRects;
 
 bool g_killfeedAssetsInit = false;
 bool g_killfeedAssetsOk = false;
@@ -2626,8 +2627,9 @@ void hudApplyWorkspaceOverlays(HWND window, const PlaybackHudState* vitals,
     kfLayout.avoidLeft = g_hudBroadcast ? g_workspaceBroadcastAvoidLeft : 0.0f;
     kfLayout.scale = kfScale;
     std::vector<tf2::native::UiShellOverlayShape> kfShapes;
+    g_killfeedHitRects.clear();
     tf2::native::appendUiShellKillfeedShapes(kfShapes, feed, kfLayout,
-      g_killIconAtlas.empty() ? nullptr : &g_killIconAtlas);
+      g_killIconAtlas.empty() ? nullptr : &g_killIconAtlas, &g_killfeedHitRects);
     appendUiShellShapes(kfShapes, primitives);
     hudAppendCrosshair(window, primitives);
   }
@@ -2649,6 +2651,17 @@ std::int32_t hudBroadcastHitTestPlayer(int clientX, int clientY) {
     if (clientX >= row.left && clientX < row.right
         && clientY >= row.top && clientY < row.bottom) {
       return row.entity;
+    }
+  }
+  return -1;
+}
+std::int32_t hudKillfeedHitTestPlayer(int clientX, int clientY, bool victim) {
+  const float x = static_cast<float>(clientX);
+  const float y = static_cast<float>(clientY);
+  for (const auto& row : g_killfeedHitRects) {
+    if (x >= row.left && x < row.right && y >= row.top && y < row.bottom) {
+      if (victim) return row.victimEntity >= 1 ? row.victimEntity : row.attackerEntity;
+      return row.attackerEntity >= 1 ? row.attackerEntity : row.victimEntity;
     }
   }
   return -1;
@@ -3291,6 +3304,7 @@ void hudApplyLive(HWND window, bool evidenceRun, bool hudOff, bool hudLive,
     }
     key += ':' + std::to_string(viewport.right - viewport.left);
     key += 'x' + std::to_string(viewport.bottom - viewport.top);
+    g_killfeedHitRects = fsOverlay.killfeedHits;
     tf2::native::main_internal::uiShellSetFullscreenBarLayout(
       fsOverlay.barLayout, fsOverlay.barAlpha);
     key += "\nshellfs:";

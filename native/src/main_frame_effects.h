@@ -204,7 +204,8 @@
         if (persistent.render.bulletTracer && sceneTickKnown) {
           tracerSegments = tf2::native::buildBulletTracerSegments(
             effectTimeline, currentEntityStates, sceneTick,
-            static_cast<double>(g_playback.tickRate), tracerRequest, &tracerStats);
+            static_cast<double>(g_playback.tickRate), tracerRequest, &tracerStats,
+            displayMap.valid ? &displayMap : nullptr);
         }
         renderer.setBulletTracerSegments(tracerSegments, sceneTick);
         traceFmt("tracer: tick=%d segments=%zu window=%d events=%zu expired=%zu missing=%zu filter=%zu",

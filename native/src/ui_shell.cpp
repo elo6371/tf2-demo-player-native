@@ -1384,7 +1384,8 @@ void appendUiShellKillfeedShapes(
     std::vector<UiShellOverlayShape>& out,
     const std::vector<UiShellKillfeedEntry>& rows,
     const UiShellKillfeedLayout& layout,
-    const KillIconAtlas* atlas) {
+    const KillIconAtlas* atlas,
+    std::vector<UiShellKillfeedHitRect>* hitRectsOut) {
   if (rows.empty()) return;
   const float s = (std::max)(0.5f, layout.scale);
   const float rowH = std::round(28.0f * s);
@@ -1440,6 +1441,9 @@ void appendUiShellKillfeedShapes(
     }
     totalW = (std::min)(totalW, maxAvailW);
     const float rx = rightEdge - totalW;
+    if (hitRectsOut) {
+      hitRectsOut->push_back({rx, y, rx + totalW, y + rowH, row.attackerEntity, row.victimEntity});
+    }
 
     const float bgR = row.highlighted ? 0.922f : 0.157f;
     const float bgG = row.highlighted ? 0.886f : 0.141f;
@@ -1812,7 +1816,7 @@ UiShellFullscreenOverlayDraw composeUiShellFullscreenOverlay(
     kfLayout.minLeft = margin;
     kfLayout.avoidLeft = input.killfeedAvoidLeft;
     kfLayout.scale = fs;
-    appendUiShellKillfeedShapes(draw.shapes, rows, kfLayout, input.killIconAtlas);
+    appendUiShellKillfeedShapes(draw.shapes, rows, kfLayout, input.killIconAtlas, &draw.killfeedHits);
   }
 
   // Dual KOTH team countdown clocks placed cleanly under the top scoreboard wings.

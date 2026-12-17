@@ -1,4 +1,5 @@
 #include "bullet_tracer.h"
+#include "bsp_map.h"
 
 #include <algorithm>
 #include <cmath>
@@ -108,6 +109,46 @@ int readShooterCritState(const std::vector<EntityState>& statesByIndex, std::int
   return 0;
 }
 
+bool bspPointIsSolid(const BspMap& map, float x, float y, float z) {
+  if (map.nodes.empty() || map.planes.empty() || map.leaves.empty()) return false;
+  int nodeIdx = 0;
+  for (int guard = 0; guard < 512 && nodeIdx >= 0; ++guard) {
+    if (static_cast<std::size_t>(nodeIdx) >= map.nodes.size()) return false;
+    const BspNode& node = map.nodes[static_cast<std::size_t>(nodeIdx)];
+    if (node.plane < 0 || static_cast<std::size_t>(node.plane) >= map.planes.size()) return false;
+    const BspPlane& pl = map.planes[static_cast<std::size_t>(node.plane)];
+    const float d = x * pl.normal[0] + y * pl.normal[1] + z * pl.normal[2] - pl.dist;
+    nodeIdx = node.child[d >= 0.0f ? 0 : 1];
+  }
+  if (nodeIdx >= 0) return false;
+  const int leafIdx = -(nodeIdx + 1);
+  if (leafIdx < 0 || static_cast<std::size_t>(leafIdx) >= map.leaves.size()) return false;
+  return map.leaves[static_cast<std::size_t>(leafIdx)].solid;
+}
+
+float clipTracerRangeToBsp(const BspMap* map,
+                           float ox, float oy, float oz,
+                           float dx, float dy, float dz,
+                           float maxRange) {
+  if (!map || !map->valid || map->nodes.empty() || map->leaves.empty()) return maxRange;
+  constexpr float kStep = 24.0f;
+  float prevDist = 0.0f;
+  for (float dist = 16.0f; dist <= maxRange; dist += kStep) {
+    if (bspPointIsSolid(*map, ox + dx * dist, oy + dy * dist, oz + dz * dist)) {
+      float lo = prevDist;
+      float hi = dist;
+      for (int it = 0; it < 6; ++it) {
+        const float mid = 0.5f * (lo + hi);
+        if (bspPointIsSolid(*map, ox + dx * mid, oy + dy * mid, oz + dz * mid)) hi = mid;
+        else lo = mid;
+      }
+      return hi;
+    }
+    prevDist = dist;
+  }
+  return maxRange;
+}
+
 } // namespace
 
 std::vector<BulletTracerSegment> buildBulletTracerSegments(
@@ -116,7 +157,8 @@ std::vector<BulletTracerSegment> buildBulletTracerSegments(
     std::int32_t sceneTick,
     double tickRate,
     const BulletTracerBuildRequest& request,
-    BulletTracerBuildStats* stats) {
+    BulletTracerBuildStats* stats,
+    const BspMap* bspMap) {
   std::vector<BulletTracerSegment> segments;
   BulletTracerBuildStats localStats{};
 
@@ -184,13 +226,16 @@ std::vector<BulletTracerSegment> buildBulletTracerSegments(
       rgb = kColorMiniCritGold;
     }
 
+    const float clippedRange = clipTracerRangeToBsp(
+      bspMap, event.origin.x, event.origin.y, event.origin.z,
+      forwardX, forwardY, forwardZ, kMaxRange);
     BulletTracerSegment segment{};
     segment.start[0] = event.origin.x;
     segment.start[1] = event.origin.y;
     segment.start[2] = event.origin.z;
-    segment.end[0] = event.origin.x + forwardX * kMaxRange;
-    segment.end[1] = event.origin.y + forwardY * kMaxRange;
-    segment.end[2] = event.origin.z + forwardZ * kMaxRange;
+    segment.end[0] = event.origin.x + forwardX * clippedRange;
+    segment.end[1] = event.origin.y + forwardY * clippedRange;
+    segment.end[2] = event.origin.z + forwardZ * clippedRange;
     segment.color[0] = rgb[0];
     segment.color[1] = rgb[1];
     segment.color[2] = rgb[2];

@@ -1187,6 +1187,12 @@
     std::int32_t reloadStartCrouched = -1;
     std::int32_t reloadLoopCrouched = -1;
     std::int32_t reloadEndCrouched = -1;
+    std::int32_t reloadStartAirborne = -1;
+    std::int32_t reloadLoopAirborne = -1;
+    std::int32_t reloadEndAirborne = -1;
+    std::string reloadStartAirborneLabel;
+    std::string reloadLoopAirborneLabel;
+    std::string reloadEndAirborneLabel;
     std::string attackPrimaryCrouchedLabel;
     std::string reloadStartCrouchedLabel;
     std::string reloadLoopCrouchedLabel;

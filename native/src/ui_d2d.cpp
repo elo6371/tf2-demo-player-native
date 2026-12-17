@@ -1036,6 +1036,10 @@ void composeWorkspace(const D2dWorkspaceInput& input, const WorkspaceLayout& lay
   model.povHeldTargetDead = input.povHeldTargetDead;
   model.povHeldTargetName = input.povHeldTargetName;
   model.povBannerElapsedMs = input.povBannerElapsedMs;
+  model.abLoopEnabled = input.abLoopEnabled;
+  model.abLoopStartTick = input.abLoopStartTick;
+  model.abLoopEndTick = input.abLoopEndTick;
+  model.tickBookmarks = input.tickBookmarks;
   model.serverToEntryOffset = 0;
   if (layout.anomalyList.valid()) {
     const auto fit = static_cast<std::size_t>(layout.anomalyList.h
@@ -1651,6 +1655,8 @@ struct D2dShellRuntime::Impl {
 
   int matchStatsScroll = 0;
   POINT matchStatsPointer{-1, -1};
+  std::vector<UiRectF> matchStatsHoverRects;
+  int lastMatchStatsHoverIndex = -1;
   enum class MatchStatsHitKind {
     PlayerExpand = 0,
     AnomalyBadge,
@@ -2584,6 +2590,30 @@ struct D2dShellRuntime::Impl {
       ? uiText(UiTextId::PanelColPlayer) : uiText(UiTextId::BroadcasterPrefix) + widenUtf8(model.broadcaster);
     text(FontSlot::Label, playerHeading, heading, UiPalette::Muted,
       DWRITE_TEXT_ALIGNMENT_LEADING);
+    // 6s/HL Medic Uber Advantage readout in panel header when both Medics are known.
+    int redBestUber = -1;
+    int bluBestUber = -1;
+    for (const auto& p : model.players) {
+      if (!p.alive || p.cls != 5 || !p.uberKnown) continue;
+      const int pct = std::clamp(static_cast<int>(p.uberPercent), 0, 100);
+      if (p.team == 2 && pct > redBestUber) redBestUber = pct;
+      else if (p.team == 3 && pct > bluBestUber) bluBestUber = pct;
+    }
+    if (redBestUber >= 0 && bluBestUber >= 0) {
+      const int diff = redBestUber - bluBestUber;
+      std::wstring advText;
+      const float* advCol = kTeamNeutralColour;
+      if (diff >= 5) {
+        advText = L"RED +" + std::to_wstring(diff) + L"%";
+        advCol = kTeamRedColour;
+      } else if (diff <= -5) {
+        advText = L"BLU +" + std::to_wstring(-diff) + L"%";
+        advCol = kTeamBluColour;
+      } else {
+        advText = uiEnglish() ? L"UBER EVEN" : L"Uber 均势";
+      }
+      textRgb(FontSlot::Small, advText, heading, advCol, DWRITE_TEXT_ALIGNMENT_TRAILING);
+    }
     const std::vector<UiRectF> rows = workspacePlayerRows(layout, model.players);
     for (std::size_t index = 0; index < rows.size(); ++index) {
       const D2dPlayerRow& player = model.players[index];
@@ -2643,8 +2673,11 @@ struct D2dShellRuntime::Impl {
           badgeRect, amber, DWRITE_TEXT_ALIGNMENT_TRAILING);
       }
       if (showUber) {
-        const UiRectF uberRect{row.x + row.w - 86.0f * scale, row.y, 40.0f * scale, row.h};
-        const std::wstring uberText = std::to_wstring(std::clamp(player.uberPercent, 0, 100)) + L"%";
+        const UiRectF uberRect{row.x + row.w - 94.0f * scale, row.y, 48.0f * scale, row.h};
+        const wchar_t* gunTag = player.medigunKind == 1 ? L"K "
+          : (player.medigunKind == 2 ? L"QF " : (player.medigunKind == 3 ? L"V " : L""));
+        const std::wstring uberText = std::wstring(gunTag)
+          + std::to_wstring(std::clamp(player.uberPercent, 0, 100)) + L"%";
         const bool fullUber = player.uberPercent >= 100 || player.uberActive;
         const bool darkTheme = uiThemeIsDark(uiTheme());
         const float uberColor[4] = {
@@ -2688,7 +2721,7 @@ struct D2dShellRuntime::Impl {
   std::size_t matchStatsMaxScroll(const UiRectF& host, float scale,
       const DemoMatchStats& stats) {
     const auto visible = static_cast<std::size_t>((std::max)(0.0f,
-      std::floor((host.h - 112.0f * scale) / (24.0f * scale))));
+      std::floor((host.h - 132.0f * scale) / (29.0f * scale))));
     std::size_t extra = 0;
     for (const auto& player : stats.players) {
       if (!isPlayerExpanded(player.userId)) continue;
@@ -2713,33 +2746,34 @@ struct D2dShellRuntime::Impl {
     for (const auto& p : stats.players) {
       if (p.kills > 0) ++killerRows;
     }
-    const std::size_t count = stats.players.size() + extra + 6
-      + (stats.rounds.empty() ? 0 : stats.rounds.size() + 2)
-      + (medicRows > 0 ? medicRows + 1 : 0)
-      + (killerRows > 0 ? killerRows + 2 : 0);
+    const std::size_t count = stats.players.size() + extra + 12
+      + (stats.rounds.empty() ? 0 : stats.rounds.size() + 3)
+      + (medicRows > 0 ? medicRows + 2 : 0)
+      + (killerRows > 0 ? killerRows + 3 : 0);
     return count > visible ? count - visible : 0;
   }
 
   void drawMatchStats(const UiRectF& host, float scale, const DemoMatchStats& stats,
       const std::wstring& map, const std::wstring& duration, double secondsPerTick = 1.0 / kResultTickRate) {
     matchStatsHits.clear();
-    const float margin = 12.0f * scale;
+    matchStatsHoverRects.clear();
+    const float margin = 20.0f * scale;
     const UiRectF panel{host.x + margin, host.y + margin, host.w - 2.0f * margin,
       host.h - 2.0f * margin};
     if (!panel.valid()) return;
     fill(panel, UiPalette::StatsPaper);
 
-    const float width = (std::min)(panel.w - 2.0f * margin, 940.0f * scale);
+    const float width = (std::min)(panel.w - 2.0f * margin, 1080.0f * scale);
     const float left = panel.x + (panel.w - width) * 0.5f;
     const float half = width * 0.5f;
-    const UiRectF title{left, panel.y + 4.0f * scale, width, 22.0f * scale};
+    const UiRectF title{left, panel.y + 6.0f * scale, width, 26.0f * scale};
     text(FontSlot::Label, map.empty() ? uiText(UiTextId::MatchStats) : uiText(UiTextId::MatchStatsMap) + map,
       {left, title.y, width * 0.68f, title.h}, UiPalette::StatsInk, DWRITE_TEXT_ALIGNMENT_LEADING);
     text(FontSlot::Small, duration,
       {left + width * 0.68f, title.y, width * 0.32f, title.h},
       UiPalette::StatsInk, DWRITE_TEXT_ALIGNMENT_TRAILING);
-    const float scoreY = title.bottom() + 4.0f * scale;
-    const float scoreHeight = 36.0f * scale;
+    const float scoreY = title.bottom() + 8.0f * scale;
+    const float scoreHeight = 42.0f * scale;
     fill({left, scoreY, half, scoreHeight}, UiPalette::StatsBlu);
     fill({left + half, scoreY, half, scoreHeight}, UiPalette::StatsRed);
     const auto scoreText = [&](const std::wstring& value, float x, float w,
@@ -2753,8 +2787,8 @@ struct D2dShellRuntime::Impl {
       DWRITE_TEXT_ALIGNMENT_LEADING);
     scoreText(L"RED", left + half * 1.5f, half * 0.5f - margin, DWRITE_TEXT_ALIGNMENT_TRAILING);
 
-    const float rowHeight = 24.0f * scale;
-    const float tableTop = panel.y + 76.0f * scale;
+    const float rowHeight = 29.0f * scale;
+    const float tableTop = scoreY + scoreHeight + 14.0f * scale;
     const float tableBottom = panel.bottom() - margin;
     const auto first = (std::min)(static_cast<std::size_t>(matchStatsScroll),
       matchStatsMaxScroll(host, scale, stats));
@@ -2778,8 +2812,10 @@ struct D2dShellRuntime::Impl {
       for (std::size_t column = 0; column < fields.size(); ++column) {
         const float cellWidth = width * fractions[column];
         const bool teamCell = column == 0 && team != UiPalette::StatsPaper;
-        if (teamCell) fill({x, y, cellWidth, rowHeight}, team);
-        if (column != 0) line(x, y, x, y + rowHeight, UiPalette::StatsRule, 1.0f);
+        if (teamCell) {
+          fill({x + 2.0f * scale, y + 3.0f * scale, (std::max)(4.0f, cellWidth - 4.0f * scale),
+            (std::max)(4.0f, rowHeight - 6.0f * scale)}, team);
+        }
         if (player && column == 2) {
           const float step = (std::min)(20.0f * scale, (cellWidth - 4.0f * scale) / static_cast<float>((std::max)(std::size_t{1},
             static_cast<std::size_t>(std::count_if(player->classes.begin() + 1, player->classes.end(),
@@ -2803,7 +2839,9 @@ struct D2dShellRuntime::Impl {
               text(FontSlot::Small, std::wstring(kPlayerClassNames[cls], 1), icon,
                 UiPalette::StatsInk, DWRITE_TEXT_ALIGNMENT_CENTER);
             }
-            if (UiRectF{iconX, y, step, rowHeight}.contains(
+            const UiRectF iconHit{iconX, y, step, rowHeight};
+            matchStatsHoverRects.push_back(iconHit);
+            if (iconHit.contains(
                 static_cast<float>(cursor.x), static_cast<float>(cursor.y))) {
               hovered = &detail;
               hoverPlayer = player;
@@ -2814,14 +2852,16 @@ struct D2dShellRuntime::Impl {
           }
         }
         const bool leading = column == lead;
-        const float inset = leading ? 7.0f * scale : 2.0f * scale;
+        const float inset = leading ? 10.0f * scale : 4.0f * scale;
         text(header ? FontSlot::Label : FontSlot::Small, fields[column],
           {x + inset, y, cellWidth - 2.0f * inset, rowHeight},
           teamCell ? UiPalette::StatsWhite : UiPalette::StatsInk,
           leading ? DWRITE_TEXT_ALIGNMENT_LEADING : DWRITE_TEXT_ALIGNMENT_CENTER);
         x += cellWidth;
       }
+      line(left, y + rowHeight, left + width, y + rowHeight, UiPalette::StatsRule, 1.0f);
     };
+    const auto spacer = [&]() { ++rowIndex; };
     const auto currentRowRect = [&](std::size_t targetRowIndex) -> UiRectF {
       if (targetRowIndex < first) return {};
       const float y = tableTop + static_cast<float>(targetRowIndex - first) * rowHeight;
@@ -2952,6 +2992,7 @@ struct D2dShellRuntime::Impl {
       }
     }
     // Section 2: Team Summary (logs.tf template: Team | Kills | Damage | Charges | Drops | Caps | Midfights)
+    spacer();
     heading(uiText(UiTextId::TeamSummary));
     constexpr std::array<float, 7> teamWidths{0.14f, 0.13f, 0.17f, 0.14f, 0.14f, 0.14f, 0.14f};
     row(std::array<std::wstring, 7>{
@@ -2973,6 +3014,7 @@ struct D2dShellRuntime::Impl {
     }
     // Section 3: Per-Round Breakdown (logs.tf template: Round | Length | Score | BLU K | RED K | BLU UC | RED UC | BLU DA | RED DA | Midfight)
     if (!stats.rounds.empty()) {
+      spacer();
       const std::wstring roundsTitle = std::wstring(uiText(UiTextId::Rounds))
         + (uiEnglish() ? L"  (Click to jump)" : L"  (点击跳转回合)");
       heading(roundsTitle.c_str());
@@ -3009,10 +3051,12 @@ struct D2dShellRuntime::Impl {
       if (p.healing > 0 || p.ubers > 0 || p.drops > 0) medics.push_back(&p);
     }
     if (!medics.empty()) {
+      spacer();
       heading(uiEnglish() ? L"Medic Stats & Heal Spread (logs.tf)" : L"医生详细统计与治疗分配 (logs.tf)");
       constexpr std::array<float, 4> medKvWidths{0.32f, 0.24f, 0.24f, 0.20f};
       constexpr std::array<float, 4> htWidths{0.44f, 0.18f, 0.22f, 0.16f};
       for (const auto* med : medics) {
+        if (med != medics.front()) spacer();
         const std::wstring healPerMin = (stats.healingRecorded && matchMinutes > 0.0)
           ? std::to_wstring(std::llround(med->healing / matchMinutes)) + L"/m" : L"—";
         const std::wstring buildText = med->avgUberBuildSec > 0.5
@@ -3073,6 +3117,7 @@ struct D2dShellRuntime::Impl {
           const auto tb = matrixTotal(*b);
           return ta != tb ? ta > tb : a->damage > b->damage;
         });
+        spacer();
         heading(uiEnglish() ? L"Class Matrix (logs.tf)" : L"兵种对战矩阵 (logs.tf)");
         // 3 clickable tabs
         const std::size_t tabRowIdx = rowIndex;
@@ -3491,6 +3536,7 @@ struct D2dShellRuntime::Impl {
     }
     // The strip and then the banner: the banner is composed over the tracks, so
     // painting it last is what keeps its buttons clickable-looking at the top.
+    std::wstring uberTooltip;
     if (model.tracksVisible && model.strip.focusValid) {
       drawHudShapes(model.strip.primitives, layout.scale);
     } else if (model.tracksVisible) {
@@ -3546,12 +3592,66 @@ struct D2dShellRuntime::Impl {
           const float uberDrop[4] = {1.0f, 0.30f, 0.24f, 0.96f};
           const float trackTop = layout.strip.y + pitch + 2.0f * scale;
           const float trackH = pitch - 4.0f * scale;
+          const bool pointerInStrip = layout.strip.contains(
+            static_cast<float>(workspaceTimelinePointer.x),
+            static_cast<float>(workspaceTimelinePointer.y));
+          float bestUberDist = 7.0f * scale;
           for (const auto& ue : ms->uberEvents) {
             const std::int32_t serverTick = ue.tick - model.serverToEntryOffset;
             if (serverTick < model.viewFrom || serverTick > model.viewTo) continue;
             const float frac = static_cast<float>(serverTick - model.viewFrom) / spanTicks;
             const float ux = strip.trackX0 + frac * w;
             fillRgb({ux - 1.0f * scale, trackTop, 2.5f * scale, trackH}, ue.dropped ? uberDrop : uberGold);
+            if (pointerInStrip) {
+              const float dist = std::fabs(static_cast<float>(workspaceTimelinePointer.x) - ux);
+              if (dist < bestUberDist) {
+                bestUberDist = dist;
+                const float tSec = model.timelineTickRate > 0.0
+                  ? static_cast<float>(ue.tick / model.timelineTickRate) : 0.0f;
+                std::wstring medicName;
+                for (const auto& mp : ms->players) {
+                  if (mp.userId == ue.medicUserId && !mp.name.empty()) {
+                    medicName = widenUtf8(mp.name);
+                    break;
+                  }
+                }
+                const wchar_t* teamTag = ue.team == 2 ? L"RED" : (ue.team == 3 ? L"BLU" : L"MED");
+                const wchar_t* kindTag = ue.dropped
+                  ? (uiEnglish() ? L"UBER DROP" : L"掉 Uber")
+                  : (uiEnglish() ? L"UBER" : L"交 Uber");
+                uberTooltip = (tSec > 0.0f ? formatDuration(tSec) : L"0:00") + L"  "
+                  + teamTag + (medicName.empty() ? L"" : (L" · " + medicName)) + L" · " + kindTag;
+              }
+            }
+          }
+        }
+      }
+      // A-B review loop highlight band & tick bookmark pins.
+      if (model.viewTo > model.viewFrom) {
+        const float spanTicks = static_cast<float>(model.viewTo - model.viewFrom);
+        const auto tickToX = [&](std::int32_t playbackTick) -> float {
+          const std::int32_t st = playbackTick - model.serverToEntryOffset;
+          return strip.trackX0 + (static_cast<float>(st - model.viewFrom) / spanTicks) * w;
+        };
+        if (model.abLoopStartTick >= 0 && model.abLoopEndTick > model.abLoopStartTick) {
+          const float ax = std::clamp(tickToX(model.abLoopStartTick), strip.trackX0, strip.trackX1);
+          const float bx = std::clamp(tickToX(model.abLoopEndTick), strip.trackX0, strip.trackX1);
+          if (bx > ax) {
+            const float bandCol[4] = {0.20f, 0.85f, 0.95f, model.abLoopEnabled ? 0.16f : 0.07f};
+            const float edgeCol[4] = {0.20f, 0.85f, 0.95f, model.abLoopEnabled ? 0.92f : 0.45f};
+            fillRgb({ax, layout.strip.y, bx - ax, layout.strip.h}, bandCol);
+            fillRgb({ax, layout.strip.y, 1.5f * scale, layout.strip.h}, edgeCol);
+            fillRgb({bx - 1.5f * scale, layout.strip.y, 1.5f * scale, layout.strip.h}, edgeCol);
+          }
+        }
+        if (!model.tickBookmarks.empty()) {
+          const float bmCol[4] = {0.22f, 0.92f, 0.98f, 0.95f};
+          for (const std::int32_t bmTick : model.tickBookmarks) {
+            const std::int32_t st = bmTick - model.serverToEntryOffset;
+            if (st < model.viewFrom || st > model.viewTo) continue;
+            const float bx = tickToX(bmTick);
+            fillRgb({bx - 1.0f * scale, layout.strip.y, 2.0f * scale, layout.strip.h}, bmCol);
+            fillRgb({bx - 3.5f * scale, layout.strip.y, 7.0f * scale, 4.0f * scale}, bmCol);
           }
         }
       }
@@ -3601,7 +3701,8 @@ struct D2dShellRuntime::Impl {
       }
     }
     if (model.review.active) drawHudShapes(model.review.primitives, layout.scale);
-    const std::wstring& activeTooltip = !model.killTooltip.empty() ? model.killTooltip : model.roundTooltip;
+    const std::wstring& activeTooltip = !uberTooltip.empty() ? uberTooltip
+      : (!model.killTooltip.empty() ? model.killTooltip : model.roundTooltip);
     if (!activeTooltip.empty()) {
       const float scale = layout.scale;
       const float width = (std::min)(layout.strip.w, 450.0f * scale);
@@ -3639,7 +3740,8 @@ struct D2dShellRuntime::Impl {
       const auto properties = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
         D2D1::PixelFormat(), 96.0f, 96.0f);
       if (FAILED(factory->CreateHwndRenderTarget(properties,
-            D2D1::HwndRenderTargetProperties(popup, size), statsTarget.GetAddressOf()))) return;
+            D2D1::HwndRenderTargetProperties(popup, size, D2D1_PRESENT_OPTIONS_IMMEDIATELY),
+            statsTarget.GetAddressOf()))) return;
       for (int index = 0; index < static_cast<int>(UiPalette::Count); ++index) {
         if (FAILED(statsTarget->CreateSolidColorBrush(paletteBrush(static_cast<UiPalette>(index)),
               statsBrushes[index].GetAddressOf()))) {
@@ -3704,14 +3806,29 @@ struct D2dShellRuntime::Impl {
         TRACKMOUSEEVENT track{sizeof(TRACKMOUSEEVENT), TME_LEAVE, popup, 0};
         self->matchStatsMouseTracking = TrackMouseEvent(&track) != FALSE;
       }
-      self->matchStatsPointer = {static_cast<LONG>(static_cast<short>(LOWORD(lp))), static_cast<LONG>(static_cast<short>(HIWORD(lp)))};
-      InvalidateRect(popup, nullptr, FALSE);
+      const float mx = static_cast<float>(static_cast<short>(LOWORD(lp)));
+      const float my = static_cast<float>(static_cast<short>(HIWORD(lp)));
+      self->matchStatsPointer = {static_cast<LONG>(mx), static_cast<LONG>(my)};
+      int hoverIdx = -1;
+      for (std::size_t i = 0; i < self->matchStatsHoverRects.size(); ++i) {
+        if (self->matchStatsHoverRects[i].contains(mx, my)) {
+          hoverIdx = static_cast<int>(i);
+          break;
+        }
+      }
+      if (hoverIdx != self->lastMatchStatsHoverIndex) {
+        self->lastMatchStatsHoverIndex = hoverIdx;
+        InvalidateRect(popup, nullptr, FALSE);
+      }
       return 0;
     }
     case WM_MOUSELEAVE:
       self->matchStatsMouseTracking = false;
       self->matchStatsPointer = {-1, -1};
-      InvalidateRect(popup, nullptr, FALSE);
+      if (self->lastMatchStatsHoverIndex != -1) {
+        self->lastMatchStatsHoverIndex = -1;
+        InvalidateRect(popup, nullptr, FALSE);
+      }
       return 0;
     case WM_MOUSEWHEEL:
       self->matchStatsScroll = (std::max)(0,
@@ -3819,10 +3936,12 @@ struct D2dShellRuntime::Impl {
     if (!GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
     const RECT& area = monitor.rcWork;
     const UINT dpi = GetDpiForWindow(owner);
-    const int width = (std::min)(MulDiv(940, dpi, 96), static_cast<int>(area.right - area.left));
-    const int height = (std::min)(MulDiv(590, dpi, 96), static_cast<int>(area.bottom - area.top));
+    const int width = (std::min)(MulDiv(1160, dpi, 96), static_cast<int>(area.right - area.left));
+    const int height = (std::min)(MulDiv(760, dpi, 96), static_cast<int>(area.bottom - area.top));
     matchStatsScroll = 0;
     expandedMatchPlayers.clear();
+    matchStatsHoverRects.clear();
+    lastMatchStatsHoverIndex = -1;
     matchStatsPointer = {-1, -1};
     matchStatsWindow = CreateWindowExW(WS_EX_TOOLWINDOW, className, uiText(UiTextId::MatchStats),
       WS_OVERLAPPEDWINDOW, area.left + (area.right - area.left - width) / 2,
