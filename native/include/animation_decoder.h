@@ -114,6 +114,15 @@ struct AnimationPoseParam {
   float loop = 0.0f;
 };
 
+struct AnimationAutoLayer {
+  std::int32_t sequence = -1;
+  std::int32_t flags = 0;
+  float start = 0.0f;
+  float peak = 0.0f;
+  float tail = 1.0f;
+  float end = 1.0f;
+};
+
 struct AnimationSequence {
   std::string label;
   std::int32_t flags = 0;
@@ -128,6 +137,7 @@ struct AnimationSequence {
   AnimationWeightList weights;
   float fadeInSeconds = 0.0f;
   float fadeOutSeconds = 0.0f;
+  std::vector<AnimationAutoLayer> autoLayers;
 };
 
 struct AnimationModel {

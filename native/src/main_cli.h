@@ -127,6 +127,7 @@ inline bool g_cliGestureLayer = true;
 // is an alias of the historical `basic`. The settings file's `cosmetics` key
 // (default true) supplies the startup value when no switch is passed.
 inline bool g_cliCosmetics = true;
+inline bool g_cliHalloweenCosmetics = true;
 // A13: play weapon switch holster/deploy animation on m_hWeapon change using
 // sequence frameCount/fps from AnimationBinding::anims; --switch-animation off
 // keeps findViewModelAnimationInput's direct sequence/cycle path.

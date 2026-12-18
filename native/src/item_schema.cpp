@@ -242,6 +242,7 @@ std::unique_ptr<ItemSchema> ItemSchema::load(const std::filesystem::path& path,
       entry.extraWearable = value(&prefab, "extra_wearable");
       entry.extraWearableVm = value(&prefab, "extra_wearable_vm");
       entry.prefab = value(&prefab, "prefab");
+      entry.holidayRestriction = value(&prefab, "holiday_restriction");
       collectValues(child(prefab, "model_player_per_class"), entry.modelPlayerPerClass);
       collectLeaves(child(prefab, "visuals"), {}, entry.visuals);
       schema->prefabs_[prefab.key] = std::move(entry);
@@ -264,12 +265,14 @@ std::unique_ptr<ItemSchema> ItemSchema::load(const std::filesystem::path& path,
       auto& section = declarations.sections[i];
       const auto base = std::find(kBodygroupVisualSections.begin(),
         kBodygroupVisualSections.begin() + i, section.base);
-      // A team block replaces the generic visuals unless it copies a named base.
+      // Inherit generic visuals player_bodygroups into team blocks unless explicitly overridden.
       if (!section.present && i != 0) {
         section.rules = declarations.sections[0].rules;
       } else if (base != kBodygroupVisualSections.begin() + i) {
         const auto& inherited = declarations.sections[base - kBodygroupVisualSections.begin()].rules;
         section.rules.insert(inherited.begin(), inherited.end());
+      } else if (i != 0 && !declarations.sections[0].rules.empty()) {
+        section.rules.insert(declarations.sections[0].rules.begin(), declarations.sections[0].rules.end());
       }
       for (const auto& [name, state] : section.rules) bodygroups.teams[i].push_back({name, state});
     }
@@ -294,6 +297,7 @@ std::unique_ptr<ItemSchema> ItemSchema::load(const std::filesystem::path& path,
     entry.extraWearable = value(&item, "extra_wearable");
     entry.extraWearableVm = value(&item, "extra_wearable_vm");
     entry.prefab = value(&item, "prefab");
+    entry.holidayRestriction = value(&item, "holiday_restriction");
     collectValues(child(item, "model_player_per_class"), entry.modelPlayerPerClass);
     collectLeaves(child(item, "visuals"), {}, entry.visuals);
     auto readSkin = [](const Node* block) -> int {
@@ -361,6 +365,39 @@ ItemSchemaModelCandidates ItemSchema::modelCandidates(int itemDefinitionIndex) c
   result.modelWorld = std::move(merged.modelWorld);
   result.modelPlayerPerClass = std::move(merged.modelPlayerPerClass);
   return result;
+}
+
+std::string ItemSchema::holidayRestriction(int itemDefinitionIndex) const {
+  const auto found = entries_.find(itemDefinitionIndex);
+  if (found == entries_.end()) return {};
+  if (!found->second.holidayRestriction.empty()) return found->second.holidayRestriction;
+  std::vector<std::string> queue;
+  const auto append = [&](const std::string& val) {
+    std::size_t start = 0;
+    while (start < val.size()) {
+      while (start < val.size() && std::isspace(static_cast<unsigned char>(val[start]))) ++start;
+      const auto end = val.find_first_of(" \t\r\n", start);
+      if (start < val.size()) queue.push_back(val.substr(start, end == std::string::npos ? end : end - start));
+      if (end == std::string::npos) break;
+      start = end;
+    }
+  };
+  append(found->second.prefab);
+  for (std::size_t i = 0; i < queue.size() && i < 32; ++i) {
+    const auto prefab = prefabs_.find(queue[i]);
+    if (prefab == prefabs_.end()) continue;
+    if (!prefab->second.holidayRestriction.empty()) return prefab->second.holidayRestriction;
+    append(prefab->second.prefab);
+  }
+  return {};
+}
+
+bool ItemSchema::isHalloweenRestricted(int itemDefinitionIndex) const {
+  std::string h = holidayRestriction(itemDefinitionIndex);
+  for (char& ch : h) {
+    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+  }
+  return h.find("halloween") != std::string::npos || h.find("fullmoon") != std::string::npos;
 }
 
 std::vector<PlayerBodygroupRule> ItemSchema::playerBodygroups(int itemDefinitionIndex, int team, int style) const {

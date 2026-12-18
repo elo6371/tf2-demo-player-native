@@ -235,6 +235,7 @@ struct RenderSettings {
   // already carried the key (the "asked" rule in settings_store.cpp) -- so an
   // old ini does not gain a key for a run that never touched the toggle.
   bool cosmetics = true;
+  bool halloweenCosmetics = true;
 
   // ---- T105 (2026-11-21): the model lighting switch ------------------------
   //

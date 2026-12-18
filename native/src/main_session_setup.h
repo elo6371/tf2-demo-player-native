@@ -383,6 +383,8 @@
   }
   persistent.render.cosmetics = tf2::native::main_internal::g_cliCosmetics;
   if (cosmeticsCliGiven) persistent.cosmeticsGiven = true;
+  tf2::native::main_internal::g_cliHalloweenCosmetics = persistent.render.halloweenCosmetics;
+  persistent.features.halloweenCosmetics = persistent.render.halloweenCosmetics;
   if (worldSpecularGiven) persistent.render.specular = worldSpecularRequested;
   if (worldBumpGiven) persistent.render.bumpMapping = worldBumpRequested;
   if (worldMaterialBumpGiven) persistent.render.materialBump = worldMaterialBumpRequested;
@@ -532,6 +534,7 @@
     settingsBindings.switchAnimation = &tf2::native::main_internal::g_cliSwitchAnimation;
     settingsBindings.bulletTracer = &tf2::native::main_internal::g_cliBulletTracer;
     settingsBindings.cosmetics = &tf2::native::main_internal::g_cliCosmetics;
+    settingsBindings.halloweenCosmetics = &tf2::native::main_internal::g_cliHalloweenCosmetics;
     settingsBindings.onToggled = [&settingsBindings](
         const char* key, bool value, bool saved) {
       const int switchRuntime = settingsBindings.switchAnimation

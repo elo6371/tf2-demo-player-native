@@ -103,14 +103,11 @@ WearableBoneMerge buildWearableBoneMatrices(
 
   merge.matrices.assign(wearableBones.size(), kIdentityColumnMajor);
   std::vector<bool> followsOwner(wearableBones.size(), false);
+  bool hasFallbackSkin = false;
+  std::array<float, 16> fallbackSkin = kIdentityColumnMajor;
   for (std::size_t i = 0; i < wearableBones.size(); ++i) {
     const WearableBoneBinding& bone = wearableBones[i];
-    // The second factor of the skinning formula, taken EXACTLY as stored: the
-    // wearable's own inverse bind, mapping its bind-pose model space into this
-    // bone's space. Not inverted -- see the note above.
     if (!bone.poseToBoneValid || !finiteTransform(bone.poseToBone)) {
-      // No usable inverse bind: identity, counted. The vertex stays where the
-      // wearable's own bind pose puts it rather than being flung by a guess.
       ++merge.invalidBones;
       continue;
     }
@@ -120,8 +117,6 @@ WearableBoneMerge buildWearableBoneMatrices(
     if (found == ownerIndexByName.end()) {
       const auto parent = static_cast<std::size_t>(bone.parent);
       if (parent < i && followsOwner[parent]) {
-        // Keeping the child's bind-local transform under its posed parent
-        // gives the same skin matrix: posedParent * inverseBindParent.
         merge.matrices[i] = merge.matrices[parent];
         followsOwner[i] = true;
         ++merge.mergedBones;
@@ -155,8 +150,20 @@ WearableBoneMerge buildWearableBoneMatrices(
       continue;
     }
     merge.matrices[i] = columnMajor;
+    if (!hasFallbackSkin) {
+      fallbackSkin = columnMajor;
+      hasFallbackSkin = true;
+    }
     followsOwner[i] = true;
     ++merge.mergedBones;
+  }
+  if (hasFallbackSkin && merge.bindPoseBones > 0 && merge.mergedBones > merge.bindPoseBones) {
+    for (std::size_t i = 0; i < wearableBones.size(); ++i) {
+      if (!followsOwner[i]) {
+        const auto parent = static_cast<std::size_t>(wearableBones[i].parent);
+        merge.matrices[i] = (parent < i && followsOwner[parent]) ? merge.matrices[parent] : fallbackSkin;
+      }
+    }
   }
   merge.ownerPoseAvailable = true;
   merge.reason = merge.mergedBones == 0 ? "no-bone-name-matched"

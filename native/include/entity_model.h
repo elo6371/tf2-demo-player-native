@@ -201,7 +201,8 @@ public:
     const std::vector<EntityState>& statesByIndex,
     const std::vector<ServerClassSchema>& classSchemas = {},
     std::size_t maxInstances = kMaxInstances,
-    const EntityFieldCache* fieldCache = nullptr);
+    const EntityFieldCache* fieldCache = nullptr,
+    const std::unordered_map<std::uint16_t, std::string>* modelPrecache = nullptr);
 };
 
 // ---- CA-02c: the duplicate-slot ranking, published as one rule --------------

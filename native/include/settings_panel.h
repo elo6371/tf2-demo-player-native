@@ -21,6 +21,7 @@ inline constexpr int kSettingsLabelTitle = 4406;
 inline constexpr int kSettingsLabelHint = 4407;
 inline constexpr int kSettingsButtonReset = 4408;
 inline constexpr int kSettingsButtonApply = 4409;
+inline constexpr int kSettingsCheckHalloweenCosmetics = 4410;
 
 struct SettingsRect {
   int x = 0;
@@ -37,6 +38,7 @@ struct SettingsPanelLayout {
   SettingsRect switchAnimation;
   SettingsRect bulletTracer;
   SettingsRect cosmetics;
+  SettingsRect halloweenCosmetics;
   SettingsRect hint;
   SettingsRect resetButton;
   SettingsRect applyButton;
@@ -58,6 +60,7 @@ struct SettingsRuntimeBindings {
   bool* switchAnimation = nullptr;
   bool* bulletTracer = nullptr;
   bool* cosmetics = nullptr;
+  bool* halloweenCosmetics = nullptr;
   // Optional hook for CosmeticsMode or extra runtime sync on cosmetics toggle.
   std::function<void(bool)> onCosmeticsChanged;
   // Optional notification invoked after each checkbox toggle + saveSettings().

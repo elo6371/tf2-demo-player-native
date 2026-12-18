@@ -239,6 +239,8 @@ PersistentSettings loadSettings() {
   // by the save path below (the same "asked" rule as the two knobs above).
   result.render.cosmetics = readBool(file, L"cosmetics", true);
   result.cosmeticsGiven = hasKey(file, L"cosmetics");
+  result.render.halloweenCosmetics = readBool(file, L"halloweenCosmetics", true);
+  result.halloweenCosmeticsGiven = hasKey(file, L"halloweenCosmetics");
   // T52: the overlay's two keys. They are read here, with everything else, so a
   // gate that pins its own settings file makes the COMPILED default the input --
   // "no stored value" is then reachable from a gate instead of being whatever
@@ -274,10 +276,13 @@ PersistentSettings loadSettings() {
     readBool(file, L"bulletTracer", result.features.bulletTracer);
   result.features.cosmetics =
     readBool(file, L"cosmetics", result.features.cosmetics);
+  result.features.halloweenCosmetics =
+    readBool(file, L"halloweenCosmetics", result.features.halloweenCosmetics);
   result.firstPersonBundleGiven = hasKey(file, L"firstPersonBundle");
   result.switchAnimationGiven = hasKey(file, L"switchAnimation");
   result.bulletTracerGiven = hasKey(file, L"bulletTracer");
   result.cosmeticsGiven = hasKey(file, L"cosmetics");
+  result.halloweenCosmeticsGiven = hasKey(file, L"halloweenCosmetics");
   result.detection.rapidFireEnabled =
     readSectionInt(file, kDetectionSection, L"rapidFireEnabled", 0) != 0;
   result.detection.sharpTurnDegPerTick = static_cast<double>(
@@ -383,6 +388,8 @@ bool saveSettings(const PersistentSettings& settings) {
       // predicate that still persists an explicit --cosmetics off.
       || (settings.cosmeticsGiven
           && !writeBool(temporary, L"cosmetics", render.cosmetics))
+      || (settings.halloweenCosmeticsGiven
+          && !writeBool(temporary, L"halloweenCosmetics", render.halloweenCosmetics))
       // CA-04/N18 (task-25): the same "asked" rule as the two knobs above, with
       // "asked" = the switch is on OR the file already carries the key. A run that
       // never touched these switches, on a file that never carried the keys, leaves
@@ -406,6 +413,8 @@ bool saveSettings(const PersistentSettings& settings) {
           && !writeBool(temporary, L"bulletTracer", settings.features.bulletTracer))
       || ((settings.cosmeticsGiven || hasKey(file, L"cosmetics"))
           && !writeBool(temporary, L"cosmetics", settings.features.cosmetics))
+      || ((settings.halloweenCosmeticsGiven || hasKey(file, L"halloweenCosmetics"))
+          && !writeBool(temporary, L"halloweenCosmetics", settings.features.halloweenCosmetics))
       // T52: the overlay's two keys, written here so there is ONE ini writer. A
       // second writer racing this one is how a settings file ends up with half of
       // one round's keys.

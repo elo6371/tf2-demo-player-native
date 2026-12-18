@@ -28,8 +28,8 @@ struct SettingsControlHook {
 
 constexpr int kSettingsFocusOrder[] = {
   kSettingsCheckFirstPerson, kSettingsCheckSwitchAnim, kSettingsCheckBulletTracer,
-  kSettingsCheckCosmetics, kSettingsButtonReset, kSettingsButtonApply,
-  kSettingsButtonClose
+  kSettingsCheckCosmetics, kSettingsCheckHalloweenCosmetics, kSettingsButtonReset,
+  kSettingsButtonApply, kSettingsButtonClose
 };
 constexpr int kSettingsFocusCount =
   static_cast<int>(sizeof(kSettingsFocusOrder) / sizeof(kSettingsFocusOrder[0]));
@@ -44,6 +44,7 @@ struct SettingsDialogState {
   HWND switchAnimCheck = nullptr;
   HWND bulletTracerCheck = nullptr;
   HWND cosmeticsCheck = nullptr;
+  HWND halloweenCosmeticsCheck = nullptr;
   HWND hintLabel = nullptr;
   HWND resetButton = nullptr;
   HWND applyButton = nullptr;
@@ -67,7 +68,7 @@ void applyFontToControls(const SettingsDialogState& state, HFONT font) {
   if (!font) return;
   const HWND controls[] = {
     state.titleLabel, state.firstPersonCheck, state.switchAnimCheck,
-    state.bulletTracerCheck, state.cosmeticsCheck, state.hintLabel,
+    state.bulletTracerCheck, state.cosmeticsCheck, state.halloweenCosmeticsCheck, state.hintLabel,
     state.resetButton, state.applyButton, state.closeButton
   };
   for (HWND control : controls) {
@@ -86,6 +87,7 @@ void applyLayoutToDialog(HWND dialog, SettingsDialogState& state, float dpiScale
   move(state.switchAnimCheck, plan.switchAnimation);
   move(state.bulletTracerCheck, plan.bulletTracer);
   move(state.cosmeticsCheck, plan.cosmetics);
+  move(state.halloweenCosmeticsCheck, plan.halloweenCosmetics);
   move(state.hintLabel, plan.hint);
   move(state.resetButton, plan.resetButton);
   move(state.applyButton, plan.applyButton);
@@ -105,6 +107,7 @@ void syncCheckboxesFromState(const SettingsDialogState& state) {
   setCheck(state.switchAnimCheck, features.switchAnimation);
   setCheck(state.bulletTracerCheck, features.bulletTracer);
   setCheck(state.cosmeticsCheck, features.cosmetics);
+  setCheck(state.halloweenCosmeticsCheck, features.halloweenCosmetics);
 }
 
 bool applyCheckboxToggle(SettingsDialogState& state, int id, bool checked) {
@@ -135,10 +138,18 @@ bool applyCheckboxToggle(SettingsDialogState& state, int id, bool checked) {
     break;
   case kSettingsCheckCosmetics:
     persistent.features.cosmetics = checked;
+    persistent.render.cosmetics = checked;
     persistent.cosmeticsGiven = true;
     if (bindings.cosmetics) *bindings.cosmetics = checked;
     if (bindings.onCosmeticsChanged) bindings.onCosmeticsChanged(checked);
     keyName = "cosmetics";
+    break;
+  case kSettingsCheckHalloweenCosmetics:
+    persistent.features.halloweenCosmetics = checked;
+    persistent.render.halloweenCosmetics = checked;
+    persistent.halloweenCosmeticsGiven = true;
+    if (bindings.halloweenCosmetics) *bindings.halloweenCosmetics = checked;
+    keyName = "halloweenCosmetics";
     break;
   default:
     return false;
@@ -171,6 +182,7 @@ void stageCompiledDefaults(SettingsDialogState& state) {
   setCheckboxChecked(state.switchAnimCheck, defaults.switchAnimation);
   setCheckboxChecked(state.bulletTracerCheck, defaults.bulletTracer);
   setCheckboxChecked(state.cosmeticsCheck, defaults.cosmetics);
+  setCheckboxChecked(state.halloweenCosmeticsCheck, defaults.halloweenCosmetics);
 }
 
 // Returns true when the key was consumed. Tab/arrows move focus; Enter applies
@@ -266,6 +278,8 @@ LRESULT CALLBACK settingsDialogProc(HWND hwnd, UINT message, WPARAM wParam, LPAR
       BS_AUTOCHECKBOX | WS_TABSTOP, kSettingsCheckBulletTracer, plan.bulletTracer);
     state->cosmeticsCheck = make(L"BUTTON", L"Player cosmetics",
       BS_AUTOCHECKBOX | WS_TABSTOP, kSettingsCheckCosmetics, plan.cosmetics);
+    state->halloweenCosmeticsCheck = make(L"BUTTON", L"Halloween cosmetics",
+      BS_AUTOCHECKBOX | WS_TABSTOP, kSettingsCheckHalloweenCosmetics, plan.halloweenCosmetics);
     state->hintLabel = make(L"STATIC", L"Changes apply immediately; Reset stages defaults",
       SS_LEFT, kSettingsLabelHint, plan.hint);
     state->resetButton = make(L"BUTTON", L"Reset to defaults",
@@ -279,7 +293,7 @@ LRESULT CALLBACK settingsDialogProc(HWND hwnd, UINT message, WPARAM wParam, LPAR
     syncCheckboxesFromState(*state);
     const HWND interactive[] = {
       state->firstPersonCheck, state->switchAnimCheck, state->bulletTracerCheck,
-      state->cosmeticsCheck, state->resetButton, state->applyButton,
+      state->cosmeticsCheck, state->halloweenCosmeticsCheck, state->resetButton, state->applyButton,
       state->closeButton
     };
     for (HWND control : interactive) installControlHook(*state, control);
@@ -413,6 +427,8 @@ SettingsPanelLayout planSettingsPanelLayout(float dpiScale) {
   plan.bulletTracer = {margin, y, rowWidth, checkHeight};
   y += checkHeight + gap;
   plan.cosmetics = {margin, y, rowWidth, checkHeight};
+  y += checkHeight + gap;
+  plan.halloweenCosmetics = {margin, y, rowWidth, checkHeight};
   y += checkHeight + scaleDip(12, scale);
   plan.hint = {margin, y, rowWidth, hintHeight};
   y += hintHeight + scaleDip(14, scale);
@@ -466,7 +482,8 @@ int applySettingsPanelChanges(HWND dialog) {
     {kSettingsCheckFirstPerson, state->firstPersonCheck, features.firstPersonBundle},
     {kSettingsCheckSwitchAnim, state->switchAnimCheck, features.switchAnimation},
     {kSettingsCheckBulletTracer, state->bulletTracerCheck, features.bulletTracer},
-    {kSettingsCheckCosmetics, state->cosmeticsCheck, features.cosmetics}
+    {kSettingsCheckCosmetics, state->cosmeticsCheck, features.cosmetics},
+    {kSettingsCheckHalloweenCosmetics, state->halloweenCosmeticsCheck, features.halloweenCosmetics}
   };
   int applied = 0;
   for (const Staged& item : staged) {
@@ -584,6 +601,7 @@ HWND settingsPanelControl(HWND dialog, int controlId) {
   case kSettingsCheckSwitchAnim: return state->switchAnimCheck;
   case kSettingsCheckBulletTracer: return state->bulletTracerCheck;
   case kSettingsCheckCosmetics: return state->cosmeticsCheck;
+  case kSettingsCheckHalloweenCosmetics: return state->halloweenCosmeticsCheck;
   case kSettingsLabelHint: return state->hintLabel;
   case kSettingsButtonReset: return state->resetButton;
   case kSettingsButtonApply: return state->applyButton;
@@ -600,6 +618,7 @@ void applyFeatureSettingsToRuntime(const FeatureSettings& features,
   if (bindings.switchAnimation) *bindings.switchAnimation = features.switchAnimation;
   if (bindings.bulletTracer) *bindings.bulletTracer = features.bulletTracer;
   if (bindings.cosmetics) *bindings.cosmetics = features.cosmetics;
+  if (bindings.halloweenCosmetics) *bindings.halloweenCosmetics = features.halloweenCosmetics;
   if (bindings.onCosmeticsChanged) bindings.onCosmeticsChanged(features.cosmetics);
 }
 
@@ -619,6 +638,9 @@ void applyGivenFeatureSettingsToRuntime(const PersistentSettings& persistent,
   if (persistent.cosmeticsGiven) {
     if (bindings.cosmetics) *bindings.cosmetics = persistent.features.cosmetics;
     if (bindings.onCosmeticsChanged) bindings.onCosmeticsChanged(persistent.features.cosmetics);
+  }
+  if (persistent.halloweenCosmeticsGiven && bindings.halloweenCosmetics) {
+    *bindings.halloweenCosmetics = persistent.features.halloweenCosmetics;
   }
 }
 
@@ -685,6 +707,7 @@ constexpr int kWorkspaceWater = 4552;
 constexpr int kWorkspaceWorldLights = 4553;
 constexpr int kWorkspaceTrajHigh = 4554;
 constexpr int kWorkspaceRapidFire = 4555;
+constexpr int kWorkspaceHalloweenCosmetics = 4556;
 
 int aaComboIndex(int aa) {
   if (aa >= 8) return 3;
@@ -750,7 +773,8 @@ const UiTextId kPageNames[] = {UiTextId::Graphics, UiTextId::Playback, UiTextId:
 
 constexpr std::array kWorkspaceToggles{kWorkspaceVsync, kWorkspaceKills, kWorkspaceDamage,
   kWorkspaceTrails, kWorkspaceBullets, kFullscreenMinimap, kWorkspaceCosmetics,
-  kWorkspaceSky3d, kWorkspaceWater, kWorkspaceWorldLights, kWorkspaceTrajHigh, kWorkspaceRapidFire};
+  kWorkspaceSky3d, kWorkspaceWater, kWorkspaceWorldLights, kWorkspaceTrajHigh, kWorkspaceRapidFire,
+  kWorkspaceHalloweenCosmetics};
 
 void paintRoundedRect(HDC dc, const RECT& r, int radius, COLORREF fill, COLORREF border) {
   HBRUSH br = CreateSolidBrush(fill);
@@ -859,7 +883,7 @@ LRESULT CALLBACK shortcutEditorProc(HWND dialog, UINT message, WPARAM wp, LPARAM
         kWorkspaceTexDetailLabel, kWorkspaceTexDetail, kWorkspaceAnisoLabel, kWorkspaceAniso,
         kWorkspaceModelLodLabel, kWorkspaceModelLod, kWorkspaceSky3d, kWorkspaceWater, kWorkspaceWorldLights, kWorkspaceTrajHigh, kWorkspaceLivePerf},
       {kWorkspaceKills},
-      {kWorkspaceDamage, kWorkspaceTrails, kWorkspaceBullets, kFullscreenMinimap, kWorkspaceCosmetics, kWorkspaceLanguageLabel, kWorkspaceLanguage},
+      {kWorkspaceDamage, kWorkspaceTrails, kWorkspaceBullets, kFullscreenMinimap, kWorkspaceCosmetics, kWorkspaceHalloweenCosmetics, kWorkspaceLanguageLabel, kWorkspaceLanguage},
       {kWorkspaceVolumeLabel, kWorkspaceVolume, kHitFeedbackVolumeLabel, kHitFeedbackVolume, kWorkspaceVolumeSlider, kHitFeedbackVolumeSlider},
       {kWorkspaceShortcutLabel, kShortcutActions, kWorkspaceChordLabel, kShortcutChord, kShortcutApply},
       {kWorkspaceDetection, kWorkspaceRapidFire},
@@ -922,12 +946,11 @@ LRESULT CALLBACK shortcutEditorProc(HWND dialog, UINT message, WPARAM wp, LPARAM
         kWorkspacePage + i, 0, 52 + i * 38, 150, 38);
     }
     const HWND search = child(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL,
-      kWorkspaceSearch, 535, 9, 230, 28);
+      kWorkspaceSearch, 565, 9, 246, 28);
     SendMessageW(search, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(uiText(UiTextId::SearchSettings)));
     child(0, L"STATIC", uiText(UiTextId::ToolSettings), 0, kWorkspaceHeading, 16, 13, 150, 24);
     child(0, L"STATIC", uiText(kPageNames[editor->page]), 0,
       kWorkspaceSection, 169, 61, 630, 22);
-    child(0, L"BUTTON", L"×", WS_TABSTOP | BS_OWNERDRAW, IDCANCEL, 777, 8, 34, 30);
     child(0, L"STATIC", uiText(UiTextId::Quality), 0, kWorkspaceQualityLabel, 170, 103, 280, 26);
     child(0, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST, kWorkspaceQuality, 584, 98, 216, 116);
     SendDlgItemMessageW(dialog, kWorkspaceQuality, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(uiText(UiTextId::DefaultQuality)));
@@ -1030,8 +1053,9 @@ LRESULT CALLBACK shortcutEditorProc(HWND dialog, UINT message, WPARAM wp, LPARAM
     child(0, L"STATIC", L"", 0, kShortcutStatus, 16, 529, 650, 26);
     toggle(kFullscreenMinimap, UiTextId::FullscreenMinimap, 214, fullscreenMinimapPreference());
     toggle(kWorkspaceCosmetics, UiTextId::PlayerCosmetics, 254, render.cosmetics);
-    child(0, L"STATIC", uiText(UiTextId::LanguageLabel), 0, kWorkspaceLanguageLabel, 170, 304, 360, 28);
-    child(0, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST, kWorkspaceLanguage, 584, 298, 216, 116);
+    toggle(kWorkspaceHalloweenCosmetics, UiTextId::HalloweenCosmetics, 294, render.halloweenCosmetics);
+    child(0, L"STATIC", uiText(UiTextId::LanguageLabel), 0, kWorkspaceLanguageLabel, 170, 344, 360, 28);
+    child(0, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST, kWorkspaceLanguage, 584, 338, 216, 116);
     SendDlgItemMessageW(dialog, kWorkspaceLanguage, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(uiText(UiTextId::LanguageChinese)));
     SendDlgItemMessageW(dialog, kWorkspaceLanguage, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"English"));
     SendDlgItemMessageW(dialog, kWorkspaceLanguage, CB_SETCURSEL, uiEnglish() ? 1 : 0, 0);
@@ -1217,6 +1241,7 @@ LRESULT CALLBACK shortcutEditorProc(HWND dialog, UINT message, WPARAM wp, LPARAM
         {kWorkspaceDetection, UiTextId::DetectionHelp}, {kWorkspaceShortcutLabel, UiTextId::Action},
         {kWorkspaceChordLabel, UiTextId::Shortcuts}, {kFullscreenMinimap, UiTextId::FullscreenMinimap},
         {kWorkspaceCosmetics, UiTextId::PlayerCosmetics},
+        {kWorkspaceHalloweenCosmetics, UiTextId::HalloweenCosmetics},
         {kShortcutApply, UiTextId::Save}, {kWorkspaceLanguageLabel, UiTextId::LanguageLabel},
         {kDemoCacheLabel, UiTextId::DemoCacheFolder}, {kDemoCacheSave, UiTextId::Save},
         {kWorkspaceAntiAliasingLabel, UiTextId::AntiAliasingLabel},
@@ -1304,6 +1329,7 @@ LRESULT CALLBACK shortcutEditorProc(HWND dialog, UINT message, WPARAM wp, LPARAM
         || (id == kWorkspaceReset && HIWORD(wp) == BN_CLICKED)
         || ((id == kWorkspaceVsync || id == kWorkspaceKills || id == kWorkspaceDamage
           || id == kWorkspaceTrails || id == kWorkspaceBullets || id == kWorkspaceCosmetics
+        || id == kWorkspaceHalloweenCosmetics
           || id == kWorkspaceSky3d || id == kWorkspaceWater || id == kWorkspaceWorldLights
           || id == kWorkspaceTrajHigh || id == kWorkspaceRapidFire) && HIWORD(wp) == BN_CLICKED)) {
       if (auto* context = boundSettingsPanelContext()) {
@@ -1386,6 +1412,11 @@ LRESULT CALLBACK shortcutEditorProc(HWND dialog, UINT message, WPARAM wp, LPARAM
           updated.features.cosmetics = checked;
           updated.cosmeticsGiven = true;
         }
+        if (id == kWorkspaceHalloweenCosmetics) {
+          render.halloweenCosmetics = checked;
+          updated.features.halloweenCosmetics = checked;
+          updated.halloweenCosmeticsGiven = true;
+        }
         updated.render = render;
         if (saveSettings(updated)) {
           *context->persistent = std::move(updated);
@@ -1398,6 +1429,9 @@ LRESULT CALLBACK shortcutEditorProc(HWND dialog, UINT message, WPARAM wp, LPARAM
           if (id == kWorkspaceCosmetics) {
             if (context->bindings.cosmetics) *context->bindings.cosmetics = checked;
             if (context->bindings.onCosmeticsChanged) context->bindings.onCosmeticsChanged(checked);
+          }
+          if (id == kWorkspaceHalloweenCosmetics && context->bindings.halloweenCosmetics) {
+            *context->bindings.halloweenCosmetics = checked;
           }
           SetDlgItemTextW(dialog, kShortcutStatus, uiText(UiTextId::SettingsSaved));
         } else {
@@ -1620,6 +1654,7 @@ constexpr int kDispBulletTrails = 4608;
 constexpr int kDispCosmetics = 4609;
 constexpr int kDispSky3d = 4610;
 constexpr int kDispClose = 4611;
+constexpr int kDispHalloweenCosmetics = 4612;
 
 struct DisplayPanelState {
   Renderer* renderer = nullptr;
@@ -1632,6 +1667,7 @@ struct DisplayPanelState {
   bool projTrails = false;
   bool bulletTrails = false;
   bool cosmetics = true;
+  bool halloweenCosmetics = true;
   bool sky3d = true;
 };
 
@@ -1670,7 +1706,8 @@ LRESULT CALLBACK displayPanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     btn(kDispBulletTrails, uiText(UiTextId::BulletTrails), 18, 298, 332, 34);
 
     btn(kDispCosmetics, uiEnglish() ? L"Player Cosmetics" : L"玩家饰品模型", 18, 374, 332, 34);
-    btn(kDispSky3d, uiEnglish() ? L"3D Skybox" : L"3D 天空盒", 18, 410, 332, 34);
+    btn(kDispHalloweenCosmetics, uiText(UiTextId::HalloweenCosmetics), 18, 410, 332, 34);
+    btn(kDispSky3d, uiEnglish() ? L"3D Skybox" : L"3D 天空盒", 18, 446, 332, 34);
     return 0;
   }
   case WM_ACTIVATE:
@@ -1704,7 +1741,7 @@ LRESULT CALLBACK displayPanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     // 3 grouped cards
     paintRoundedRect(dc, RECT{px(10), px(50), rc.right - px(10), px(118)}, px(8), kSettingsPanel, kSettingsLine);
     paintRoundedRect(dc, RECT{px(10), px(126), rc.right - px(10), px(340)}, px(8), kSettingsPanel, kSettingsLine);
-    paintRoundedRect(dc, RECT{px(10), px(348), rc.right - px(10), px(452)}, px(8), kSettingsPanel, kSettingsLine);
+    paintRoundedRect(dc, RECT{px(10), px(348), rc.right - px(10), px(488)}, px(8), kSettingsPanel, kSettingsLine);
 
     SelectObject(dc, st->font);
     SetTextColor(dc, kSettingsAccent);
@@ -1747,6 +1784,7 @@ LRESULT CALLBACK displayPanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     else if (id == kDispProjTrails) checked = st->projTrails;
     else if (id == kDispBulletTrails) checked = st->bulletTrails;
     else if (id == kDispCosmetics) checked = st->cosmetics;
+    else if (id == kDispHalloweenCosmetics) checked = st->halloweenCosmetics;
     else if (id == kDispSky3d) checked = st->sky3d;
 
     paintSettingsRect(it.hDC, r, (it.itemState & ODS_SELECTED) ? kSettingsHighlight : kSettingsPanel);
@@ -1800,6 +1838,12 @@ LRESULT CALLBACK displayPanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       updated.cosmeticsGiven = true;
       if (context->bindings.cosmetics) *context->bindings.cosmetics = st->cosmetics;
       if (context->bindings.onCosmeticsChanged) context->bindings.onCosmeticsChanged(st->cosmetics);
+    } else if (id == kDispHalloweenCosmetics) {
+      st->halloweenCosmetics = !st->halloweenCosmetics;
+      render.halloweenCosmetics = st->halloweenCosmetics;
+      updated.features.halloweenCosmetics = st->halloweenCosmetics;
+      updated.halloweenCosmeticsGiven = true;
+      if (context->bindings.halloweenCosmetics) *context->bindings.halloweenCosmetics = st->halloweenCosmetics;
     } else if (id == kDispSky3d) {
       st->sky3d = !st->sky3d;
       render.worldSky3d = st->sky3d;
@@ -1832,6 +1876,7 @@ bool openWorkspaceDisplayPanel(HWND owner, Renderer* renderer, int& deathViewMod
   state.projTrails = render.projectileTrajectory;
   state.bulletTrails = render.bulletTracer;
   state.cosmetics = render.cosmetics;
+  state.halloweenCosmetics = render.halloweenCosmetics;
   state.sky3d = render.worldSky3d;
 
   const HINSTANCE inst = GetModuleHandleW(nullptr);
@@ -1845,7 +1890,7 @@ bool openWorkspaceDisplayPanel(HWND owner, Renderer* renderer, int& deathViewMod
 
   const UINT dpi = owner ? GetDpiForWindow(owner) : 96u;
   const int w = MulDiv(368, dpi, 96);
-  const int h = MulDiv(464, dpi, 96);
+  const int h = MulDiv(500, dpi, 96);
   POINT pt{};
   GetCursorPos(&pt);
   HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);

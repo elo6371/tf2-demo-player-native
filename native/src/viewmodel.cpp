@@ -553,8 +553,28 @@ ViewModelAnimationOutcome resolveViewModelAnimationInput(
   request.cycle = input.cycle;
   request.hasPlaybackRate = input.hasPlaybackRate;
   request.playbackRate = input.playbackRate;
-  const bool fractional = std::isfinite(fractionalServerTick) && fractionalServerTick >= timing.tick;
+  const double subTickDelta = std::isfinite(fractionalServerTick)
+    ? std::clamp(fractionalServerTick - static_cast<double>(timing.tick), 0.0, 2.0) : 0.0;
+  const bool fractional = std::isfinite(fractionalServerTick) && fractionalServerTick >= 0.0;
   request.interpolateBaseCycle = fractional;
+  if (input.hasCycle && fractional && subTickDelta > 0.0 && timing.tickRate > 0.0f
+      && static_cast<std::size_t>(request.sequence) < drawnBinding->anims.sequences.size()) {
+    const auto& sequence = drawnBinding->anims.sequences[static_cast<std::size_t>(request.sequence)];
+    if (sequence.animDesc >= 0
+        && static_cast<std::size_t>(sequence.animDesc) < drawnBinding->anims.animations.size()) {
+      const auto& clip = drawnBinding->anims.animations[static_cast<std::size_t>(sequence.animDesc)];
+      const double rate = input.hasPlaybackRate && std::isfinite(input.playbackRate)
+        && input.playbackRate >= 0.0f ? input.playbackRate : 1.0;
+      if (clip.frameCount > 0 && clip.fps > 0.0f) {
+        const double phase = static_cast<double>(request.cycle)
+          + subTickDelta * rate * clip.fps / (static_cast<double>(timing.tickRate) * clip.frameCount);
+        if (std::isfinite(phase)) {
+          request.cycle = static_cast<float>(sequence.looping
+            ? phase - std::floor(phase) : std::clamp(phase, 0.0, 1.0));
+        }
+      }
+    }
+  }
   if (!input.hasCycle && input.sequenceStartTick >= 0 && timing.tick >= input.sequenceStartTick) {
     const double elapsed = static_cast<double>(timing.tick) - input.sequenceStartTick;
     const double rate = input.hasPlaybackRate && std::isfinite(input.playbackRate)

@@ -330,6 +330,9 @@ struct WearableInstanceRow {
   // The verdict this row carries into the table. Renderable means: allowed class,
   // attributed owner, resolved path, on the world path. Everything else is counted
   // under reject and never drawn.
+  bool isHalloween = false;
+  std::uint32_t body = 0u;
+  std::int32_t skin = -1;
   bool renderable = false;
   WearableRejectReason reject = WearableRejectReason::None;
 };
@@ -434,6 +437,7 @@ struct WearableTableRequest {
   std::string assetRootDescribe;
   std::string schemaError;
   bool allowOwnerGenerationChange = false;
+  bool includeHalloween = true;
 };
 WearableInstanceTable buildWearableInstanceTable(const DemoNetworkSummary& summary,
                                                  const WearableTableRequest& request);

@@ -126,11 +126,14 @@ inline std::int32_t pickFamilyAttackSequence(std::size_t sequenceCount,
   const std::initializer_list<std::string> standCandidates = {
     "AttackStand_" + f, "Attack_Stand_" + f, f + "_fire", f + "_swing",
     "attackStand_" + f + "_L", "AttackStand_" + f + "_R",
-    "armslayer_" + f + "_swing", "armslayer_" + f + "_fire"
+    "armslayer_" + f + "_swing", "armslayer_" + f + "_fire",
+    "layer_" + f + "_swing", "layer_AttackStand" + f + "_arms"
   };
   const std::initializer_list<std::string> crouchCandidates = {
     "AttackCrouch_" + f, "Attack_Crouch_" + f, f + "_crouch_fire", f + "_crouch_swing",
-    "attackCrouch_" + f + "_L", "AttackCrouch_" + f + "_R"
+    "attackCrouch_" + f + "_L", "AttackCrouch_" + f + "_R",
+    "armslayer_" + f + "_crouch_swing", "armslayer_" + f + "_crouch_fire",
+    "layer_AttackCrouch" + f + "_arms"
   };
   if (crouched) {
     for (const auto& name : crouchCandidates) {
@@ -223,7 +226,9 @@ inline FamilyReloadPick pickFamilyReloadSequences(std::size_t sequenceCount,
     f + "_crouch_reload_start",
     f + "_crouch_reload",
     "a_" + f + "crouch_reload",
-    f + "_reloadcrouch"
+    f + "_reloadcrouch",
+    "layer_reload_crouching_" + f,
+    f + "_reload"
   }, &out.crouchStartLabel);
   out.crouchLoop = firstOf({
     "ReloadCrouch_" + f + "_loop",
@@ -299,7 +304,9 @@ inline GestureClipInfo resolvePlayerGestureClip(
   const bool stanceCrouched = stance == GestureStance::Crouch;
   std::int32_t sequence = -1;
   if (activity == GestureActivity::AttackPrimary) {
-    if (gestureMeleeWeapon) {
+    const bool specializedMeleeFamily = (weaponPoseFamily == "melee_allclass"
+      || weaponPoseFamily == "item1" || weaponPoseFamily == "item2");
+    if (gestureMeleeWeapon && !specializedMeleeFamily) {
       sequence = stanceCrouched && choice.attackMeleeCrouched >= 0
         ? choice.attackMeleeCrouched : choice.attackMelee;
     }
@@ -308,6 +315,10 @@ inline GestureClipInfo resolvePlayerGestureClip(
         ? choice.attackPrimaryDeployed
         : (stanceCrouched && choice.attackPrimaryCrouched >= 0
             ? choice.attackPrimaryCrouched : choice.attackPrimary);
+    }
+    if (sequence < 0 && gestureMeleeWeapon) {
+      sequence = stanceCrouched && choice.attackMeleeCrouched >= 0
+        ? choice.attackMeleeCrouched : choice.attackMelee;
     }
   } else if (activity == GestureActivity::AttackSecondary
       && (gestureWeaponClass == "CTFBat_Giftwrap" || gestureWeaponClass == "CTFBat_Wood")) {

@@ -27,6 +27,7 @@ struct ItemSchemaEntry {
   std::unordered_map<std::string, std::string> visuals;
   bool hasExplicitModel = false;
   std::string prefab;
+  std::string holidayRestriction;
 };
 
 struct ItemSchemaModelCandidates {
@@ -91,6 +92,8 @@ public:
                                           std::string& error);
   const ItemSchemaEntry* find(int itemDefinitionIndex) const;
   ItemSchemaModelCandidates modelCandidates(int itemDefinitionIndex) const;
+  std::string holidayRestriction(int itemDefinitionIndex) const;
+  bool isHalloweenRestricted(int itemDefinitionIndex) const;
   std::vector<PlayerBodygroupRule> playerBodygroups(int itemDefinitionIndex, int team, int style = 0) const;
   const PaintKitEntry* findPaintKit(int paintKitId) const;
   AppearanceResolution resolveAppearance(int itemDefinitionIndex, int paintKitId, int skin) const;

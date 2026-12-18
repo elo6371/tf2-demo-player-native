@@ -188,11 +188,15 @@
 
           const std::int32_t switchTick = sceneTickKnown && sceneTick >= resolvedSceneTick
             ? sceneTick : resolvedSceneTick;
+          const float switchSubTickAlpha = g_playback.enabled
+            ? static_cast<float>(0.0)
+            : 0.0f;
           const auto switchOutcome = tf2::native::advanceWeaponSwitch(
             weaponSwitch.state, switchTick,
             static_cast<float>(g_playback.tickRate), switchWeaponEntity,
             animationInput.entityModelPath, weaponSwitch.lastBinding, switchBinding,
-            0.0f, 0.0f, sequenceSample ? sequenceSample->tick : resolvedSceneTick);
+            0.0f, 0.0f, sequenceSample ? sequenceSample->tick : resolvedSceneTick,
+            switchSubTickAlpha, switchWeapon.worldModelPath);
 
           if ((switchOutcome.triggered
                || switchOutcome.phase != weaponSwitch.lastPhase)
@@ -297,9 +301,9 @@
               }
               animationInput.hasSequence = true;
               animationInput.sequence = fallbackSeq;
-              animationInput.hasCycle = true;
+              animationInput.hasCycle = false;
               animationInput.cycle = 0.0f;
-              animationInput.sequenceStartTick = -1;
+              animationInput.sequenceStartTick = resolvedSceneTick;
             }
           }
         }
@@ -602,6 +606,11 @@
         state.enabled = viewModelMeshBufferPath == drawnRequest.path
           && !viewModelHiddenBySample && !missingObservedModel && !viewModelCompanion.loading;
         tf2::native::AnimationSampleRequest timing;
+        {
+          const auto activeVmWeapon = readViewModelWeapon();
+          timing.weaponHandle = activeVmWeapon.weaponEntityPresent
+            ? static_cast<std::int64_t>(activeVmWeapon.weaponEntityIndex) : -1;
+        }
         // An archived snapshot supplies the sequence and its start tick.
         // Sample that sequence at the current server tick as playback advances.
         timing.tick = sceneTickKnown && sceneTick >= resolvedSceneTick

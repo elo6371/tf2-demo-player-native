@@ -77,7 +77,8 @@ bool findViewModelSwitchSequence(
   WeaponSwitchKind kind,
   float tickRate,
   ViewModelSwitchSequenceInfo& out,
-  float playbackRate = 0.0f);
+  float playbackRate = 0.0f,
+  const std::string& weaponModelHint = std::string());
 
 struct WeaponSwitchState {
   std::int32_t lastWeaponEntityIndex = -1;
@@ -128,7 +129,9 @@ WeaponSwitchOutcome advanceWeaponSwitch(
   const AnimationBinding* currentBinding,
   float holsterPlaybackRate = 0.0f,
   float deployPlaybackRate = 0.0f,
-  std::int32_t switchObservedTick = -1);
+  std::int32_t switchObservedTick = -1,
+  float subTickAlpha = 0.0f,
+  const std::string& weaponModelHint = std::string());
 
 // Pure self-test for sequence lookup, duration math, and state transitions.
 bool runViewModelSwitchSelftest(std::string* report = nullptr);

@@ -16,6 +16,7 @@ struct FeatureSettings {
   bool switchAnimation = true;
   bool bulletTracer = true;
   bool cosmetics = true;
+  bool halloweenCosmetics = true;
 };
 
 struct DetectionSettings {
@@ -62,6 +63,7 @@ struct PersistentSettings {
   // ini; the "asked" predicate leaves an untouched file alone while still
   // persisting an explicit off/on.
   bool cosmeticsGiven = false;
+  bool halloweenCosmeticsGiven = false;
   std::filesystem::path tfRoot;
   // T50: the two sections this struct does NOT own but must not destroy. They
   // live in the same file, and saveSettings rewrites the file through a

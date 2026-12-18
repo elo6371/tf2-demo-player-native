@@ -2,6 +2,7 @@
 
 #include "pose_accumulate.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -633,6 +634,39 @@ AnimationStatus decodeAnimationModel(const std::uint8_t* bytes, std::size_t size
         sequence.weights.weights.resize(boneTotal);
         for (std::size_t bone = 0; bone < boneTotal; ++bone) {
           readAt(bytes, size, weightAt + bone * sizeof(float), sequence.weights.weights[bone]);
+        }
+      }
+    }
+    std::int32_t numAutoLayers = 0;
+    std::int32_t autoLayerIndex = 0;
+    readAt(bytes, size, offset + 148, numAutoLayers);
+    readAt(bytes, size, offset + 152, autoLayerIndex);
+    std::size_t autoLayerAt = 0;
+    constexpr std::size_t kAutoLayerStride = 20;
+    if (numAutoLayers > 0 && numAutoLayers <= 16 && autoLayerIndex > 0
+        && addOffset(offset, static_cast<std::size_t>(autoLayerIndex), size, autoLayerAt)
+        && static_cast<std::size_t>(numAutoLayers) <= (size - autoLayerAt) / kAutoLayerStride) {
+      for (std::int32_t al = 0; al < numAutoLayers; ++al) {
+        const std::size_t alOff = autoLayerAt + static_cast<std::size_t>(al) * kAutoLayerStride;
+        std::int16_t alSeq = -1;
+        std::int32_t alFlags = 0;
+        float alStart = 0.0f, alPeak = 0.0f, alTail = 1.0f, alEnd = 1.0f;
+        if (readAt(bytes, size, alOff + 0, alSeq)
+            && readAt(bytes, size, alOff + 4, alFlags)
+            && readAt(bytes, size, alOff + 8, alStart)
+            && readAt(bytes, size, alOff + 12, alPeak)
+            && readAt(bytes, size, alOff + 16, alTail)) {
+          // Note: mstudioautolayer_t is 20 bytes in MDL v48 (iSequence:2, iPose:2, flags:4, start:4, peak:4, tail:4) or 24 bytes with end; clamp end to 1.0f.
+          if (alSeq >= 0 && alSeq < sequenceCount && alSeq != i) {
+            AnimationAutoLayer layer;
+            layer.sequence = static_cast<std::int32_t>(alSeq);
+            layer.flags = alFlags;
+            layer.start = std::isfinite(alStart) ? std::clamp(alStart, 0.0f, 1.0f) : 0.0f;
+            layer.peak = std::isfinite(alPeak) ? std::clamp(alPeak, 0.0f, 1.0f) : 0.0f;
+            layer.tail = std::isfinite(alTail) ? std::clamp(alTail, 0.0f, 1.0f) : 1.0f;
+            layer.end = alEnd;
+            sequence.autoLayers.push_back(layer);
+          }
         }
       }
     }

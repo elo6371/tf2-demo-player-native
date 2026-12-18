@@ -5122,12 +5122,8 @@ bool D2dShellRuntime::handleMessage(HWND window, UINT message, WPARAM wParam,
         const bool importing = snapshot.importStatus == ImportStatus::ReadingHeader
           || snapshot.importStatus == ImportStatus::Indexing
           || snapshot.importStatus == ImportStatus::CancelRequested;
-        if (importing) {
-          if (impl_->callbacks.cancelImport) {
-            impl_->callbacks.cancelImport(impl_->callbacks.user);
-          }
-        } else if (impl_->callbacks.closeWindow) {
-          impl_->callbacks.closeWindow(impl_->callbacks.user);
+        if (importing && impl_->callbacks.cancelImport) {
+          impl_->callbacks.cancelImport(impl_->callbacks.user);
         }
         return true;
       }

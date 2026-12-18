@@ -1562,7 +1562,8 @@ std::vector<ModelInstance> EntityModelResolver::buildInstances(
     const std::vector<EntityState>& statesByIndex,
     const std::vector<ServerClassSchema>& classSchemas,
     std::size_t maxInstances,
-    const EntityFieldCache* fieldCache) {
+    const EntityFieldCache* fieldCache,
+    const std::unordered_map<std::uint16_t, std::string>* modelPrecache) {
   if (maxInstances == 0 || maxInstances > kMaxInstances) maxInstances = kMaxInstances;
   g_resolverStats = ResolverStats{};
   g_resolverStats.instanceRequests = requests.size();
@@ -1599,8 +1600,61 @@ std::vector<ModelInstance> EntityModelResolver::buildInstances(
     return EntityFieldCache::transformFromFields(packed);
   };
 
+  const auto normalizePathKey = [](const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char c : raw) {
+      out.push_back(c == '\\' ? '/' : static_cast<char>(std::tolower(c)));
+    }
+    return out;
+  };
+
+  const auto resolveLivePrecacheModel = [&](const EntityState& liveState,
+                                            bool preferWorldModelIndex,
+                                            std::string& livePathOut,
+                                            bool& brushOrClearedOut) {
+    livePathOut.clear();
+    brushOrClearedOut = false;
+    if (!modelPrecache) return;
+    bool hasIdx = false;
+    std::int64_t idx = -1;
+    if (preferWorldModelIndex) {
+      idx = readIntSlot(liveState, "m_iWorldModelIndex", hasIdx);
+      if (hasIdx && idx > 0 && idx <= 0xffff) {
+        const auto found = modelPrecache->find(static_cast<std::uint16_t>(idx));
+        if (found != modelPrecache->end() && !found->second.empty()) {
+          if (found->second[0] == '*') { brushOrClearedOut = true; return; }
+          livePathOut = found->second;
+          return;
+        }
+      }
+    }
+    hasIdx = false;
+    idx = readIntSlot(liveState, "m_nModelIndex", hasIdx);
+    if (!hasIdx) idx = readIntSlot(liveState, "m_iModelIndex", hasIdx);
+    if (!hasIdx) return;
+    if (idx == 0) { brushOrClearedOut = true; return; }
+    if (idx > 0 && idx <= 0xffff) {
+      const auto found = modelPrecache->find(static_cast<std::uint16_t>(idx));
+      if (found != modelPrecache->end() && !found->second.empty()) {
+        if (found->second[0] == '*') { brushOrClearedOut = true; return; }
+        livePathOut = found->second;
+      }
+    }
+  };
+
   for (const auto& request : requests) {
     if (instances.size() >= maxInstances) break;
+    if (request.entityIndex < statesByIndex.size()) {
+      const auto& liveState = statesByIndex[request.entityIndex];
+      if (liveState.classId >= 0 && request.classId >= 0 && liveState.classId != request.classId) {
+        // Entity slot was reused by a different server class since the end-of-demo
+        // asset scan (e.g. CFuncBrush in round 1 vs CItemHealthKit in round 5).
+        // Never draw the stale model at the live entity's position, and leave the
+        // slot uncovered so the live entity can be resolved below if renderable.
+        continue;
+      }
+    }
     ModelInstance instance;
     instance.entityIndex = request.entityIndex;
     instance.classId = request.classId;
@@ -1630,6 +1684,24 @@ std::vector<ModelInstance> EntityModelResolver::buildInstances(
         instance.renderable = false;
         instance.transform.diagnostic = "entity absent from snapshot";
       } else {
+        if (modelPrecache && !isPlayerClassName(instance.className)) {
+          std::string liveModelPath;
+          bool brushOrCleared = false;
+          resolveLivePrecacheModel(liveState, request.modelPathFromWorldModelIndex, liveModelPath, brushOrCleared);
+          if (brushOrCleared) {
+            continue;
+          }
+          if (!liveModelPath.empty() && normalizePathKey(liveModelPath) != normalizePathKey(instance.modelPath)) {
+            instance.modelPath = std::move(liveModelPath);
+            instance.cacheKey.clear();
+            instance.viewModelSkipped = isViewModelPath(instance.modelPath)
+              || isViewModelClassName(instance.className);
+            if (instance.viewModelSkipped) {
+              instance.renderable = false;
+              continue;
+            }
+          }
+        }
         instance.transform = transformOf(request.entityIndex);
         const auto& packed = cache->fields(request.entityIndex);
         const bool hasEffects = packed.hasEffects;
@@ -1692,7 +1764,53 @@ std::vector<ModelInstance> EntityModelResolver::buildInstances(
     ++g_resolverStats.fallbackEntitiesScanned;
     const auto& state = statesByIndex[entityIndex];
     const auto* className = classNameOf(state.classId);
-    if (className == nullptr || !isPlayerClassName(*className)) continue;
+    if (className == nullptr) continue;
+    if (!isPlayerClassName(*className)) {
+      if (modelPrecache == nullptr) continue;
+      const bool isLivePickupClass =
+        className->rfind("CItemHealthKit", 0) == 0
+        || className->rfind("CItemAmmoPack", 0) == 0
+        || *className == "CTFAmmoPack"
+        || *className == "CTFDroppedWeapon"
+        || *className == "CCurrencyPack"
+        || *className == "CTFHalloweenGiftPickup"
+        || *className == "CTFHalloweenPickup"
+        || *className == "CTFPumpkinBomb";
+      if (!isLivePickupClass) continue;
+      const auto& packed = cache->fields(entityIndex);
+      if ((packed.hasEffects && (packed.effects & kEffectNoDraw) != 0)
+          || (packed.hasRenderMode && packed.renderMode == 10)) {
+        continue;
+      }
+      std::string liveModelPath;
+      bool brushOrCleared = false;
+      resolveLivePrecacheModel(state, *className == "CTFDroppedWeapon", liveModelPath, brushOrCleared);
+      if (brushOrCleared || liveModelPath.empty() || isViewModelPath(liveModelPath)) continue;
+      ModelInstance instance;
+      instance.entityIndex = index16;
+      instance.classId = state.classId;
+      instance.className = *className;
+      instance.modelPath = std::move(liveModelPath);
+      instance.renderable = true;
+      instance.transform = transformOf(entityIndex);
+      if (packed.hasMoveParent) {
+        const auto parentBits = static_cast<std::uint32_t>(packed.moveParent);
+        if (parentBits != 0x1fffffu && parentBits != UINT32_MAX) {
+          std::array<float, 12> parentMatrix{};
+          std::string parentError;
+          if (!resolveEntityWorldMatrix(statesByIndex, entityIndex, parentMatrix, parentError, true)) {
+            continue;
+          }
+          instance.transform.hasOrigin = true;
+          instance.transform.origin[0] = parentMatrix[3];
+          instance.transform.origin[1] = parentMatrix[7];
+          instance.transform.origin[2] = parentMatrix[11];
+        }
+      }
+      if (!instance.transform.hasOrigin) continue;
+      instances.push_back(std::move(instance));
+      continue;
+    }
     // One lookup answers "is this a class we can draw a fallback for". Only an
     // entity that passes pays for the full transform. The check is the same
     // suffix and the same value range extractTransform applies to m_iClass, so

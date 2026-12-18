@@ -10,5 +10,5 @@
 # versionCode is the monotonic number an upgrade comparison should use: a
 # version string is for humans and sorts wrong ('0.10.0' < '0.9.0' as text).
 package=tf2_demo_native
-version=0.1
-versionCode=104
+version=0.1.1
+versionCode=105

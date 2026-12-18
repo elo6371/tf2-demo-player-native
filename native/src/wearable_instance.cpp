@@ -112,6 +112,26 @@ const char* classKey(std::int64_t tfClass) {
   return nullptr;
 }
 
+const char* templateClassToken(std::int64_t tfClass) {
+  if (tfClass == 4) return "demo";
+  return classKey(tfClass);
+}
+
+std::string expandClassTemplate(const std::string& pattern, const char* token) {
+  if (token == nullptr || *token == '\0') return pattern;
+  std::string out;
+  out.reserve(pattern.size() + 16u);
+  for (std::size_t i = 0; i < pattern.size(); ++i) {
+    if (pattern[i] == '%' && i + 1 < pattern.size() && pattern[i + 1] == 's') {
+      out += token;
+      ++i;
+    } else {
+      out.push_back(pattern[i]);
+    }
+  }
+  return out;
+}
+
 // Case-insensitive substring test. Used ONLY to notice a class the table has not
 // considered -- never to admit one. The table is the rule; this is the alarm that
 // fires when the rule has not heard of something.
@@ -168,22 +188,16 @@ const std::vector<WearableClassRule>& classRuleStorage() {
        "The base the TF wearables derive from, and a separate server class "
        "with 226 flats. Never instanced in any measured tick: it reaches the "
        "world through its derived class."},
-      {"CTFWearableDemoShield", WearableClassVerdict::Excluded, WearableDrawPath::World,
-       "Never instanced in any measured tick. Admitting it would claim a "
-       "draw path that has not been exercised once on this corpus."},
+      {"CTFWearableDemoShield", WearableClassVerdict::Allowed, WearableDrawPath::World,
+       "Demoman shields attached to CTFPlayer."},
       {"CTFWearableItem", WearableClassVerdict::Excluded, WearableDrawPath::World,
-       "Never instanced in any measured tick, and its 226-flat table is the "
-       "base of several others."},
-      {"CTFWearableLevelableItem", WearableClassVerdict::Excluded, WearableDrawPath::World,
-       "Never instanced in any measured tick. Its ownership is a "
-       "levelable-item rule this project does not implement, so the row would "
-       "be attributed but undrawable."},
-      {"CTFWearableRazorback", WearableClassVerdict::Excluded, WearableDrawPath::World,
-       "Never instanced in any measured tick; the sniper shield is part of "
-       "the player model the game draws, not a separate cosmetic."},
-      {"CTFWearableRobotArm", WearableClassVerdict::Excluded, WearableDrawPath::World,
-       "Never instanced in any measured tick. A model-swap cosmetic on the "
-       "robot arm, which no measured demo contains."},
+       "Abstract base class with 226 flats."},
+      {"CTFWearableLevelableItem", WearableClassVerdict::Allowed, WearableDrawPath::World,
+       "Levelable cosmetics/badges attached to CTFPlayer."},
+      {"CTFWearableRazorback", WearableClassVerdict::Allowed, WearableDrawPath::World,
+       "Sniper back wearable attached to CTFPlayer."},
+      {"CTFWearableRobotArm", WearableClassVerdict::Allowed, WearableDrawPath::World,
+       "Engineer Gunslinger robot arm wearable attached to CTFPlayer."},
   };
   return kRules;
 }
@@ -360,19 +374,18 @@ void resolveWearablePath(const EntityState& state, const EntityState* owner,
     // for this owner is a family template may still publish a literal model_player,
     // and reaching the precache is better than stopping at an unloadable string.
     std::int64_t tfClass = 0;
-    const char* key = (owner != nullptr && playerClassOf(*owner, tfClass)) ? classKey(tfClass) : nullptr;
-    // schemaClass is null for the two tiers that are not per class, and constructing a
-    // std::string from a null pointer is undefined behaviour (it faults), so the
-    // assignment goes through a guarded helper rather than the raw pointer.
-    auto claim = [&path](const std::string& value, WearableSchemaKey tier, const char* schemaClass) {
+    const bool hasClass = (owner != nullptr && playerClassOf(*owner, tfClass));
+    const char* key = hasClass ? classKey(tfClass) : nullptr;
+    const char* tplToken = hasClass ? templateClassToken(tfClass) : nullptr;
+    auto claim = [&path, tplToken](const std::string& rawValue, WearableSchemaKey tier, const char* schemaClass) {
       const auto setClass = [&path](const char* text) {
         path.schemaClass = text != nullptr ? text : "";
       };
+      const std::string value = (hasTemplatePlaceholder(rawValue) && tplToken != nullptr)
+        ? expandClassTemplate(rawValue, tplToken) : rawValue;
       if (hasTemplatePlaceholder(value)) {
         path.schemaTemplate = true;
         if (path.schemaCandidate.empty()) {
-          // The template travels only when nothing better was found, so the column
-          // keeps one meaning: what the schema's best answer was.
           path.schemaCandidate = value;
           path.schemaKey = tier;
           setClass(schemaClass);
@@ -627,6 +640,18 @@ WearableInstanceTable buildWearableInstanceTableFromStates(
         && static_cast<std::size_t>(attribution.ownerIndex) < states.size()
         ? &states[static_cast<std::size_t>(attribution.ownerIndex)] : nullptr;
     resolveWearablePath(state, ownerState, summary, request.schema, row.model);
+    if (request.schema != nullptr && row.model.hasItemDefinitionIndex) {
+      row.isHalloween = request.schema->isHalloweenRestricted(row.model.itemDefinitionIndex);
+    }
+    std::int64_t wBody = 0;
+    if (rankedInt(state, "m_nBody", wBody) && wBody >= 0
+        && static_cast<std::uint64_t>(wBody) <= 0xffffffffull) {
+      row.body = static_cast<std::uint32_t>(wBody);
+    }
+    std::int64_t wSkin = -1;
+    if (rankedInt(state, "m_nSkin", wSkin) && wSkin >= 0 && wSkin <= 1024) {
+      row.skin = static_cast<std::int32_t>(wSkin);
+    }
 
     // -- verdict. Ordered, and the FIRST reason wins, so a row can only be counted
     // once and the count says what actually stopped it: an excluded class is not
@@ -660,7 +685,8 @@ WearableInstanceTable buildWearableInstanceTableFromStates(
         }
       }
     }
-    if (row.classRule->verdict != WearableClassVerdict::Allowed || disguiseOrHiddenWorldWearable) {
+    const bool filteredHalloween = (!request.includeHalloween && row.isHalloween);
+    if (row.classRule->verdict != WearableClassVerdict::Allowed || disguiseOrHiddenWorldWearable || filteredHalloween) {
       row.reject = WearableRejectReason::ClassNotAllowed;
       ++table.counters.rejectClassNotAllowed;
     } else if (attribution.status == WearableAttributionStatus::UnattributedGenerationChanged) {

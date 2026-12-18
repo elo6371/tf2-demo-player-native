@@ -10,23 +10,35 @@
 namespace tf2::native {
 
 std::uint32_t computePlayerBody(const std::vector<ModelBodyPart>& parts, const ItemSchema& schema,
-    int team, const std::vector<int>& wearables, int activeWeapon) {
-  std::uint32_t body = 0;
+    int team, const std::vector<int>& wearables, int activeWeapon,
+    std::uint32_t baseBody, const std::vector<int>* allWeapons) {
+  std::uint32_t body = baseBody;
   const auto apply = [&](int item) {
-    for (const auto& rule : schema.playerBodygroups(item, team)) {
-      if (rule.value != 1) continue;
+    if (item < 0) return;
+    for (const auto& rule : schema.playerBodygroups(item, team, 0)) {
+      if (rule.value < 0) continue;
+      const char* lookupName = (_stricmp(rule.name.c_str(), "whole_head") == 0)
+        ? "head" : rule.name.c_str();
       const auto part = std::find_if(parts.begin(), parts.end(), [&](const ModelBodyPart& candidate) {
-        return _stricmp(candidate.name.c_str(), rule.name.c_str()) == 0;
+        return _stricmp(candidate.name.c_str(), lookupName) == 0;
       });
       if (part == parts.end() || part->base <= 0 || part->modelCount <= 1) continue;
       const auto base = static_cast<std::uint32_t>(part->base);
       const auto models = static_cast<std::uint32_t>(part->modelCount);
+      const auto desired = static_cast<std::uint32_t>(rule.value);
+      if (desired >= models) continue;
       const auto current = (body / base) % models;
-      const auto next = static_cast<std::uint64_t>(body) - static_cast<std::uint64_t>(current) * base + base;
+      if (desired == 0 && current == 0) continue;
+      const auto next = static_cast<std::uint64_t>(body)
+        - static_cast<std::uint64_t>(current) * base
+        + static_cast<std::uint64_t>(desired) * base;
       if (next <= (std::numeric_limits<std::uint32_t>::max)()) body = static_cast<std::uint32_t>(next);
     }
   };
   for (int item : wearables) apply(item);
+  if (allWeapons != nullptr) {
+    for (int w : *allWeapons) apply(w);
+  }
   if (activeWeapon >= 0) apply(activeWeapon);
   return body;
 }

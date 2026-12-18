@@ -312,6 +312,7 @@ enum class UiTextId {
   TexDetailStandard,
   TexDetailLow,
   PlayerCosmetics,
+  HalloweenCosmetics,
   Count,
 };
 

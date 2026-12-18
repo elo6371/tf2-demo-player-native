@@ -229,7 +229,17 @@ std::int32_t choosePlayerSwimActionSequence(std::size_t count, const LabelAt& la
     }
     const auto sequence = find(attackLabel);
     if (sequence >= 0 || action != PlayerActionKind::AttackMelee) return sequence;
-    return find(family + "_swim_swing");
+    for (const std::string& cand : {
+        family + "_swim_swing",
+        "armslayer_" + family + "_swim_swing",
+        "layer_attackswimn" + family + "_arms",
+        "layer_" + family + "_swim_swingn",
+        "layerblend_attackswim" + family + "_s_arms",
+        "layer_attackswim" + family + "_s_arms"}) {
+      const auto found = find(cand);
+      if (found >= 0) return found;
+    }
+    return -1;
   }
   if (action == PlayerActionKind::ReloadLoop) return find(stagedReload + "_loop");
   if (action == PlayerActionKind::ReloadEnd) return find(stagedReload + "_end");

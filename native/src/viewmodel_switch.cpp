@@ -91,12 +91,53 @@ const char* weaponSwitchPhaseName(WeaponSwitchPhase phase) {
   return "none";
 }
 
+bool matchesWeaponPrefix(const std::string& lowerLabel, const std::string& lowerHint) {
+  if (lowerHint.empty()) return false;
+  auto has = [&](const char* needle) { return lowerHint.find(needle) != std::string::npos; };
+  auto starts = [&](const char* prefix) { return lowerLabel.rfind(prefix, 0) == 0; };
+  if (has("wrench") || has("jag") || has("southern_hospitality") || has("gunslinger")) {
+    return starts("wgl_") || starts("wrench_") || starts("gun_") || starts("melee_");
+  }
+  if (has("pistol") || has("lugermorph") || has("winger") || has("pocket_pistol") || has("capper")) {
+    return starts("pstl_") || starts("pistol_") || starts("p_");
+  }
+  if (has("pda") || has("toolbox") || has("builder")) {
+    return starts("pda_") || starts("pdq_") || starts("build_") || starts("box_");
+  }
+  if (has("wrangler") || has("giger")) {
+    return starts("wr_") || starts("wgl_");
+  }
+  if (has("shotgun") || has("frontier_justice") || has("widowmaker") || has("pomson") || has("rescue_ranger")) {
+    return starts("fj_") || starts("sg_") || starts("shg_") || starts("shotgun_");
+  }
+  if (has("scattergun") || has("double_barrel") || has("soda_popper") || has("shortstop") || has("babyface")) {
+    return starts("sg_") || starts("db_") || starts("scatter_");
+  }
+  if (has("bat") || has("sandman") || has("fish") || has("atomizer") || has("boston_basher") || has("wrap_assassin")) {
+    return starts("b_") || starts("bat_") || starts("melee_");
+  }
+  if (has("minigun") || has("tomislav") || has("natascha") || has("brass_beast") || has("huo")) {
+    return starts("m_") || starts("mini_");
+  }
+  if (has("sandwich") || has("sandvich") || has("chocolate") || has("steak") || has("banana")) {
+    return starts("sw_") || starts("s_");
+  }
+  if (has("fists") || has("boxing") || has("gloves") || has("gru") || has("kgb")) {
+    return starts("f_") || starts("kgb_") || starts("bg_");
+  }
+  if (has("sword") || has("claymore") || has("eyelander") || has("katana") || has("axe") || has("bottle")) {
+    return starts("sw_") || starts("cm_") || starts("b_") || starts("melee_");
+  }
+  return false;
+}
+
 bool findViewModelSwitchSequence(
     const AnimationBinding* binding,
     WeaponSwitchKind kind,
     float tickRate,
     ViewModelSwitchSequenceInfo& out,
-    float playbackRate) {
+    float playbackRate,
+    const std::string& weaponModelHint) {
   out = ViewModelSwitchSequenceInfo{};
   if (binding == nullptr) return false;
   if (!(tickRate > 0.0f) || !std::isfinite(tickRate)) return false;
@@ -110,18 +151,18 @@ bool findViewModelSwitchSequence(
   const AnimationModel& anims = binding->anims;
   if (anims.sequences.empty() || anims.animations.empty()) return false;
 
-  // Two-pass match: exact label ("draw"/"deploy"/"holster") takes priority
-  // over weapon-prefixed variants ("smg_draw", "offhand_holster") so shared
-  // arms tables pick the canonical sequence first while still supporting
-  // classes such as Scout/Demo/Engineer that only carry prefixed *_draw clips.
-  for (int pass = 0; pass < 2; ++pass) {
+  const std::string lowerHint = toLowerAscii(weaponModelHint);
+  // Three-pass match: (0) weapon-prefix + kind on shared c_*_arms tables,
+  // (1) exact canonical label ("draw"/"deploy"/"holster"),
+  // (2) any substring match ("*_draw"/"*_deploy"/"*_holster").
+  for (int pass = (lowerHint.empty() ? 1 : 0); pass < 3; ++pass) {
     for (std::size_t i = 0; i < anims.sequences.size(); ++i) {
       const std::string& label = anims.sequences[i].label;
       if (label.empty()) continue;
       const std::string lower = toLowerAscii(label);
       const bool matched = pass == 0
-        ? matchesExactKind(lower, kind)
-        : matchesSubstringKind(lower, kind);
+        ? (matchesSubstringKind(lower, kind) && matchesWeaponPrefix(lower, lowerHint))
+        : (pass == 1 ? matchesExactKind(lower, kind) : matchesSubstringKind(lower, kind));
       if (!matched) continue;
       if (tryBuildSequenceInfo(anims, i, tickRate, effectiveRate, out)) {
         return true;
@@ -145,7 +186,9 @@ WeaponSwitchOutcome advanceWeaponSwitch(
     const AnimationBinding* currentBinding,
     float holsterPlaybackRate,
     float deployPlaybackRate,
-    std::int32_t switchObservedTick) {
+    std::int32_t switchObservedTick,
+    float subTickAlpha,
+    const std::string& weaponModelHint) {
   if (tick < 0 || !(tickRate > 0.0f) || !std::isfinite(tickRate)) {
     return makeInactiveOutcome(state);
   }
@@ -218,7 +261,7 @@ WeaponSwitchOutcome advanceWeaponSwitch(
 
     ViewModelSwitchSequenceInfo deployInfo;
     if (findViewModelSwitchSequence(currentBinding, WeaponSwitchKind::Deploy,
-          tickRate, deployInfo, deployPlaybackRate)) {
+          tickRate, deployInfo, deployPlaybackRate, weaponModelHint)) {
       state.deploySequence = deployInfo.sequence;
       state.deployDurationTicks = deployInfo.durationTicks;
     }
@@ -243,14 +286,16 @@ WeaponSwitchOutcome advanceWeaponSwitch(
     return outcome;
   }
 
-  const std::int64_t elapsed = static_cast<std::int64_t>(tick)
-    - static_cast<std::int64_t>(state.switchStartTick);
+  const double clampedAlpha = std::isfinite(subTickAlpha)
+    ? std::clamp(static_cast<double>(subTickAlpha), 0.0, 1.0) : 0.0;
+  const double elapsed = static_cast<double>(static_cast<std::int64_t>(tick)
+    - static_cast<std::int64_t>(state.switchStartTick)) + clampedAlpha;
 
   if (state.phase == WeaponSwitchPhase::Holstering) {
     if (state.holsterDurationTicks > 0 && state.holsterSequence >= 0
-        && elapsed < static_cast<std::int64_t>(state.holsterDurationTicks)) {
+        && elapsed < static_cast<double>(state.holsterDurationTicks)) {
       const float cycle = std::clamp(
-        static_cast<float>(elapsed) / static_cast<float>(state.holsterDurationTicks),
+        static_cast<float>(elapsed / static_cast<double>(state.holsterDurationTicks)),
         0.0f, 1.0f);
       state.activeModelPath = !state.prevArmsModelPath.empty()
         ? state.prevArmsModelPath : state.lastArmsModelPath;
@@ -269,12 +314,12 @@ WeaponSwitchOutcome advanceWeaponSwitch(
   }
 
   if (state.phase == WeaponSwitchPhase::Deploying) {
-    const std::int64_t deployElapsed = elapsed - static_cast<std::int64_t>(state.holsterDurationTicks);
+    const double deployElapsed = elapsed - static_cast<double>(state.holsterDurationTicks);
     if (state.deployDurationTicks > 0 && state.deploySequence >= 0
-        && deployElapsed >= 0
-        && deployElapsed < static_cast<std::int64_t>(state.deployDurationTicks)) {
+        && deployElapsed >= 0.0
+        && deployElapsed < static_cast<double>(state.deployDurationTicks)) {
       const float cycle = std::clamp(
-        static_cast<float>(deployElapsed) / static_cast<float>(state.deployDurationTicks),
+        static_cast<float>(deployElapsed / static_cast<double>(state.deployDurationTicks)),
         0.0f, 1.0f);
       state.activeModelPath = state.lastArmsModelPath;
       state.activeSequence = state.deploySequence;

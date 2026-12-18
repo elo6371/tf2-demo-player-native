@@ -264,10 +264,32 @@ void AnimationBindingCache::buildEntry(const AssetRoot* root, const std::string&
     entry.binding.separateAnimSource = true;
   } else if (!bestCompanion.empty() && bestNameBound > boundInBase(anims)) {
     std::vector<AnimationSequence> merged = model.sequences;
-    for (auto& sequence : merged) {
+    std::unordered_map<std::string, std::size_t> mergedByLabel;
+    mergedByLabel.reserve(merged.size() + bestCompanionModel.sequences.size());
+    for (std::size_t mi = 0; mi < merged.size(); ++mi) {
+      mergedByLabel.emplace(merged[mi].label, mi);
+    }
+    // Append companion-only sequences (e.g. Pyro Dragon's Fury/Hot Hand/Thermal Thruster, Scout alt-fire, PASSTIME).
+    std::vector<std::int32_t> companionToMerged(bestCompanionModel.sequences.size(), -1);
+    for (std::size_t ci = 0; ci < bestCompanionModel.sequences.size(); ++ci) {
+      const auto& cs = bestCompanionModel.sequences[ci];
+      const auto found = mergedByLabel.find(cs.label);
+      if (found != mergedByLabel.end()) {
+        companionToMerged[ci] = static_cast<std::int32_t>(found->second);
+      } else if (cs.animDesc >= 0 && static_cast<std::size_t>(cs.animDesc) < bestCompanionModel.animations.size()) {
+        const std::size_t newIdx = merged.size();
+        merged.push_back(cs);
+        mergedByLabel.emplace(cs.label, newIdx);
+        companionToMerged[ci] = static_cast<std::int32_t>(newIdx);
+      }
+    }
+    for (std::size_t mi = 0; mi < model.sequences.size(); ++mi) {
+      auto& sequence = merged[mi];
       sequence.animDesc = -1;
       sequence.blendCount = 0;
-      for (const auto& candidateSequence : bestCompanionModel.sequences) {
+      sequence.autoLayers.clear();
+      for (std::size_t ci = 0; ci < bestCompanionModel.sequences.size(); ++ci) {
+        const auto& candidateSequence = bestCompanionModel.sequences[ci];
         if (candidateSequence.label != sequence.label) continue;
         if (candidateSequence.animDesc >= 0
             && static_cast<std::size_t>(candidateSequence.animDesc) < bestCompanionModel.animations.size()) {
@@ -279,9 +301,24 @@ void AnimationBindingCache::buildEntry(const AssetRoot* root, const std::string&
           sequence.flags = candidateSequence.flags;
           sequence.fadeInSeconds = candidateSequence.fadeInSeconds;
           sequence.fadeOutSeconds = candidateSequence.fadeOutSeconds;
+          sequence.autoLayers = candidateSequence.autoLayers;
         }
         break;
       }
+    }
+    // Remap autolayer sequence indices from companion table to merged table.
+    for (auto& seq : merged) {
+      std::vector<AnimationAutoLayer> remapped;
+      for (auto layer : seq.autoLayers) {
+        if (layer.sequence >= 0 && static_cast<std::size_t>(layer.sequence) < companionToMerged.size()) {
+          const std::int32_t target = companionToMerged[static_cast<std::size_t>(layer.sequence)];
+          if (target >= 0) {
+            layer.sequence = target;
+            remapped.push_back(layer);
+          }
+        }
+      }
+      seq.autoLayers = std::move(remapped);
     }
     anims = std::move(bestCompanionModel);
     anims.sequences = std::move(merged);
@@ -1442,10 +1479,53 @@ static bool applyAnimationActionLayer(const AnimationBinding& binding,
   const auto& list = sequence.weights;
   const auto* weights = list.readable && !list.weights.empty() ? &list.weights : nullptr;
   const bool delta = ((anim.flags | sequence.flags) & kStudioDeltaFlag) != 0;
-  return delta
-    ? applyAnimationDelta(pose, grid.pose, action.weight, weights,
-        &grid.boneMask, (sequence.flags & kStudioPostFlag) != 0, reason)
-    : applyAnimationOverlay(pose, grid.pose, action.weight, weights, &grid.boneMask, reason);
+  bool appliedAny = false;
+  const bool primaryHasMotion = !list.readable || list.sum > 0.0f;
+  if (primaryHasMotion) {
+    appliedAny = delta
+      ? applyAnimationDelta(pose, grid.pose, action.weight, weights,
+          &grid.boneMask, (sequence.flags & kStudioPostFlag) != 0, reason)
+      : applyAnimationOverlay(pose, grid.pose, action.weight, weights, &grid.boneMask, reason);
+  }
+  // Evaluate MDL autolayers (e.g. Engineer Melee_Swing = armslayer_melee_swing + bodylayer_Melee_Swing).
+  if (!sequence.autoLayers.empty()) {
+    const float cyc = std::isfinite(action.cycle) ? std::clamp(action.cycle, 0.0f, 1.0f) : 0.0f;
+    for (const auto& al : sequence.autoLayers) {
+      if (al.sequence < 0 || static_cast<std::size_t>(al.sequence) >= binding.anims.sequences.size()) continue;
+      if (al.sequence == action.sequence) continue;
+      const auto& childSeq = binding.anims.sequences[static_cast<std::size_t>(al.sequence)];
+      if (childSeq.animDesc < 0 || static_cast<std::size_t>(childSeq.animDesc) >= binding.anims.animations.size()) continue;
+      const auto& childAnim = binding.anims.animations[static_cast<std::size_t>(childSeq.animDesc)];
+      float layerGain = 1.0f;
+      if (al.peak > al.start && cyc < al.peak) {
+        layerGain = std::clamp((cyc - al.start) / (al.peak - al.start), 0.0f, 1.0f);
+      } else if (al.end > al.tail && cyc > al.tail) {
+        layerGain = std::clamp((al.end - cyc) / (al.end - al.tail), 0.0f, 1.0f);
+      }
+      const float effWeight = action.weight * layerGain;
+      if (effWeight <= 0.001f) continue;
+      auto childSample = action.interpolateCycle && std::isfinite(action.cycle)
+        ? sampleInterpolatedPose(binding.anims, childSeq.animDesc,
+            static_cast<double>(cyc) * childAnim.frameCount, childSeq.looping)
+        : sampleAnimDescCached(binding.anims, childSeq.animDesc, childSeq.looping, actionTick, request.tickRate);
+      if (childSample.status != AnimationStatus::Ok) continue;
+      LocalPose childPose;
+      childPose.position = std::move(childSample.localPosition);
+      childPose.rotation = std::move(childSample.localRotation);
+      auto childMask = std::move(childSample.boneAnimated);
+      if (action.preserveLowerBody) maskPlayerUpperBodyAction(binding.anims, childMask);
+      const auto& cw = childSeq.weights;
+      const auto* cWeights = cw.readable && !cw.weights.empty() ? &cw.weights : nullptr;
+      const bool childDelta = ((childAnim.flags | childSeq.flags) & kStudioDeltaFlag) != 0;
+      std::string childReason;
+      const bool childApplied = childDelta
+        ? applyAnimationDelta(pose, childPose, effWeight, cWeights,
+            &childMask, (childSeq.flags & kStudioPostFlag) != 0, childReason)
+        : applyAnimationOverlay(pose, childPose, effWeight, cWeights, &childMask, childReason);
+      if (childApplied) appliedAny = true;
+    }
+  }
+  return appliedAny;
 }
 
 float applySequenceTransition(const AnimationBinding& binding,
@@ -1529,6 +1609,10 @@ float applySequenceTransition(const AnimationBinding& binding,
     std::string reason;
     if (sampleAnimationBasePose(&binding, old, unused, previous)) {
       if (old.action.sequence >= 0 && old.action.weight > 0.0f) {
+        if (old.action.interpolateCycle && std::isfinite(old.action.cycle)) {
+          old.action.cycle = advanceOutgoingCycle(binding.anims, old.action.sequence,
+            old.action.cycle, old.transitionCycleRate, elapsed);
+        }
         std::string outgoingActionReason;
         applyAnimationActionLayer(binding, old, old.action, previous, outgoingActionReason);
       }

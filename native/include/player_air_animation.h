@@ -44,7 +44,7 @@ PlayerAirSequences choosePlayerAirSequences(std::size_t count, std::string famil
   };
   PlayerAirSequences result;
   result.takeoff = select({"jump_start", "jumpstart", "a_jumpstart"});
-  result.airborne = select({"jump_float", "jumpfloat", "airwalk"});
+  result.airborne = select({"jump_float", "jumpfloat", "a_jumpfloat", "airwalk"});
   result.landing = select({"jump_land", "jumpland"});
   return result;
 }
