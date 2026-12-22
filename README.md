@@ -1,8 +1,8 @@
-# TF2 Demo Player Native (v0.1)
+# TF2 Demo Player Native (v0.1.3)
 
 A standalone, Windows-native Team Fortress 2 demo (`.dem`) player built specifically for **6s (6v6) and Highlander (HL) competitive match review** — powered by C++17, Win32, Direct2D, and Direct3D 11, with **zero Source engine dependency**.
 
-> **Official Release:** `v0.1` · GPL-3.0-only · No Valve source code or TF2 game assets included.
+> **Official Release:** `v0.1.3` · GPL-3.0-only · No Valve source code or TF2 game assets included.
 
 ## Purpose
 
@@ -18,7 +18,7 @@ Place downloaded `.bsp` files into your local `Team Fortress 2/tf/download/maps/
 
 ## Quick Start
 
-1. Download `tf2-demo-player-native-v0.1-win64.zip` from [Releases](https://github.com/elo6371/tf2-demo-player-native/releases/latest).
+1. Download `tf2-demo-player-native-v0.1.3-win64.zip` from [Releases](https://github.com/elo6371/tf2-demo-player-native/releases/latest).
 2. Extract anywhere and double-click `tf2_demo_native.exe`.
 3. On first launch, it automatically locates your local `Team Fortress 2/tf` folder (or lets you select it).
 4. Drag and drop any `.dem` file (or click **Open Demo**) to run quick analysis. Review anomalies or **Match Stats** first, then click **Play Demo** to open the 3D workspace.
@@ -39,13 +39,14 @@ Place downloaded `.bsp` files into your local `Team Fortress 2/tf/download/maps/
 | **Review** | `K` / `Shift+K` | Toggle tick bookmark / jump to next bookmark |
 | **Spectate** | `1`–`9` / `Shift+1`–`9` | Spectate RED / BLU player 1–9 (6s & HL; empty slots do nothing, or click right roster) |
 | **Camera** | `F9` / `F10` / `Home` | Toggle Free Fly / Reset to player / Reset view |
-| **Camera** | `W A S D` + Mouse (Free Cam) | Fly and look around (`Alt` temporarily unlocks cursor) |
+| **Camera** | `W A S D` + Mouse (Free Cam) | Fly and look around in Free Camera |
+| **Camera** | Hold `Alt` / `Esc` (Free Cam) | Hold `Alt` to temporarily release and show the mouse cursor; press `Esc` in Free Cam to unlock the cursor while keeping the view fixed |
 | **Camera** | `F1`–`F8` / `Ctrl+F1`–`F8` | Jump to / save camera bookmark slots 1–8 |
 | **Overlays** | `Q` / `M` / `E` | Toggle X-Ray outlines / 2D Map Overview / Broadcast HUD |
 | **Panels** | `F8` | Open / close Match Stats (`logs.tf`-style scoreboard) |
 | **Audio** | `Ctrl+M` / `Ctrl+[` / `Ctrl+]` | Mute / Volume down / Volume up |
 | **Window** | `F11` or `Alt+Enter` | Toggle Fullscreen |
-| **Settings** | `Ctrl+,` / `Esc` | Open Settings (language, theme, shortcuts) / Return to Launcher |
+| **Settings** | `Ctrl+,` / `Esc` | Open Settings (language, theme, shortcuts) / Close analysis overlay or release Free Cam cursor |
 
 ## Requirements
 
@@ -69,7 +70,7 @@ Copyright (C) 2026 elo6371 and contributors. Licensed under **GPL-3.0-only** —
 
 ---
 
-## 中文介绍（v0.1 正式版）
+## 中文介绍（v0.1.3）
 
 **TF2 Demo Player Native** 是一款基于 C++17、Win32、Direct2D 和 Direct3D 11 开发的 Windows 原生《军团要塞 2》录像（`.dem`）播放器，**核心用途是为 6s（6v6）与 Highlander（HL）竞技比赛提供高效复盘工具**，无需启动游戏客户端或依赖 Source 引擎。
 
@@ -83,7 +84,7 @@ Copyright (C) 2026 elo6371 and contributors. Licensed under **GPL-3.0-only** —
 
 ### 快速使用
 
-1. 前往 [Releases](https://github.com/elo6371/tf2-demo-player-native/releases/latest) 下载 `tf2-demo-player-native-v0.1-win64.zip` 并解压。
+1. 前往 [Releases](https://github.com/elo6371/tf2-demo-player-native/releases/latest) 下载 `tf2-demo-player-native-v0.1.3-win64.zip` 并解压。
 2. 双击 `tf2_demo_native.exe`，程序会自动定位本机 `Team Fortress 2/tf` 目录（默认英文界面，可在右上角切换中文）。
 3. 拖入或点击 **Open Demo（打开 Demo）** 即可快速分析异常帧与对局数据；确认后点击 **Play Demo（播放 Demo）** 进入 3D 复盘工作区。
 
@@ -103,13 +104,14 @@ Copyright (C) 2026 elo6371 and contributors. Licensed under **GPL-3.0-only** —
 | **复盘跳转** | `K` / `Shift+K` | 添加或移除时间书签 / 跳到下一个书签 |
 | **视角与观战** | `1`–`9` / `Shift+1`–`9` | 观战 RED / BLU 1–9 号位玩家（适配 6s 与 HL，6s 中空位无反应；也可直接点右侧名单） |
 | **视角与观战** | `F9` / `F10` / `Home` | 切换自由飞行 / 回到跟随玩家 / 重置视角 |
-| **视角与观战** | `W A S D` + 鼠标拖动（自由视角） | 自由飞行与转向（按住 `Alt` 临时释放鼠标锁定） |
+| **视角与观战** | `W A S D` + 鼠标（自由视角） | 自由飞行与转向 |
+| **视角与观战** | 按住 `Alt` / `Esc`（自由视角） | 按住 `Alt` 可临时切出鼠标指针（松开恢复视角控制）；自由视角下按 `Esc` 直接释放鼠标并保持视角固定 |
 | **视角与观战** | `F1`–`F8` / `Ctrl+F1`–`F8` | 跳转 / 保存 1–8 号镜头机位书签 |
 | **叠加显示** | `Q` / `M` / `E` | 开关人物透视描边 / 2D 战术地图总览 / 转播 HUD |
 | **数据面板** | `F8` | 打开 / 关闭对局数据面板（仿 `logs.tf` 排版） |
 | **音频控制** | `Ctrl+M` / `Ctrl+[` / `Ctrl+]` | 静音 / 降低音量 / 提高音量 |
 | **窗口模式** | `F11` 或 `Alt+Enter` | 切换全屏 / 窗口模式 |
-| **设置与返回** | `Ctrl+,` / `Esc` | 打开设置（语言、主题、自定义快捷键）/ 返回启动器 |
+| **设置与关闭** | `Ctrl+,` / `Esc` | 打开设置（语言、主题、自定义快捷键）/ 关闭分析弹窗或释放自由视角鼠标 |
 
 ### 运行要求与协议
 
