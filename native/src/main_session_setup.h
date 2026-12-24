@@ -1211,6 +1211,7 @@
     std::array<std::int32_t, 3> scopedAim{{-1, -1, -1}};
     std::int32_t doubleJump = -1;
     std::int32_t scoutBallThrow = -1;
+    std::int32_t scoutBallThrowCrouched = -1;
     std::int32_t swim = -1;
     std::int32_t swimAttack = -1;
     std::int32_t swimAttackDeployed = -1;

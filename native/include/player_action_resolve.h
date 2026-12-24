@@ -40,7 +40,10 @@ inline std::string resolveWeaponPoseFamily(std::string_view modelPath,
                                            std::string_view schemaAnimationSlot) {
   std::string family(schemaAnimationSlot);
   if (weaponClassName == "CWeaponMedigun") return "secondary";
-  if (weaponClassName == "CTFBat") return "melee";
+  if (weaponClassName == "CTFBat" || weaponClassName == "CTFBat_Giftwrap"
+      || weaponClassName == "CTFBat_Wood" || weaponClassName == "CTFBat_Fish") {
+    return "melee";
+  }
   if (modelPath == "models/player/demo.mdl") {
     if (weaponClassName == "CTFGrenadeLauncher" || weaponClassName == "CTFCannon") {
       return "secondary";
@@ -335,7 +338,8 @@ inline GestureClipInfo resolvePlayerGestureClip(
     }
   } else if (activity == GestureActivity::AttackSecondary
       && (gestureWeaponClass == "CTFBat_Giftwrap" || gestureWeaponClass == "CTFBat_Wood")) {
-    sequence = choice.scoutBallThrow;
+    sequence = stanceCrouched && choice.scoutBallThrowCrouched >= 0
+      ? choice.scoutBallThrowCrouched : choice.scoutBallThrow;
   } else if (activity == GestureActivity::AttackSecondary
       && gestureWeaponClass == "CTFFlameThrower"
       && modelPath == "models/player/pyro.mdl") {

@@ -1806,24 +1806,18 @@ struct D2dShellRuntime::Impl {
   int timelineEdit = 0;
   bool timelineEditInvalid = false;
   std::wstring timelineEditValue;
-  bool timelineDisplayMenuOpen = false;
   bool timelineShowKills = true;
   bool timelineShowUbers = true;
   bool timelineShowHighlights = true;
   bool timelineShowAnomalies = true;
-
-  UiRectF timelineDisplayMenuRect(const WorkspaceLayout& layout) const {
-    if (!layout.timelineDisplayButton.valid()) return {};
-    const float sc = layout.scale;
-    const float menuW = 158.0f * sc;
-    const float rowH = 23.0f * sc;
-    const float pad = 4.0f * sc;
-    const float menuH = 4.0f * rowH + 2.0f * pad;
-    const float maxX = (std::max)(layout.transport.x, layout.transport.right() - menuW);
-    const float menuX = std::clamp(layout.timelineDisplayButton.x, layout.transport.x, maxX);
-    const float menuY = layout.timelineDisplayButton.bottom() + 2.0f * sc;
-    return {menuX, menuY, menuW, menuH};
-  }
+  HWND timelineDisplayPopup = nullptr;
+  ComPtr<ID2D1HwndRenderTarget> timelineDisplayTarget;
+  ComPtr<ID2D1SolidColorBrush> timelineDisplayBrushes[static_cast<int>(UiPalette::Count)];
+  UiTheme appliedTimelineDisplayBrushTheme = UiTheme::Night;
+  bool drawingTimelineDisplay = false;
+  int timelineDisplayHoverIndex = -1;
+  bool timelineDisplayMouseTracking = false;
+  ULONGLONG timelineDisplayClosedMs = 0;
   float smoothStartupProgress = 0.0f;
   ULONGLONG smoothStartupProgressMs = 0;
   float smoothPlayheadX = -1.0f;
@@ -2340,6 +2334,14 @@ struct D2dShellRuntime::Impl {
       }
       appliedStatsBrushTheme = current;
     }
+    if (appliedTimelineDisplayBrushTheme != current) {
+      for (int index = 0; index < static_cast<int>(UiPalette::Count); ++index) {
+        if (timelineDisplayBrushes[index]) {
+          timelineDisplayBrushes[index]->SetColor(paletteBrush(static_cast<UiPalette>(index)));
+        }
+      }
+      appliedTimelineDisplayBrushTheme = current;
+    }
   }
 
   void syncChristmasTimer(HWND hwnd) {
@@ -2358,10 +2360,12 @@ struct D2dShellRuntime::Impl {
   ID2D1SolidColorBrush* brush(UiPalette token) const {
     const int index = static_cast<int>(token);
     if (index < 0 || index >= static_cast<int>(UiPalette::Count)) return nullptr;
+    if (drawingTimelineDisplay) return timelineDisplayBrushes[index].Get();
     return drawingStats ? statsBrushes[index].Get() : brushes[index].Get();
   }
 
   ID2D1RenderTarget* drawTarget() const {
+    if (drawingTimelineDisplay) return timelineDisplayTarget.Get();
     if (drawingStats) return statsTarget.Get();
     return context.Get();
   }
@@ -3972,12 +3976,12 @@ struct D2dShellRuntime::Impl {
         const bool anyHidden = !timelineShowKills || !timelineShowUbers
           || !timelineShowHighlights || !timelineShowAnomalies;
         fill(layout.timelineDisplayButton,
-          timelineDisplayMenuOpen ? UiPalette::Accent
+          timelineDisplayPopup ? UiPalette::Accent
             : (anyHidden ? UiPalette::Highlight : UiPalette::Panel));
         stroke(layout.timelineDisplayButton, UiPalette::Line, 1.0f, false);
         text(FontSlot::Small, uiPick(L"时间轴显示", L"Timeline", L"타임라인"),
           layout.timelineDisplayButton,
-          timelineDisplayMenuOpen ? UiPalette::Background : UiPalette::Text,
+          timelineDisplayPopup ? UiPalette::Background : UiPalette::Text,
           DWRITE_TEXT_ALIGNMENT_CENTER);
       }
       if (layout.volumeSlider.valid()) {
@@ -4253,7 +4257,7 @@ struct D2dShellRuntime::Impl {
     if (model.review.active) drawHudShapes(model.review.primitives, layout.scale);
     const std::wstring& activeTooltip = !uberTooltip.empty() ? uberTooltip
       : ((timelineShowKills && !model.killTooltip.empty()) ? model.killTooltip : model.roundTooltip);
-    if (!activeTooltip.empty() && !timelineDisplayMenuOpen) {
+    if (!activeTooltip.empty()) {
       const float scale = layout.scale;
       const float width = (std::min)(layout.strip.w, 450.0f * scale);
       const float left = std::clamp(static_cast<float>(workspaceTimelinePointer.x) - 12.0f * scale,
@@ -4263,32 +4267,6 @@ struct D2dShellRuntime::Impl {
       text(FontSlot::Small, activeTooltip,
         {tooltip.x + 8.0f * scale, tooltip.y, tooltip.w - 16.0f * scale, tooltip.h},
         UiPalette::Text, DWRITE_TEXT_ALIGNMENT_LEADING);
-    }
-    if (timelineDisplayMenuOpen && layout.timelineDisplayButton.valid()) {
-      const float sc = layout.scale;
-      const UiRectF menu = timelineDisplayMenuRect(layout);
-      fill(menu, UiPalette::Panel);
-      stroke(menu, UiPalette::Accent, 1.0f, false);
-      struct DisplayToggleItem { bool on; const wchar_t* label; };
-      const DisplayToggleItem items[4] = {
-        {timelineShowKills, uiPick(L"击杀/死亡信息", L"Kills / Deaths", L"킬/데스 정보")},
-        {timelineShowUbers, uiPick(L"Uber 开启信息", L"Uber Charges", L"우버 사용 정보")},
-        {timelineShowHighlights, uiPick(L"精彩时刻信息", L"Highlights", L"하이라이트 정보")},
-        {timelineShowAnomalies, uiPick(L"异常帧信息", L"Anomalies", L"이상 프레임 정보")},
-      };
-      const float pad = 4.0f * sc;
-      const float rowH = 23.0f * sc;
-      for (int i = 0; i < 4; ++i) {
-        const UiRectF row{menu.x + pad, menu.y + pad + i * rowH, menu.w - 2.0f * pad, rowH - 1.0f * sc};
-        const bool hovered = row.contains(
-          static_cast<float>(workspaceTimelinePointer.x),
-          static_cast<float>(workspaceTimelinePointer.y));
-        if (hovered) fill(row, UiPalette::Highlight);
-        const std::wstring prefix = items[i].on ? L"☑  " : L"☐  ";
-        text(FontSlot::Small, prefix + items[i].label,
-          {row.x + 6.0f * sc, row.y, row.w - 10.0f * sc, row.h},
-          items[i].on ? UiPalette::Text : UiPalette::Muted, DWRITE_TEXT_ALIGNMENT_LEADING);
-      }
     }
   }
 
@@ -4302,7 +4280,215 @@ struct D2dShellRuntime::Impl {
     statsTarget.Reset();
   }
 
+  void releaseTimelineDisplayTarget() {
+    for (auto& entry : timelineDisplayBrushes) entry.Reset();
+    timelineDisplayTarget.Reset();
+  }
+
+  void closeTimelineDisplayPopup() {
+    if (timelineDisplayPopup) DestroyWindow(timelineDisplayPopup);
+  }
+
+  void paintTimelineDisplayPopup(HWND popup) {
+    if (!ensureFactories()) return;
+    RECT area{};
+    if (!GetClientRect(popup, &area) || area.right <= 0 || area.bottom <= 0) return;
+    const auto size = D2D1::SizeU(static_cast<UINT>(area.right), static_cast<UINT>(area.bottom));
+    if (!timelineDisplayTarget) {
+      const auto properties = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(), 96.0f, 96.0f);
+      if (FAILED(factory->CreateHwndRenderTarget(properties,
+            D2D1::HwndRenderTargetProperties(popup, size, D2D1_PRESENT_OPTIONS_IMMEDIATELY),
+            timelineDisplayTarget.GetAddressOf()))) return;
+      for (int index = 0; index < static_cast<int>(UiPalette::Count); ++index) {
+        if (FAILED(timelineDisplayTarget->CreateSolidColorBrush(paletteBrush(static_cast<UiPalette>(index)),
+              timelineDisplayBrushes[index].GetAddressOf()))) {
+          releaseTimelineDisplayTarget();
+          return;
+        }
+      }
+      appliedTimelineDisplayBrushTheme = uiTheme();
+    }
+    syncBrushesForTheme();
+    const float sc = static_cast<float>(GetDpiForWindow(popup)) / 96.0f;
+    const float scale = sc > 0.0f ? sc : 1.0f;
+    if (!makeFormats(scale)) return;
+    const float w = static_cast<float>(size.width);
+    const float h = static_cast<float>(size.height);
+    const float pad = 5.0f * scale;
+    const float rowH = (h - 2.0f * pad) / 4.0f;
+    struct DisplayToggleItem { bool on; const wchar_t* label; };
+    const DisplayToggleItem items[4] = {
+      {timelineShowKills, uiPick(L"击杀/死亡信息", L"Kills / Deaths", L"킬/데스 정보")},
+      {timelineShowUbers, uiPick(L"Uber 开启信息", L"Uber Charges", L"우버 사용 정보")},
+      {timelineShowHighlights, uiPick(L"精彩时刻信息", L"Highlights", L"하이라이트 정보")},
+      {timelineShowAnomalies, uiPick(L"异常帧信息", L"Anomalies", L"이상 프레임 정보")},
+    };
+    drawingTimelineDisplay = true;
+    timelineDisplayTarget->BeginDraw();
+    timelineDisplayTarget->Clear(paletteBrush(UiPalette::Panel));
+    stroke({0.5f, 0.5f, w - 1.0f, h - 1.0f}, UiPalette::Accent, 1.25f, false);
+    for (int i = 0; i < 4; ++i) {
+      const UiRectF row{pad, pad + i * rowH, w - 2.0f * pad, rowH - 1.0f};
+      if (timelineDisplayHoverIndex == i) fill(row, UiPalette::Highlight);
+      const float boxSize = 12.0f * scale;
+      const UiRectF box{row.x + 6.0f * scale, row.y + (row.h - boxSize) * 0.5f, boxSize, boxSize};
+      fill(box, items[i].on ? UiPalette::Accent : UiPalette::Background);
+      stroke(box, items[i].on ? UiPalette::Accent : UiPalette::Line, 1.0f, false);
+      if (items[i].on) {
+        line(box.x + 2.5f * scale, box.y + box.h * 0.52f,
+             box.x + box.w * 0.42f, box.y + box.h - 2.8f * scale, UiPalette::Background, 1.6f * scale);
+        line(box.x + box.w * 0.42f, box.y + box.h - 2.8f * scale,
+             box.x + box.w - 2.2f * scale, box.y + 3.0f * scale, UiPalette::Background, 1.6f * scale);
+      }
+      text(FontSlot::Small, items[i].label,
+        {box.right() + 7.0f * scale, row.y, row.right() - box.right() - 10.0f * scale, row.h},
+        items[i].on ? UiPalette::Text : UiPalette::Muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+    }
+    const HRESULT result = timelineDisplayTarget->EndDraw();
+    drawingTimelineDisplay = false;
+    if (result == D2DERR_RECREATE_TARGET) releaseTimelineDisplayTarget();
+  }
+
+  static LRESULT CALLBACK timelineDisplayPopupProc(HWND popup, UINT message, WPARAM wp, LPARAM lp) {
+    if (message == WM_NCCREATE) {
+      const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lp);
+      SetWindowLongPtrW(popup, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+      return TRUE;
+    }
+    auto* self = reinterpret_cast<Impl*>(GetWindowLongPtrW(popup, GWLP_USERDATA));
+    if (!self) return DefWindowProcW(popup, message, wp, lp);
+    switch (message) {
+    case WM_ERASEBKGND:
+      return 1;
+    case WM_PAINT: {
+      PAINTSTRUCT paint{};
+      BeginPaint(popup, &paint);
+      self->paintTimelineDisplayPopup(popup);
+      EndPaint(popup, &paint);
+      return 0;
+    }
+    case WM_MOUSEMOVE: {
+      if (!self->timelineDisplayMouseTracking) {
+        TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, popup, 0};
+        self->timelineDisplayMouseTracking = TrackMouseEvent(&track) != FALSE;
+      }
+      RECT area{};
+      GetClientRect(popup, &area);
+      const float sc = static_cast<float>(GetDpiForWindow(popup)) / 96.0f;
+      const float scale = sc > 0.0f ? sc : 1.0f;
+      const float pad = 5.0f * scale;
+      const float rowH = (static_cast<float>(area.bottom) - 2.0f * pad) / 4.0f;
+      const float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
+      int hover = -1;
+      if (rowH > 0.0f && y >= pad && y < static_cast<float>(area.bottom) - pad) {
+        hover = std::clamp(static_cast<int>((y - pad) / rowH), 0, 3);
+      }
+      if (hover != self->timelineDisplayHoverIndex) {
+        self->timelineDisplayHoverIndex = hover;
+        InvalidateRect(popup, nullptr, FALSE);
+      }
+      return 0;
+    }
+    case WM_MOUSELEAVE:
+      self->timelineDisplayMouseTracking = false;
+      if (self->timelineDisplayHoverIndex != -1) {
+        self->timelineDisplayHoverIndex = -1;
+        InvalidateRect(popup, nullptr, FALSE);
+      }
+      return 0;
+    case WM_LBUTTONUP: {
+      RECT area{};
+      GetClientRect(popup, &area);
+      const float sc = static_cast<float>(GetDpiForWindow(popup)) / 96.0f;
+      const float scale = sc > 0.0f ? sc : 1.0f;
+      const float pad = 5.0f * scale;
+      const float rowH = (static_cast<float>(area.bottom) - 2.0f * pad) / 4.0f;
+      const float y = static_cast<float>(static_cast<short>(HIWORD(lp)));
+      if (rowH > 0.0f && y >= pad && y < static_cast<float>(area.bottom) - pad) {
+        const int row = std::clamp(static_cast<int>((y - pad) / rowH), 0, 3);
+        if (row == 0) self->timelineShowKills = !self->timelineShowKills;
+        else if (row == 1) self->timelineShowUbers = !self->timelineShowUbers;
+        else if (row == 2) self->timelineShowHighlights = !self->timelineShowHighlights;
+        else if (row == 3) self->timelineShowAnomalies = !self->timelineShowAnomalies;
+        InvalidateRect(popup, nullptr, FALSE);
+        const HWND owner = GetWindow(popup, GW_OWNER);
+        if (owner) InvalidateRect(owner, nullptr, FALSE);
+      }
+      return 0;
+    }
+    case WM_ACTIVATE:
+      if (LOWORD(wp) == WA_INACTIVE) {
+        self->timelineDisplayClosedMs = GetTickCount64();
+        DestroyWindow(popup);
+      }
+      return 0;
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN:
+      if (wp == VK_ESCAPE) {
+        DestroyWindow(popup);
+        return 0;
+      }
+      break;
+    case WM_NCDESTROY: {
+      self->timelineDisplayPopup = nullptr;
+      self->timelineDisplayHoverIndex = -1;
+      self->timelineDisplayMouseTracking = false;
+      self->releaseTimelineDisplayTarget();
+      const HWND owner = GetWindow(popup, GW_OWNER);
+      if (owner) InvalidateRect(owner, nullptr, FALSE);
+      break;
+    }
+    default:
+      break;
+    }
+    return DefWindowProcW(popup, message, wp, lp);
+  }
+
+  void openTimelineDisplayPopup(HWND owner, const WorkspaceLayout& layout) {
+    if (timelineDisplayPopup) {
+      closeTimelineDisplayPopup();
+      return;
+    }
+    if (!layout.timelineDisplayButton.valid()) return;
+    const HINSTANCE instance = GetModuleHandleW(nullptr);
+    constexpr wchar_t className[] = L"TF2DemoTimelineDisplayPopup";
+    WNDCLASSW type{};
+    type.lpfnWndProc = timelineDisplayPopupProc;
+    type.hInstance = instance;
+    type.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+    type.lpszClassName = className;
+    if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return;
+    const float sc = layout.scale > 0.0f ? layout.scale : 1.0f;
+    const int popupW = static_cast<int>(std::lround(166.0f * sc));
+    const int popupH = static_cast<int>(std::lround((4.0f * 26.0f + 10.0f) * sc));
+    POINT pt{
+      static_cast<LONG>(std::lround(layout.timelineDisplayButton.x)),
+      static_cast<LONG>(std::lround(layout.timelineDisplayButton.y))
+    };
+    ClientToScreen(owner, &pt);
+    int x = pt.x;
+    int y = pt.y - popupH - static_cast<int>(std::lround(4.0f * sc));
+    MONITORINFO monitor{sizeof(monitor)};
+    if (GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &monitor)) {
+      const RECT& area = monitor.rcWork;
+      x = std::clamp(x, static_cast<int>(area.left), (std::max)(static_cast<int>(area.left), static_cast<int>(area.right) - popupW));
+      y = std::clamp(y, static_cast<int>(area.top), (std::max)(static_cast<int>(area.top), static_cast<int>(area.bottom) - popupH));
+    }
+    timelineDisplayHoverIndex = -1;
+    timelineDisplayPopup = CreateWindowExW(
+      WS_EX_TOOLWINDOW | WS_EX_TOPMOST, className, L"", WS_POPUP,
+      x, y, popupW, popupH, owner, nullptr, instance, this);
+    if (timelineDisplayPopup) {
+      ShowWindow(timelineDisplayPopup, SW_SHOW);
+      SetForegroundWindow(timelineDisplayPopup);
+      InvalidateRect(timelineDisplayPopup, nullptr, FALSE);
+      InvalidateRect(owner, nullptr, FALSE);
+    }
+  }
+
   void closeMatchStats() {
+    closeTimelineDisplayPopup();
     if (matchStatsWindow) DestroyWindow(matchStatsWindow);
   }
 
@@ -5331,30 +5517,13 @@ bool D2dShellRuntime::handleMessage(HWND window, UINT message, WPARAM wParam,
       if (workspaceLayout.timelineDisplayButton.valid()
           && workspaceLayout.timelineDisplayButton.contains(matchX, matchY)) {
         if (message == WM_LBUTTONDOWN) {
-          impl_->timelineDisplayMenuOpen = !impl_->timelineDisplayMenuOpen;
-          InvalidateRect(window, nullptr, FALSE);
+          if (impl_->timelineDisplayPopup) {
+            impl_->closeTimelineDisplayPopup();
+          } else if (GetTickCount64() - impl_->timelineDisplayClosedMs >= 200u) {
+            impl_->openTimelineDisplayPopup(window, workspaceLayout);
+          }
         }
         return true;
-      }
-      if (impl_->timelineDisplayMenuOpen && workspaceLayout.timelineDisplayButton.valid()) {
-        const UiRectF menu = impl_->timelineDisplayMenuRect(workspaceLayout);
-        if (menu.contains(matchX, matchY)) {
-          if (message == WM_LBUTTONDOWN) {
-            const float sc = workspaceLayout.scale;
-            const int rowIdx = static_cast<int>((matchY - (menu.y + 4.0f * sc)) / (23.0f * sc));
-            if (rowIdx == 0) impl_->timelineShowKills = !impl_->timelineShowKills;
-            else if (rowIdx == 1) impl_->timelineShowUbers = !impl_->timelineShowUbers;
-            else if (rowIdx == 2) impl_->timelineShowHighlights = !impl_->timelineShowHighlights;
-            else if (rowIdx == 3) impl_->timelineShowAnomalies = !impl_->timelineShowAnomalies;
-            InvalidateRect(window, nullptr, FALSE);
-          }
-          return true;
-        }
-        if (message == WM_LBUTTONDOWN) {
-          impl_->timelineDisplayMenuOpen = false;
-          InvalidateRect(window, nullptr, FALSE);
-          return true;
-        }
       }
     }
     if (message == WM_LBUTTONDOWN) {

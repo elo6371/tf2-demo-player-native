@@ -2335,12 +2335,16 @@ if (s_ragdollSessionGen != g_demoSessionGeneration) {
                     choice.swimReloadEnd = swimAction(ActionKind::ReloadEnd, swimFamily);
                   }
                   if (instance.modelPath == "models/player/scout.mdl") {
-                    choice.scoutBallThrow = tf2::native::chooseExactPlayerSequence(
-                      binding->anims.sequences.size(), labelAt, frameCountAt, "throw_fire", nullptr);
-                    if (choice.scoutBallThrow >= 0
-                        && !usableActionAt(static_cast<std::size_t>(choice.scoutBallThrow))) {
-                      choice.scoutBallThrow = -1;
-                    }
+                    const auto pickScoutStunSwing = [&](const char* name) -> std::int32_t {
+                      const auto seq = tf2::native::chooseExactPlayerSequence(
+                        binding->anims.sequences.size(), labelAt, frameCountAt, name, nullptr);
+                      if (seq >= 0 && usableActionAt(static_cast<std::size_t>(seq))) return seq;
+                      return -1;
+                    };
+                    choice.scoutBallThrow = pickScoutStunSwing("stun_swing");
+                    if (choice.scoutBallThrow < 0) choice.scoutBallThrow = pickScoutStunSwing("layer_stun_swing");
+                    choice.scoutBallThrowCrouched = pickScoutStunSwing("stun_swing_crouch");
+                    if (choice.scoutBallThrowCrouched < 0) choice.scoutBallThrowCrouched = choice.scoutBallThrow;
                   }
                   if (instance.modelPath == "models/player/medic.mdl") {
                     for (std::size_t crouched = 0; crouched < choice.medigunGestures.size(); ++crouched) {
