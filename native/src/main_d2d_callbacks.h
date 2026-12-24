@@ -8,7 +8,27 @@
 // which needs it to report the same refusal setWindowFullscreen() applies -- can
 // read it. A static inside the anonymous namespace that follows would also be
 // visible from global scope, but not from a definition that sits ABOVE it.
+#include "demo_batch_scan.h"
 static bool g_windowSizePinned = false;
+static tf2::native::DemoLibrary g_demoLibrary;
+static bool g_demoLibraryLoaded = false;
+static std::filesystem::path demoLibraryIndexPath() {
+  wchar_t exeBuf[MAX_PATH]{};
+  const DWORD len = GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
+  if (len > 0 && len < MAX_PATH) {
+    const std::filesystem::path exeDir = std::filesystem::path(exeBuf).parent_path();
+    if (!exeDir.empty()) return exeDir / L"demo_library_index.tsv";
+  }
+  const auto ini = tf2::native::uiSettingsPath();
+  return ini.empty() ? std::filesystem::path{} : (ini.parent_path() / L"demo_library_index.tsv");
+}
+static tf2::native::DemoLibrary* d2dDemoLibraryCallback(void*) {
+  if (!g_demoLibraryLoaded) {
+    g_demoLibraryLoaded = true;
+    g_demoLibrary.loadIndex(demoLibraryIndexPath());
+  }
+  return &g_demoLibrary;
+}
 
 // I2 (2026-11-23): F11 toggles borderless fullscreen, and the camera script's
 // 'fullscreen' step drives the SAME function so a gate can prove what the key
@@ -227,6 +247,22 @@ tf2::native::UiSnapshot d2dSnapshotCallback(void*) {
     snapshot.mapName = queryRecentDemoMeta(g_launcherImport.demo).mapName;
     snapshot.recordingType.clear();
     snapshot.ticks = 0;
+    static std::filesystem::path s_lastSelectedPath;
+    static tf2::native::ScannedDemoEntry s_lastSelectedEntry;
+    if (s_lastSelectedPath != g_launcherImport.demo) {
+      s_lastSelectedPath = g_launcherImport.demo;
+      s_lastSelectedEntry = {};
+      (void)tf2::native::readDemoHeaderFast(g_launcherImport.demo, s_lastSelectedEntry);
+    }
+    if (s_lastSelectedEntry.valid) {
+      if (snapshot.mapName.empty()) snapshot.mapName = s_lastSelectedEntry.mapName;
+      if (s_lastSelectedEntry.recordingType == tf2::native::ScannedRecordingType::SourceTv) {
+        snapshot.recordingType = "SourceTV";
+      } else if (s_lastSelectedEntry.recordingType == tf2::native::ScannedRecordingType::Pov) {
+        snapshot.recordingType = "POV";
+      }
+      snapshot.ticks = s_lastSelectedEntry.ticks;
+    }
     snapshot.screen = tf2::native::UiScreen::Opening;
     snapshot.importStatus = tf2::native::ImportStatus::Idle;
   }
@@ -361,6 +397,105 @@ void d2dOpenFileCallback(void*) {
     picked = chooseDemoFile(g_productWindow, path);
   }
   if (picked && IsWindow(g_productWindow)) (void)d2dOpenDemoPath(std::move(path));
+}
+
+void d2dOpenDemoPathCallback(void*, const std::filesystem::path& path) {
+  if (!g_nativeUi || g_choosingDemoFile || path.empty()) return;
+  (void)d2dOpenDemoPath(path);
+}
+
+void d2dSelectDemoPathCallback(void*, const std::filesystem::path& path) {
+  if (!g_nativeUi || g_choosingDemoFile || path.empty()
+      || g_launcherImport.load == LauncherLoad::Inactive
+      || g_launcherImport.load == LauncherLoad::Analyzing
+      || g_launcherImport.load == LauncherLoad::Preparing) return;
+  if (path == g_launcherImport.demo && g_launcherImport.load != LauncherLoad::ChooseDemo) return;
+  g_launcherImport.demo = path;
+  g_launcherImport.matchStats = {};
+  g_launcherImport.progress = 0;
+  g_launcherImport.skipAnalysis = false;
+  g_launcherImport.selection = -2;
+  g_launcherImport.load = queryRecentDemoMeta(g_launcherImport.demo).analyzed
+    ? LauncherLoad::Analyzing
+    : LauncherLoad::Selected;
+}
+
+void d2dStartBatchScanCallback(void*) {
+  if (!g_productWindow || g_choosingDemoFile) return;
+  if (g_demoLibrary.isScanning()) {
+    g_demoLibrary.cancelScan();
+    return;
+  }
+  std::filesystem::path folder;
+  bool picked = false;
+  {
+    g_choosingDemoFile = true;
+    struct ResetGuard { ~ResetGuard() { g_choosingDemoFile = false; } } guard;
+    std::filesystem::path defaultDir;
+    auto tryRoot = [&](const std::filesystem::path& root) {
+      if (!defaultDir.empty() || root.empty()) return;
+      std::error_code ec;
+      if (std::filesystem::is_directory(root / L"demos", ec) && !ec) {
+        defaultDir = root / L"demos";
+      } else if (std::filesystem::is_directory(root / L"tf" / L"demos", ec) && !ec) {
+        defaultDir = root / L"tf" / L"demos";
+      } else if (std::filesystem::is_directory(root, ec) && !ec) {
+        defaultDir = root;
+      }
+    };
+    if (g_nativeUi) tryRoot(g_nativeUi->settings().tfRoot);
+    if (defaultDir.empty()) {
+      tryRoot(std::filesystem::path(L"D:\\SteamLibrary\\steamapps\\common\\Team Fortress 2\\tf"));
+      tryRoot(std::filesystem::path(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\Team Fortress 2\\tf"));
+    }
+    if (!defaultDir.empty()) {
+      std::error_code ec;
+      const auto canon = std::filesystem::weakly_canonical(defaultDir, ec);
+      if (!ec && !canon.empty()) defaultDir = canon;
+      defaultDir.make_preferred();
+    }
+
+    const HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const bool coOwned = SUCCEEDED(coHr);
+    IFileOpenDialog* dialog = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog))) && dialog) {
+      DWORD options = 0;
+      if (SUCCEEDED(dialog->GetOptions(&options))) {
+        dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+      }
+      dialog->SetTitle(L"选择要批量扫描的 Demo 文件夹 / Select demo folder");
+      if (!defaultDir.empty()) {
+        IShellItem* initialFolder = nullptr;
+        if (SUCCEEDED(SHCreateItemFromParsingName(defaultDir.c_str(), nullptr, IID_PPV_ARGS(&initialFolder))) && initialFolder) {
+          dialog->SetFolder(initialFolder);
+          dialog->SetDefaultFolder(initialFolder);
+          initialFolder->Release();
+        }
+      }
+      if (SUCCEEDED(dialog->Show(g_productWindow))) {
+        IShellItem* resultItem = nullptr;
+        if (SUCCEEDED(dialog->GetResult(&resultItem)) && resultItem) {
+          PWSTR pathStr = nullptr;
+          if (SUCCEEDED(resultItem->GetDisplayName(SIGDN_FILESYSPATH, &pathStr)) && pathStr) {
+            folder = std::filesystem::path(pathStr);
+            picked = true;
+            CoTaskMemFree(pathStr);
+          }
+          resultItem->Release();
+        }
+      }
+      dialog->Release();
+    }
+    if (coOwned) CoUninitialize();
+  }
+  if (picked && !folder.empty()) {
+    g_demoLibraryLoaded = true;
+    g_demoLibrary.startScan(folder, demoLibraryIndexPath());
+  }
+}
+
+void d2dCancelBatchScanCallback(void*) {
+  g_demoLibrary.cancelScan();
 }
 
 void d2dOpenRecentCallback(void*, std::size_t index) {

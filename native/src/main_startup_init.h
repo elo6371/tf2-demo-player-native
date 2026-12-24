@@ -308,6 +308,11 @@
     callbacks.openFile = &d2dOpenFileCallback;
     callbacks.openRecent = &d2dOpenRecentCallback;
     callbacks.selectRecent = &d2dSelectRecentCallback;
+    callbacks.openDemoPath = &d2dOpenDemoPathCallback;
+    callbacks.selectDemoPath = &d2dSelectDemoPathCallback;
+    callbacks.startBatchScan = &d2dStartBatchScanCallback;
+    callbacks.cancelBatchScan = &d2dCancelBatchScanCallback;
+    callbacks.demoLibrary = &d2dDemoLibraryCallback;
     callbacks.analyzeDemo = &d2dAnalyzeDemoCallback;
     callbacks.clearDemoCache = &d2dClearDemoCacheCallback;
     callbacks.toggleMatchAnalysis = [](void*) {

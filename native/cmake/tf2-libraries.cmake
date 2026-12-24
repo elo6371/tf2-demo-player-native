@@ -31,6 +31,7 @@ add_library(tf2_core STATIC
   # T9/T90: the demo-header contract -- the one list of twelve sources.
   src/demo_header.cpp
   src/demo_header_core.cpp
+  src/demo_batch_scan.cpp
   src/demo_header_net.cpp
   src/demo_header_entity.cpp
   src/demo_header_strtab.cpp

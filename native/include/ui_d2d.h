@@ -165,9 +165,15 @@ struct StartupLayout {
   UiRectF dropZone;
   UiRectF dropText;
   UiRectF openButton;
+  UiRectF batchScanButton;
   UiRectF recentLabel;
+  UiRectF libraryModeToggle;
   UiRectF recentStatusFilter;
   UiRectF recentMapFilter;
+  UiRectF librarySearchBox;
+  UiRectF libraryTypeFilter;
+  UiRectF libraryRecorderFilter;
+  UiRectF libraryDateFilter;
   UiRectF recentList;
   UiRectF footer;
   UiRectF cacheClearButton;
@@ -662,6 +668,12 @@ D2dWorkspaceHit hitTestWorkspace(const WorkspaceLayout& layout,
 enum class StartupHitKind {
   None = 0,
   OpenButton,
+  BatchScanButton,
+  LibraryModeToggle,
+  LibrarySearchBox,
+  LibraryTypeFilter,
+  LibraryRecorderFilter,
+  LibraryDateFilter,
   ThemeButton,
   LanguageButton,
   DropZone,
@@ -707,6 +719,7 @@ struct StartupInteraction {
 // The device-bound runtime.
 // ---------------------------------------------------------------------------
 struct OverviewClassChip;
+class DemoLibrary;
 
 struct D2dRuntimeCallbacks {
   void* user = nullptr;
@@ -716,6 +729,11 @@ struct D2dRuntimeCallbacks {
   void (*openFile)(void* user) = nullptr;
   void (*openRecent)(void* user, std::size_t index) = nullptr;
   void (*selectRecent)(void* user, std::size_t index) = nullptr;
+  void (*openDemoPath)(void* user, const std::filesystem::path& path) = nullptr;
+  void (*selectDemoPath)(void* user, const std::filesystem::path& path) = nullptr;
+  void (*startBatchScan)(void* user) = nullptr;
+  void (*cancelBatchScan)(void* user) = nullptr;
+  DemoLibrary* (*demoLibrary)(void* user) = nullptr;
   void (*analyzeDemo)(void* user, int selectedRecent) = nullptr;
   void (*clearDemoCache)(void* user) = nullptr;
   void (*toggleMatchAnalysis)(void* user) = nullptr;

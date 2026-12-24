@@ -12,6 +12,7 @@
 #include "ui_d2d.h"
 #include "ui_christmas_decor.h"
 #include "map_overview.h"
+#include "demo_batch_scan.h"
 
 #include <d2d1_1.h>
 #include <d2d1_1helper.h>
@@ -23,6 +24,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cwctype>
 #include <cmath>
 #include <cstdio>
 #include <cwchar>
@@ -253,10 +255,16 @@ StartupLayout computeStartupLayout(unsigned clientWidth, unsigned clientHeight,
   layout.rightColumn = place(origin, scale, 488.0f, 96.0f, 428.0f, 494.0f);
   layout.dropZone = place(origin, scale, 24.0f, 96.0f, 440.0f, 96.0f);
   layout.dropText = place(origin, scale, 40.0f, 118.0f, 250.0f, 52.0f);
-  layout.openButton = place(origin, scale, 318.0f, 124.0f, 130.0f, 40.0f);
+  layout.openButton = place(origin, scale, 318.0f, 106.0f, 130.0f, 34.0f);
+  layout.batchScanButton = place(origin, scale, 318.0f, 146.0f, 130.0f, 34.0f);
   layout.recentLabel = place(origin, scale, 24.0f, 208.0f, 440.0f, 24.0f);
+  layout.libraryModeToggle = place(origin, scale, 114.0f, 208.0f, 112.0f, 22.0f);
   layout.recentStatusFilter = place(origin, scale, 232.0f, 208.0f, 94.0f, 22.0f);
   layout.recentMapFilter = place(origin, scale, 332.0f, 208.0f, 132.0f, 22.0f);
+  layout.librarySearchBox = place(origin, scale, 24.0f, 236.0f, 440.0f, 24.0f);
+  layout.libraryTypeFilter = place(origin, scale, 24.0f, 264.0f, 92.0f, 22.0f);
+  layout.libraryRecorderFilter = place(origin, scale, 122.0f, 264.0f, 138.0f, 22.0f);
+  layout.libraryDateFilter = place(origin, scale, 266.0f, 264.0f, 106.0f, 22.0f);
   layout.recentList = place(origin, scale, 24.0f, 236.0f, 440.0f, 354.0f);
   layout.selectedTitle = place(origin, scale, 488.0f, 96.0f, 428.0f, 36.0f);
   layout.statusPanel = place(origin, scale, 488.0f, 214.0f, 428.0f, 176.0f);
@@ -1737,6 +1745,14 @@ StartupHit hitTestStartup(const StartupLayout& layout, std::size_t recentCount,
     hit.kind = StartupHitKind::OpenButton;
     return hit;
   }
+  if (layout.batchScanButton.valid() && layout.batchScanButton.contains(x, y)) {
+    hit.kind = StartupHitKind::BatchScanButton;
+    return hit;
+  }
+  if (layout.libraryModeToggle.valid() && layout.libraryModeToggle.contains(x, y)) {
+    hit.kind = StartupHitKind::LibraryModeToggle;
+    return hit;
+  }
   if (layout.recentStatusFilter.valid() && layout.recentStatusFilter.contains(x, y)) {
     hit.kind = StartupHitKind::RecentStatusFilter;
     return hit;
@@ -1783,6 +1799,21 @@ struct D2dShellRuntime::Impl {
   int recentScroll = 0;
   bool recentOnlyAnalyzed = false;
   std::wstring recentMapFilter;
+  bool libraryMode = false;
+  std::wstring librarySearchQuery;
+  bool librarySearchFocused = false;
+  int libraryTypeFilter = 0;
+  std::wstring libraryRecorderFilter;
+  int libraryDatePreset = 0;
+  int librarySortMode = 0; // 0=POV优先, 1=日期时间, 2=文件大小, 3=地图
+  int libraryScroll = 0;
+  int librarySelectedIndex = -1;
+  std::uint64_t libraryCachedVersion = 0;
+  bool libraryFilterDirty = true;
+  bool batchScanTimerActive = false;
+  std::vector<ScannedDemoEntry> libraryEntries;
+  std::vector<std::size_t> libraryFilteredIndices;
+  static constexpr UINT_PTR kBatchScanTimerId = 0x54463259u;
   ShellStage stage = ShellStage::Startup;
   AnomalyFilter filter = AnomalyFilter::All;
   int anomalyScroll = 0;
@@ -2344,6 +2375,244 @@ struct D2dShellRuntime::Impl {
     }
   }
 
+  void syncBatchScanTimer(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    const DemoLibrary* lib = callbacks.demoLibrary ? callbacks.demoLibrary(callbacks.user) : nullptr;
+    const bool want = lib && lib->isScanning();
+    if (want && !batchScanTimerActive) {
+      if (SetTimer(hwnd, kBatchScanTimerId, 120u, nullptr) != 0) batchScanTimerActive = true;
+    } else if (!want && batchScanTimerActive) {
+      KillTimer(hwnd, kBatchScanTimerId);
+      batchScanTimerActive = false;
+    }
+  }
+
+  void refreshLibraryCache() {
+    DemoLibrary* lib = callbacks.demoLibrary ? callbacks.demoLibrary(callbacks.user) : nullptr;
+    if (!lib) return;
+    const std::uint64_t ver = lib->version();
+    if (ver != libraryCachedVersion) {
+      lib->snapshotEntries(libraryEntries);
+      libraryCachedVersion = ver;
+      libraryFilterDirty = true;
+    }
+    if (!libraryFilterDirty) return;
+    libraryFilterDirty = false;
+    libraryFilteredIndices.clear();
+    libraryFilteredIndices.reserve(libraryEntries.size());
+    std::wstring q = librarySearchQuery;
+    for (wchar_t& ch : q) ch = static_cast<wchar_t>(std::towlower(ch));
+    std::int64_t minEpoch = 0;
+    if (libraryDatePreset > 0) {
+      FILETIME utcNow{};
+      GetSystemTimeAsFileTime(&utcNow);
+      ULARGE_INTEGER u{};
+      u.LowPart = utcNow.dwLowDateTime;
+      u.HighPart = utcNow.dwHighDateTime;
+      const std::int64_t nowSec = static_cast<std::int64_t>(u.QuadPart / 10000000ULL - 11644473600ULL);
+      if (libraryDatePreset == 1) {
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        const std::int64_t secToday = static_cast<std::int64_t>(st.wHour) * 3600
+          + static_cast<std::int64_t>(st.wMinute) * 60 + static_cast<std::int64_t>(st.wSecond);
+        minEpoch = nowSec - secToday;
+      } else if (libraryDatePreset == 2) {
+        minEpoch = nowSec - 7LL * 86400LL;
+      } else if (libraryDatePreset == 3) {
+        minEpoch = nowSec - 30LL * 86400LL;
+      }
+    }
+    for (std::size_t i = 0; i < libraryEntries.size(); ++i) {
+      const auto& e = libraryEntries[i];
+      if (libraryTypeFilter == 1 && e.recordingType != ScannedRecordingType::Pov) continue;
+      if (libraryTypeFilter == 2 && e.recordingType != ScannedRecordingType::SourceTv) continue;
+      if (!recentMapFilter.empty() && !equalsAsciiIcase(e.mapNameW, recentMapFilter)) continue;
+      if (!libraryRecorderFilter.empty() && e.recorderNameW != libraryRecorderFilter) continue;
+      if (minEpoch > 0 && e.displayEpochSec < minEpoch) continue;
+      if (!q.empty() && e.searchKeyW.find(q) == std::wstring::npos) continue;
+      libraryFilteredIndices.push_back(i);
+    }
+    std::sort(libraryFilteredIndices.begin(), libraryFilteredIndices.end(),
+      [&](std::size_t ia, std::size_t ib) {
+        const auto& a = libraryEntries[ia];
+        const auto& b = libraryEntries[ib];
+        if (librarySortMode == 0) {
+          const int ra = (a.valid && a.recordingType == ScannedRecordingType::Pov) ? 0 : (a.valid ? 1 : 2);
+          const int rb = (b.valid && b.recordingType == ScannedRecordingType::Pov) ? 0 : (b.valid ? 1 : 2);
+          if (ra != rb) return ra < rb;
+        } else if (librarySortMode == 2) {
+          if (a.fileSizeBytes != b.fileSizeBytes) return a.fileSizeBytes > b.fileSizeBytes;
+        } else if (librarySortMode == 3) {
+          if (a.mapNameW != b.mapNameW) return a.mapNameW < b.mapNameW;
+        }
+        if (a.displayEpochSec != b.displayEpochSec) return a.displayEpochSec > b.displayEpochSec;
+        return a.fileName < b.fileName;
+      });
+    const int maxScroll = (std::max)(0, static_cast<int>(libraryFilteredIndices.size()) - 6);
+    libraryScroll = std::clamp(libraryScroll, 0, maxScroll);
+  }
+
+  struct LibraryRowHit {
+    int visibleRow = -1;
+    int filteredIndex = -1;
+  };
+
+  int libraryVisibleRowCount(const StartupLayout& layout) const {
+    const float rowH = 44.0f * layout.scale;
+    const float listTop = layout.libraryTypeFilter.bottom() + 6.0f * layout.scale;
+    const float listH = (std::max)(0.0f, layout.recentList.bottom() - listTop);
+    return (std::max)(1, static_cast<int>(listH / rowH));
+  }
+
+  int libraryStartIndex(const StartupLayout& layout) const {
+    const int visibleRows = libraryVisibleRowCount(layout);
+    return std::clamp(libraryScroll, 0,
+      (std::max)(0, static_cast<int>(libraryFilteredIndices.size()) - visibleRows));
+  }
+
+  LibraryRowHit hitTestLibraryRow(const StartupLayout& layout, float x, float y) const {
+    LibraryRowHit out;
+    if (!libraryMode) return out;
+    const float rowH = 44.0f * layout.scale;
+    const float listTop = layout.libraryTypeFilter.bottom() + 6.0f * layout.scale;
+    const float listH = (std::max)(0.0f, layout.recentList.bottom() - listTop);
+    const UiRectF listBox{layout.recentList.x, listTop, layout.recentList.w, listH};
+    if (!listBox.contains(x, y)) return out;
+    const int visibleRows = libraryVisibleRowCount(layout);
+    const int v = static_cast<int>((y - listTop) / rowH);
+    if (v < 0 || v >= visibleRows) return out;
+    const int fi = libraryStartIndex(layout) + v;
+    if (fi < 0 || static_cast<std::size_t>(fi) >= libraryFilteredIndices.size()) return out;
+    out.visibleRow = v;
+    out.filteredIndex = fi;
+    return out;
+  }
+
+  void drawLibraryOverlay(const StartupLayout& layout, const StartupInteraction& state) const {
+    const float scale = layout.scale;
+    if (layout.librarySearchBox.valid()) {
+      fill(layout.librarySearchBox, UiPalette::Panel);
+      stroke(layout.librarySearchBox, librarySearchFocused ? UiPalette::Accent : UiPalette::Line, 1.0f, false);
+      const std::wstring shown = librarySearchQuery.empty()
+        ? std::wstring(uiPick(L"搜索文件名 / 地图 / 录制者 / 本地日期 (如 2026-12-24)...", L"Search name / map / recorder / date (YYYY-MM-DD)...", L"검색..."))
+        : (librarySearchQuery + (librarySearchFocused ? L"|" : L""));
+      UiRectF inner = layout.librarySearchBox;
+      inner.x += 8.0f * scale;
+      inner.w -= 16.0f * scale;
+      text(FontSlot::Small, shown, inner,
+        librarySearchQuery.empty() ? UiPalette::Muted : UiPalette::Text,
+        DWRITE_TEXT_ALIGNMENT_LEADING);
+    }
+    if (layout.libraryTypeFilter.valid()) {
+      const bool active = libraryTypeFilter != 0;
+      fill(layout.libraryTypeFilter, active ? UiPalette::Highlight : UiPalette::Panel);
+      stroke(layout.libraryTypeFilter, active ? UiPalette::Accent : UiPalette::Line, 1.0f, false);
+      const wchar_t* lbl = libraryTypeFilter == 1 ? L"POV"
+        : (libraryTypeFilter == 2 ? L"STV" : uiPick(L"全部类型", L"All Types", L"전체 유형"));
+      text(FontSlot::Small, lbl, layout.libraryTypeFilter, active ? UiPalette::Accent : UiPalette::Text, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+    if (layout.libraryRecorderFilter.valid()) {
+      const bool active = !libraryRecorderFilter.empty();
+      fill(layout.libraryRecorderFilter, active ? UiPalette::Highlight : UiPalette::Panel);
+      stroke(layout.libraryRecorderFilter, active ? UiPalette::Accent : UiPalette::Line, 1.0f, false);
+      std::wstring lbl = active ? libraryRecorderFilter : std::wstring(uiPick(L"全部录制者", L"All Recorders", L"전체 녹화자"));
+      if (lbl.size() > 11) lbl = lbl.substr(0, 9) + L"…";
+      lbl += L" ▾";
+      text(FontSlot::Small, lbl, layout.libraryRecorderFilter, active ? UiPalette::Accent : UiPalette::Text, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+    if (layout.libraryDateFilter.valid()) {
+      const bool active = libraryDatePreset != 0;
+      fill(layout.libraryDateFilter, active ? UiPalette::Highlight : UiPalette::Panel);
+      stroke(layout.libraryDateFilter, active ? UiPalette::Accent : UiPalette::Line, 1.0f, false);
+      const wchar_t* lbl = libraryDatePreset == 1 ? uiPick(L"今天 ▾", L"Today ▾", L"오늘 ▾")
+        : (libraryDatePreset == 2 ? uiPick(L"近7天 ▾", L"7d ▾", L"7일 ▾")
+        : (libraryDatePreset == 3 ? uiPick(L"近30天 ▾", L"30d ▾", L"30일 ▾")
+        : uiPick(L"全部时间 ▾", L"All Time ▾", L"전체 기간 ▾")));
+      text(FontSlot::Small, lbl, layout.libraryDateFilter, active ? UiPalette::Accent : UiPalette::Text, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+    const DemoLibrary* lib = callbacks.demoLibrary ? callbacks.demoLibrary(callbacks.user) : nullptr;
+    const float listTop = layout.libraryTypeFilter.bottom() + 6.0f * scale;
+    const float listH = (std::max)(0.0f, layout.recentList.bottom() - listTop);
+    const UiRectF listBox{layout.recentList.x, listTop, layout.recentList.w, listH};
+    UiRectF countRect{layout.libraryDateFilter.right() + 4.0f * scale, layout.libraryDateFilter.y,
+      layout.recentList.right() - layout.libraryDateFilter.right() - 4.0f * scale, layout.libraryDateFilter.h};
+    if (countRect.w > 20.0f * scale) {
+      const wchar_t* sortLbl = librarySortMode == 0 ? uiPick(L"POV优先", L"POV", L"POV")
+        : (librarySortMode == 1 ? uiPick(L"时间", L"Date", L"날짜")
+        : (librarySortMode == 2 ? uiPick(L"大小", L"Size", L"크기")
+        : uiPick(L"地图", L"Map", L"맵")));
+      std::wstring cntText = std::wstring(sortLbl) + L" · " + std::to_wstring(libraryFilteredIndices.size());
+      if (lib && lib->isScanning()) {
+        const auto pr = lib->progress();
+        cntText = std::to_wstring(pr.scanned) + L"/" + std::to_wstring(pr.discovered);
+      }
+      text(FontSlot::Small, cntText, countRect, (lib && lib->isScanning()) ? UiPalette::Accent : UiPalette::Muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+    }
+    if (libraryFilteredIndices.empty()) {
+      std::wstring msg = uiPick(L"点击上方「批量扫描...」选择 Demo 文件夹", L"Click Batch Scan to index a demo folder", L"일괄 스캔을 눌러 폴더를 선택하세요");
+      if (lib && lib->isScanning()) {
+        const auto pr = lib->progress();
+        msg = std::wstring(uiPick(L"正在扫描 ", L"Scanning ", L"스캔 중 "))
+          + std::to_wstring(pr.scanned) + L" / " + std::to_wstring(pr.discovered)
+          + L" (" + std::to_wstring(pr.validCount) + uiPick(L" 有效)", L" valid)", L" 유효)");
+      } else if (!libraryEntries.empty()) {
+        msg = uiPick(L"当前筛选/搜索条件下没有匹配的 Demo", L"No demos match current filter/search", L"일치하는 데모가 없습니다");
+      }
+      text(FontSlot::Small, msg, {listBox.x + 12.0f * scale, listBox.y + 12.0f * scale, listBox.w - 24.0f * scale, 24.0f * scale},
+        UiPalette::Muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+      return;
+    }
+    const float rowH = 44.0f * scale;
+    const int visibleRows = libraryVisibleRowCount(layout);
+    const int startIdx = libraryStartIndex(layout);
+    for (int v = 0; v < visibleRows; ++v) {
+      const std::size_t fi = static_cast<std::size_t>(startIdx + v);
+      if (fi >= libraryFilteredIndices.size()) break;
+      const ScannedDemoEntry& e = libraryEntries[libraryFilteredIndices[fi]];
+      const UiRectF rowRect{listBox.x, listBox.y + v * rowH, listBox.w, rowH - 2.0f * scale};
+      const bool selected = static_cast<int>(fi) == librarySelectedIndex;
+      const bool hovered = v == state.hoverRecent;
+      if (selected) {
+        fill(rowRect, UiPalette::Highlight);
+        fill({rowRect.x, rowRect.y, 3.0f * scale, rowRect.h}, UiPalette::Accent);
+      } else if (hovered) {
+        fill(rowRect, UiPalette::Panel);
+      }
+      const UiRectF badge{rowRect.x + 8.0f * scale, rowRect.y + 5.0f * scale, 34.0f * scale, 16.0f * scale};
+      const UiPalette badgeBg = !e.valid ? UiPalette::Bad
+        : (e.recordingType == ScannedRecordingType::SourceTv ? UiPalette::Accent : UiPalette::Line);
+      fill(badge, badgeBg);
+      const wchar_t* badgeText = !e.valid ? L"ERR"
+        : (e.recordingType == ScannedRecordingType::SourceTv ? L"STV" : L"POV");
+      text(FontSlot::Small, badgeText, badge,
+        !e.valid || e.recordingType == ScannedRecordingType::SourceTv ? UiPalette::Background : UiPalette::Text,
+        DWRITE_TEXT_ALIGNMENT_CENTER);
+      const float dateW = 104.0f * scale;
+      text(FontSlot::Body, e.fileName,
+        {badge.right() + 6.0f * scale, rowRect.y + 2.0f * scale, rowRect.right() - badge.right() - dateW - 14.0f * scale, 20.0f * scale},
+        UiPalette::Text, DWRITE_TEXT_ALIGNMENT_LEADING);
+      if (!e.localDateTimeW.empty()) {
+        text(FontSlot::Small, e.localDateTimeW,
+          {rowRect.right() - dateW - 6.0f * scale, rowRect.y + 4.0f * scale, dateW, 18.0f * scale},
+          UiPalette::Muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+      }
+      std::wstring sub = e.mapNameW.empty() ? std::wstring(L"-") : e.mapNameW;
+      if (!e.recorderNameW.empty()) {
+        sub += L" · ";
+        sub += e.recorderNameW;
+      }
+      const float sizeW = 68.0f * scale;
+      text(FontSlot::Small, sub,
+        {rowRect.x + 8.0f * scale, rowRect.y + 23.0f * scale, rowRect.w - sizeW - 18.0f * scale, 16.0f * scale},
+        UiPalette::Muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+      if (!e.fileSizeW.empty()) {
+        text(FontSlot::Small, e.fileSizeW,
+          {rowRect.right() - sizeW - 6.0f * scale, rowRect.y + 23.0f * scale, sizeW, 16.0f * scale},
+          UiPalette::Muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+      }
+    }
+  }
+
   void syncChristmasTimer(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return;
     const bool want = (uiTheme() == UiTheme::Christmas && stage == ShellStage::Startup);
@@ -2547,11 +2816,33 @@ struct D2dShellRuntime::Impl {
       text(FontSlot::Label, uiText(UiTextId::OpenEllipsis), layout.openButton, buttonInk,
         DWRITE_TEXT_ALIGNMENT_CENTER);
     }
+    if (layout.batchScanButton.valid()) {
+      const DemoLibrary* lib = callbacks.demoLibrary ? callbacks.demoLibrary(callbacks.user) : nullptr;
+      const bool scanning = lib && lib->isScanning();
+      fill(layout.batchScanButton, scanning ? UiPalette::Accent : UiPalette::Background);
+      stroke(layout.batchScanButton, scanning ? UiPalette::Accent : UiPalette::Line, 1.0f, false);
+      const std::wstring scanLbl = scanning
+        ? std::wstring(uiPick(L"停止扫描", L"Stop Scan", L"중지"))
+        : std::wstring(uiPick(L"批量扫描...", L"Batch Scan...", L"일괄 스캔..."));
+      text(FontSlot::Small, scanLbl, layout.batchScanButton,
+        scanning ? UiPalette::Background : UiPalette::Text, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
     {
       UiRectF titleRect = layout.recentLabel;
-      titleRect.w = (std::max)(80.0f * scale, layout.recentStatusFilter.x - layout.recentLabel.x - 8.0f * scale);
-      text(FontSlot::Label, uiText(UiTextId::RecentDemos), titleRect,
+      titleRect.w = (std::max)(60.0f * scale, layout.libraryModeToggle.x - layout.recentLabel.x - 6.0f * scale);
+      text(FontSlot::Label, libraryMode ? uiPick(L"扫描库", L"Library", L"라이브러리") : uiText(UiTextId::RecentDemos), titleRect,
         UiPalette::Muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+      if (layout.libraryModeToggle.valid()) {
+        const DemoLibrary* lib = callbacks.demoLibrary ? callbacks.demoLibrary(callbacks.user) : nullptr;
+        const std::size_t n = lib ? libraryEntries.size() : 0u;
+        fill(layout.libraryModeToggle, libraryMode ? UiPalette::Highlight : UiPalette::Panel);
+        stroke(layout.libraryModeToggle, libraryMode ? UiPalette::Accent : UiPalette::Line, 1.0f, false);
+        const std::wstring toggleLbl = libraryMode
+          ? std::wstring(uiPick(L"返回最近", L"Show Recent", L"최근 목록"))
+          : (std::wstring(uiPick(L"扫描库 (", L"Library (", L"스캔 (")) + std::to_wstring(n) + L")");
+        text(FontSlot::Small, toggleLbl, layout.libraryModeToggle,
+          libraryMode ? UiPalette::Accent : UiPalette::Muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+      }
       if (layout.recentStatusFilter.valid()) {
         const bool active = view.recentOnlyAnalyzed;
         const UiPalette bg = state.pressRecentStatusFilter ? UiPalette::Accent
@@ -2585,7 +2876,9 @@ struct D2dShellRuntime::Impl {
           DWRITE_TEXT_ALIGNMENT_CENTER);
       }
     }
-    if (view.recent.empty()) {
+    if (libraryMode) {
+      drawLibraryOverlay(layout, state);
+    } else if (view.recent.empty()) {
       UiRectF empty = layout.recentList;
       empty.x += 12.0f * scale;
       empty.w -= 24.0f * scale;
@@ -4888,6 +5181,8 @@ struct D2dShellRuntime::Impl {
 
     syncBrushesForTheme();
     syncChristmasTimer(window);
+    syncBatchScanTimer(window);
+    refreshLibraryCache();
     bool drawingToWorkspaceCache = false;
     if (stage != ShellStage::Startup && width > 0u && height > 0u) {
       if (!workspaceCache || workspaceCacheWidth != width || workspaceCacheHeight != height) {
@@ -5013,6 +5308,8 @@ D2dShellRuntime::~D2dShellRuntime() {
   if (impl_) {
     if (impl_->xmasTimerActive && impl_->window && IsWindow(impl_->window)) {
       KillTimer(impl_->window, Impl::kXmasTwinkleTimerId);
+    KillTimer(impl_->window, Impl::kBatchScanTimerId);
+      KillTimer(impl_->window, Impl::kBatchScanTimerId);
       impl_->xmasTimerActive = false;
     }
     impl_->closeMatchStats();
@@ -5898,7 +6195,9 @@ bool D2dShellRuntime::handleMessage(HWND window, UINT message, WPARAM wParam,
     const bool nextStatus = hit.kind == StartupHitKind::RecentStatusFilter;
     const bool nextMap = hit.kind == StartupHitKind::RecentMapFilter;
     const bool nextCacheClear = hit.kind == StartupHitKind::CacheClearButton;
-    const int nextRecent = hit.kind == StartupHitKind::RecentRow ? hit.index : -1;
+    const int nextRecent = impl_->libraryMode
+      ? impl_->hitTestLibraryRow(impl_->lastStartupLayout, mx, my).visibleRow
+      : (hit.kind == StartupHitKind::RecentRow ? hit.index : -1);
     const int nextAnomaly = panel.kind == AnomalyPanelHit::Kind::Row ? panel.row : -1;
     const int nextFilter = panel.kind == AnomalyPanelHit::Kind::FilterChip
       ? static_cast<int>(panel.filter) : -1;
@@ -5965,6 +6264,14 @@ bool D2dShellRuntime::handleMessage(HWND window, UINT message, WPARAM wParam,
   };
   switch (message) {
     case WM_LBUTTONDBLCLK: {
+      if (impl_->libraryMode) {
+        const auto libHit = impl_->hitTestLibraryRow(layout, x, y);
+        if (libHit.filteredIndex >= 0) {
+          const auto& entry = impl_->libraryEntries[impl_->libraryFilteredIndices[static_cast<std::size_t>(libHit.filteredIndex)]];
+          if (impl_->callbacks.openDemoPath) impl_->callbacks.openDemoPath(impl_->callbacks.user, entry.path);
+          return true;
+        }
+      }
       const auto hit = hitTestStartup(layout, view.recent.size(), x, y);
       if (hit.kind == StartupHitKind::RecentRow && impl_->callbacks.openRecent
           && hit.index >= 0 && static_cast<std::size_t>(hit.index) < view.recent.size()) {
@@ -5993,8 +6300,9 @@ bool D2dShellRuntime::handleMessage(HWND window, UINT message, WPARAM wParam,
       impl_->interaction.hoverRecentStatusFilter = hit.kind == StartupHitKind::RecentStatusFilter;
       impl_->interaction.hoverRecentMapFilter = hit.kind == StartupHitKind::RecentMapFilter;
       impl_->interaction.hoverCacheClear = hit.kind == StartupHitKind::CacheClearButton;
-      impl_->interaction.hoverRecent =
-        hit.kind == StartupHitKind::RecentRow ? hit.index : -1;
+      impl_->interaction.hoverRecent = impl_->libraryMode
+        ? impl_->hitTestLibraryRow(layout, x, y).visibleRow
+        : (hit.kind == StartupHitKind::RecentRow ? hit.index : -1);
       impl_->interaction.hoverAnomalyRow =
         panel.kind == AnomalyPanelHit::Kind::Row ? panel.row : -1;
       impl_->interaction.hoverFilter =
@@ -6024,6 +6332,16 @@ bool D2dShellRuntime::handleMessage(HWND window, UINT message, WPARAM wParam,
       const float wx = static_cast<float>(point.x);
       const float wy = static_cast<float>(point.y);
       if (layout.recentList.contains(wx, wy)) {
+        if (impl_->libraryMode) {
+          const float rowH = 44.0f * layout.scale;
+          const float listH = (std::max)(0.0f, layout.recentList.bottom() - (layout.libraryTypeFilter.bottom() + 6.0f * layout.scale));
+          const int visible = (std::max)(1, static_cast<int>(listH / rowH));
+          const int maxScroll = (std::max)(0, static_cast<int>(impl_->libraryFilteredIndices.size()) - visible);
+          const int notches = GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA;
+          impl_->libraryScroll = std::clamp(impl_->libraryScroll - (notches > 0 ? 3 : (notches < 0 ? -3 : 0)), 0, maxScroll);
+          InvalidateRect(window, nullptr, FALSE);
+          return true;
+        }
         if (view.recentFilteredCount > kStartupMaxRecent) {
           const int notches = GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA;
           const int maxScroll = static_cast<int>(view.recentFilteredCount - kStartupMaxRecent);
@@ -6048,6 +6366,118 @@ bool D2dShellRuntime::handleMessage(HWND window, UINT message, WPARAM wParam,
       return true;
     }
     case WM_LBUTTONDOWN: {
+      if (layout.batchScanButton.valid() && layout.batchScanButton.contains(x, y)) {
+        if (impl_->callbacks.startBatchScan) {
+          impl_->callbacks.startBatchScan(impl_->callbacks.user);
+          impl_->libraryMode = true;
+          impl_->syncBatchScanTimer(window);
+          InvalidateRect(window, nullptr, FALSE);
+        }
+        return true;
+      }
+      if (layout.libraryModeToggle.valid() && layout.libraryModeToggle.contains(x, y)) {
+        impl_->libraryMode = !impl_->libraryMode;
+        impl_->librarySearchFocused = false;
+        impl_->refreshLibraryCache();
+        InvalidateRect(window, nullptr, FALSE);
+        return true;
+      }
+      if (impl_->libraryMode) {
+        if (layout.librarySearchBox.contains(x, y)) {
+          impl_->librarySearchFocused = true;
+          InvalidateRect(window, nullptr, FALSE);
+          return true;
+        }
+        impl_->librarySearchFocused = false;
+        if (layout.libraryTypeFilter.contains(x, y)) {
+          impl_->libraryTypeFilter = (impl_->libraryTypeFilter + 1) % 3;
+          impl_->libraryScroll = 0;
+          impl_->libraryFilterDirty = true;
+          impl_->refreshLibraryCache();
+          InvalidateRect(window, nullptr, FALSE);
+          return true;
+        }
+        if (layout.libraryRecorderFilter.contains(x, y)) {
+          std::vector<std::pair<std::wstring, std::size_t>> recCounts;
+          for (const auto& e : impl_->libraryEntries) {
+            if (e.recorderNameW.empty()) continue;
+            bool found = false;
+            for (auto& kv : recCounts) {
+              if (kv.first == e.recorderNameW) { ++kv.second; found = true; break; }
+            }
+            if (!found) recCounts.push_back({e.recorderNameW, 1u});
+          }
+          std::sort(recCounts.begin(), recCounts.end(), [](const auto& a, const auto& b) {
+            if (a.second != b.second) return a.second > b.second;
+            return a.first < b.first;
+          });
+          if (recCounts.size() > 30u) recCounts.resize(30u);
+          HMENU menu = CreatePopupMenu();
+          if (menu) {
+            AppendMenuW(menu, MF_STRING | (impl_->libraryRecorderFilter.empty() ? MF_CHECKED : 0u), 1u,
+              uiPick(L"全部录制者", L"All Recorders", L"전체 녹화자"));
+            if (!recCounts.empty()) AppendMenuW(menu, MF_SEPARATOR, 0u, nullptr);
+            for (std::size_t i = 0; i < recCounts.size(); ++i) {
+              const bool chk = impl_->libraryRecorderFilter == recCounts[i].first;
+              const std::wstring item = recCounts[i].first + L" (" + std::to_wstring(recCounts[i].second) + L")";
+              AppendMenuW(menu, MF_STRING | (chk ? MF_CHECKED : 0u), static_cast<UINT>(i + 2u), item.c_str());
+            }
+            POINT pt{static_cast<LONG>(layout.libraryRecorderFilter.x), static_cast<LONG>(layout.libraryRecorderFilter.bottom())};
+            ClientToScreen(window, &pt);
+            const UINT picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, window, nullptr);
+            DestroyMenu(menu);
+            if (picked == 1u) impl_->libraryRecorderFilter.clear();
+            else if (picked >= 2u && static_cast<std::size_t>(picked - 2u) < recCounts.size())
+              impl_->libraryRecorderFilter = recCounts[static_cast<std::size_t>(picked - 2u)].first;
+            if (picked != 0u) {
+              impl_->libraryScroll = 0;
+              impl_->libraryFilterDirty = true;
+              impl_->refreshLibraryCache();
+              InvalidateRect(window, nullptr, FALSE);
+            }
+          }
+          return true;
+        }
+        const UiRectF sortHit{layout.libraryDateFilter.right() + 4.0f * layout.scale, layout.libraryDateFilter.y,
+          layout.recentList.right() - layout.libraryDateFilter.right() - 4.0f * layout.scale, layout.libraryDateFilter.h};
+        if (sortHit.w > 20.0f * layout.scale && sortHit.contains(x, y)) {
+          impl_->librarySortMode = (impl_->librarySortMode + 1) % 4;
+          impl_->libraryScroll = 0;
+          impl_->libraryFilterDirty = true;
+          impl_->refreshLibraryCache();
+          InvalidateRect(window, nullptr, FALSE);
+          return true;
+        }
+        if (layout.libraryDateFilter.contains(x, y)) {
+          HMENU menu = CreatePopupMenu();
+          if (menu) {
+            AppendMenuW(menu, MF_STRING | (impl_->libraryDatePreset == 0 ? MF_CHECKED : 0u), 1u, uiPick(L"全部时间", L"All Time", L"전체 기간"));
+            AppendMenuW(menu, MF_STRING | (impl_->libraryDatePreset == 1 ? MF_CHECKED : 0u), 2u, uiPick(L"今天下载", L"Today", L"오늘"));
+            AppendMenuW(menu, MF_STRING | (impl_->libraryDatePreset == 2 ? MF_CHECKED : 0u), 3u, uiPick(L"最近 7 天", L"Last 7 days", L"최근 7일"));
+            AppendMenuW(menu, MF_STRING | (impl_->libraryDatePreset == 3 ? MF_CHECKED : 0u), 4u, uiPick(L"最近 30 天", L"Last 30 days", L"최근 30일"));
+            POINT pt{static_cast<LONG>(layout.libraryDateFilter.x), static_cast<LONG>(layout.libraryDateFilter.bottom())};
+            ClientToScreen(window, &pt);
+            const UINT picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, window, nullptr);
+            DestroyMenu(menu);
+            if (picked >= 1u && picked <= 4u) {
+              impl_->libraryDatePreset = static_cast<int>(picked - 1u);
+              impl_->libraryScroll = 0;
+              impl_->libraryFilterDirty = true;
+              impl_->refreshLibraryCache();
+              InvalidateRect(window, nullptr, FALSE);
+            }
+          }
+          return true;
+        }
+        const auto libHit = impl_->hitTestLibraryRow(layout, x, y);
+        if (libHit.filteredIndex >= 0) {
+          impl_->librarySelectedIndex = libHit.filteredIndex;
+          const auto& entry = impl_->libraryEntries[impl_->libraryFilteredIndices[static_cast<std::size_t>(libHit.filteredIndex)]];
+          if (impl_->callbacks.selectDemoPath) impl_->callbacks.selectDemoPath(impl_->callbacks.user, entry.path);
+          InvalidateRect(window, nullptr, FALSE);
+          return true;
+        }
+      }
       SetCapture(window);
       const StartupHit hit = hitTestStartup(layout, view.recent.size(), x, y);
       const AnomalyPanelHit panel = anomalyHit();
@@ -6068,6 +6498,12 @@ bool D2dShellRuntime::handleMessage(HWND window, UINT message, WPARAM wParam,
       return true;
     }
     case WM_TIMER: {
+      if (wParam == Impl::kBatchScanTimerId) {
+        impl_->refreshLibraryCache();
+        impl_->syncBatchScanTimer(window);
+        InvalidateRect(window, nullptr, FALSE);
+        return true;
+      }
       if (wParam == Impl::kXmasTwinkleTimerId) {
         if (uiTheme() == UiTheme::Christmas && impl_->stage == ShellStage::Startup) {
           InvalidateRect(window, nullptr, FALSE);
@@ -6208,9 +6644,17 @@ bool D2dShellRuntime::handleMessage(HWND window, UINT message, WPARAM wParam,
       }
       if (pressedRecentMapFilter && hit.kind == StartupHitKind::RecentMapFilter) {
         std::vector<std::pair<std::wstring, std::size_t>> mapCounts;
-        for (const std::string& m : snapshot.recentDemoMaps) {
-          if (m.empty()) continue;
-          const std::wstring wm = widenUtf8(m);
+        std::vector<std::wstring> mapSource;
+        if (impl_->libraryMode) {
+          for (const auto& e : impl_->libraryEntries) {
+            if (!e.mapNameW.empty()) mapSource.push_back(e.mapNameW);
+          }
+        } else {
+          for (const std::string& m : snapshot.recentDemoMaps) {
+            if (!m.empty()) mapSource.push_back(widenUtf8(m));
+          }
+        }
+        for (const std::wstring& wm : mapSource) {
           bool found = false;
           for (auto& kv : mapCounts) {
             if (equalsAsciiIcase(kv.first, wm)) { ++kv.second; found = true; break; }
@@ -6240,10 +6684,16 @@ bool D2dShellRuntime::handleMessage(HWND window, UINT message, WPARAM wParam,
           if (picked == 1u) {
             impl_->recentMapFilter.clear();
             impl_->recentScroll = 0;
+            impl_->libraryScroll = 0;
+            impl_->libraryFilterDirty = true;
+            impl_->refreshLibraryCache();
             InvalidateRect(window, nullptr, FALSE);
           } else if (picked >= 2u && static_cast<std::size_t>(picked - 2u) < mapCounts.size()) {
             impl_->recentMapFilter = mapCounts[static_cast<std::size_t>(picked - 2u)].first;
             impl_->recentScroll = 0;
+            impl_->libraryScroll = 0;
+            impl_->libraryFilterDirty = true;
+            impl_->refreshLibraryCache();
             InvalidateRect(window, nullptr, FALSE);
           }
         }
@@ -6320,7 +6770,40 @@ bool D2dShellRuntime::handleMessage(HWND window, UINT message, WPARAM wParam,
       impl_->interaction.pressAnomalyRow = -1;
       impl_->interaction.pressFilter = -1;
       return false;
+    case WM_CHAR: {
+      if (impl_->libraryMode && impl_->librarySearchFocused) {
+        const wchar_t ch = static_cast<wchar_t>(wParam);
+        if (ch == 8) {
+          if (!impl_->librarySearchQuery.empty()) {
+            impl_->librarySearchQuery.pop_back();
+            impl_->libraryScroll = 0;
+            impl_->libraryFilterDirty = true;
+            impl_->refreshLibraryCache();
+            InvalidateRect(window, nullptr, FALSE);
+          }
+        } else if (ch >= 32 && ch != 127 && impl_->librarySearchQuery.size() < 64u) {
+          impl_->librarySearchQuery.push_back(ch);
+          impl_->libraryScroll = 0;
+          impl_->libraryFilterDirty = true;
+          impl_->refreshLibraryCache();
+          InvalidateRect(window, nullptr, FALSE);
+        }
+        return true;
+      }
+      return false;
+    }
     case WM_KEYDOWN: {
+      if (impl_->libraryMode && impl_->librarySearchFocused) {
+        if (wParam == VK_ESCAPE) {
+          impl_->librarySearchQuery.clear();
+          impl_->librarySearchFocused = false;
+          impl_->libraryScroll = 0;
+          impl_->libraryFilterDirty = true;
+          impl_->refreshLibraryCache();
+          InvalidateRect(window, nullptr, FALSE);
+        }
+        return true;
+      }
       if (wParam == VK_SPACE || wParam == 'P') return true;
       const bool repeat = (lParam & (1u << 30)) != 0u;
       if (repeat) return false;
