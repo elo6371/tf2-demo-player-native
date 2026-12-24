@@ -166,8 +166,11 @@ struct StartupLayout {
   UiRectF dropText;
   UiRectF openButton;
   UiRectF recentLabel;
+  UiRectF recentStatusFilter;
+  UiRectF recentMapFilter;
   UiRectF recentList;
   UiRectF footer;
+  UiRectF cacheClearButton;
   UiRectF leftColumn;
   UiRectF rightColumn;
   UiRectF selectedTitle;
@@ -201,11 +204,13 @@ StartupLayout computeStartupLayout(unsigned clientWidth, unsigned clientHeight,
 // Recent-demos model -- ui.ini recentDemo0..7 through NativeUiController.
 // ---------------------------------------------------------------------------
 struct StartupRecentRow {
+  int sourceIndex = -1;   // original index in snapshot.recentDemos
   std::filesystem::path path;
-  std::wstring name;    // file name
-  std::wstring detail;  // containing directory (or "-")
+  std::wstring name;      // file name
+  std::wstring detail;    // containing directory (or "-")
+  std::wstring mapName;   // HL2DEMO header map name (empty if unknown)
   bool exists = false;
-  bool analyzed = false;  // no sha256 cache yet: true only for the demo open now
+  bool analyzed = false;  // true if .analysis disk cache exists or analyzed in session
   std::wstring status;    // "已分析" / "未分析"
 };
 
@@ -239,6 +244,14 @@ struct StartupView {
   std::wstring tagline;
   std::vector<StartupRecentRow> recent;
   int selectedRecent = -1;
+  bool recentOnlyAnalyzed = false;
+  std::wstring recentMapFilter;
+  std::size_t totalRecentCount = 0;
+  std::size_t analyzedRecentCount = 0;
+  std::size_t recentFilteredCount = 0;
+  std::size_t recentScrollOffset = 0;
+  std::uint64_t demoCacheBytes = 0;
+  std::size_t demoCacheFiles = 0;
   std::wstring selectedTitle;
   std::wstring mapLine;
   std::wstring typeLine;
@@ -256,7 +269,8 @@ struct StartupView {
 
 // buildStartupView consumes the snapshot the controller already publishes: no
 // second copy of recentDemos, screen or motion analysis.
-StartupView buildStartupView(const UiSnapshot& snapshot, int selectedRecent);
+StartupView buildStartupView(const UiSnapshot& snapshot, int selectedRecent,
+  bool onlyAnalyzed = false, const std::wstring& mapFilter = {}, int recentScroll = 0);
 
 // ---------------------------------------------------------------------------
 // D2D step 3: the anomaly list model.
@@ -370,6 +384,8 @@ struct WorkspaceLayout {
   UiRectF viewport;
   UiRectF playerPanel;
   UiRectF anomalyPanel;
+  UiRectF anomalyTabButton;
+  UiRectF highlightTabButton;
   UiRectF anomalyList;
   UiRectF reviewButton;
   UiRectF transport;
@@ -390,6 +406,7 @@ struct WorkspaceLayout {
   UiRectF speedReadout;
   UiRectF speedFasterButton;
   UiRectF speedPresetButtons[5]{};
+  UiRectF timelineDisplayButton;
   UiRectF volumeSlider;
   UiRectF volumeButtons[3]{};
   UiRectF cameraButtons[3]{};
@@ -454,8 +471,13 @@ struct D2dWorkspaceInput {
   // An analyzed report adds rounds and events to the playback axis.
   const MatchTimelineReport* timeline = nullptr;
   std::vector<TimelineHudAnomaly> anomalies;
+  const std::vector<TimelineHudAnomaly>* anomaliesPtr = nullptr;  // zero-copy live anomalies from product
   TimelineHudFocus focus;
-  TimelineHudView view;  // the follow-only layers, derived by the product
+  TimelineHudView view;  // fallback value copy for standalone callers/probes
+  const TimelineHudView* viewPtr = nullptr;  // zero-copy live view from product
+  std::uint64_t viewSeq = 0;
+  int focusedAnomalyIndex = -1;
+  bool skipTurnPeaks = false;
   TimelineReviewView review;
   std::vector<D2dPlayerRow> players;
   // Playback ticks, not server ticks: the strip converts with the report own
@@ -465,6 +487,7 @@ struct D2dWorkspaceInput {
   std::int32_t followedEntity = -1;
   bool followOnlyKills = false;
   int anomalyScroll = 0;
+  bool showHighlightsTab = false;
   float timelinePointerX = -1.0f;
   float timelinePointerY = -1.0f;
   double durationSeconds = 0.0;
@@ -488,6 +511,8 @@ struct D2dWorkspaceInput {
   bool povHeldTargetDead = false;
   std::string povHeldTargetName;
   std::int32_t povBannerElapsedMs = 0;
+  std::size_t entityHistoryGapCount = 0;
+  bool entityArchiveWriteFailed = false;
   bool abLoopEnabled = false;
   std::int32_t abLoopStartTick = -1;
   std::int32_t abLoopEndTick = -1;
@@ -533,9 +558,16 @@ struct D2dWorkspaceModel {
   std::wstring killTooltip;
   std::vector<std::pair<UiRectF, bool>> presenceSpans;
   std::vector<float> turnPeaks;
+  float stripTrackWidth = 0.0f;
+  int focusedAnomalyIndex = -1;
   TimelineReviewOverlay review;  // placed in layout.reviewBar when the banner draws
   std::vector<D2dPlayerRow> players;
   std::vector<TimelineHudAnomaly> visibleAnomalies;
+  std::vector<int> visibleAnomalyIndices;
+  std::vector<int> filteredAnomalyIndices;
+  bool showHighlightsTab = false;
+  std::size_t anomalyTabCount = 0;
+  std::size_t highlightTabCount = 0;
   int firstAnomaly = 0;
   int maxAnomalyScroll = 0;
   int volumePercent = 0;
@@ -566,6 +598,8 @@ struct D2dWorkspaceModel {
   bool povHeldTargetDead = false;
   std::string povHeldTargetName;
   std::int32_t povBannerElapsedMs = 0;
+  std::size_t entityHistoryGapCount = 0;
+  bool entityArchiveWriteFailed = false;
   bool abLoopEnabled = false;
   std::int32_t abLoopStartTick = -1;
   std::int32_t abLoopEndTick = -1;
@@ -607,6 +641,7 @@ enum class D2dWorkspaceHitKind {
   LauncherButton,
   DamageModeButton,
   ReviewStart,
+  AnomalyTab,
   AnomalyRow,
   PanelSplitter,  // the draggable edge between the viewport and the player column
   PovReturnButton,
@@ -630,6 +665,9 @@ enum class StartupHitKind {
   ThemeButton,
   LanguageButton,
   DropZone,
+  RecentStatusFilter,
+  RecentMapFilter,
+  CacheClearButton,
   RecentRow,
   StatusPanel,
   AnomalyPanel,
@@ -648,6 +686,12 @@ struct StartupInteraction {
   bool hoverOpen = false;
   bool hoverDrop = false;
   bool hoverTheme = false;
+  bool hoverRecentStatusFilter = false;
+  bool hoverRecentMapFilter = false;
+  bool hoverCacheClear = false;
+  bool pressRecentStatusFilter = false;
+  bool pressRecentMapFilter = false;
+  bool pressCacheClear = false;
   int pressRecent = -1;
   bool pressOpen = false;
   // D2D step 3: the anomaly panel's own hover/press state. -1 means none.
@@ -673,6 +717,7 @@ struct D2dRuntimeCallbacks {
   void (*openRecent)(void* user, std::size_t index) = nullptr;
   void (*selectRecent)(void* user, std::size_t index) = nullptr;
   void (*analyzeDemo)(void* user, int selectedRecent) = nullptr;
+  void (*clearDemoCache)(void* user) = nullptr;
   void (*toggleMatchAnalysis)(void* user) = nullptr;
   const DemoMatchStats* (*matchStats)(void* user) = nullptr;
   bool (*matchClassIcon)(std::int32_t playerClass, std::vector<OverviewClassChip>& out) = nullptr;
@@ -723,6 +768,8 @@ struct D2dRuntimeCallbacks {
   void (*activateAnomaly)(void* user, int index) = nullptr;
   bool (*getEnglish)(void* user) = nullptr;
   void (*setEnglish)(void* user, bool english) = nullptr;
+  UiLanguage (*getLanguage)(void* user) = nullptr;
+  void (*setLanguage)(void* user, UiLanguage language) = nullptr;
   UiTheme (*getTheme)(void* user) = nullptr;
   void (*setTheme)(void* user, UiTheme theme) = nullptr;
   void (*openThemeMenu)(void* user, HWND owner) = nullptr;

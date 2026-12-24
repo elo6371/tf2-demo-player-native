@@ -434,6 +434,10 @@ struct UiSnapshot {
   unsigned clientHeight = 720;
   float dpiScale = 1.0f;
   std::vector<std::filesystem::path> recentDemos;
+  std::vector<bool> recentDemoAnalyzed;
+  std::vector<std::string> recentDemoMaps;
+  std::uint64_t demoCacheBytes = 0;
+  std::size_t demoCacheFiles = 0;
   std::filesystem::path tfRoot;
 };
 

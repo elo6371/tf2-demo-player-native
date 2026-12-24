@@ -135,6 +135,7 @@ void recordEntityPvsEnter(DemoNetworkSummary& summary, std::int32_t tick,
       return;
     }
   }
+  if (spans.size() >= 65536u) return;
   spans.push_back({tick, 0x7fffffff, generation});
 }
 
@@ -181,9 +182,7 @@ bool isStaticMapObjectClass(const std::string& className) {
       || className == "CFuncTrackTrain" || className == "CFuncRotating"
       || className == "CFuncIllusionary" || className == "CFuncReflectiveGlass"
       || className == "CFuncConveyor" || className == "CFuncSimpleLadder"
-      || className == "CObjectCartDispenser" || className == "CTeamTrainWatcher"
-      || className.rfind("CItemHealthKit", 0) == 0
-      || className.rfind("CItemAmmoPack", 0) == 0) {
+      || className == "CObjectCartDispenser" || className == "CTeamTrainWatcher") {
     return true;
   }
   return false;
@@ -204,8 +203,16 @@ bool isEntityCulledOutOfPvs(const DemoRecordingClassification& recording,
       && static_cast<std::size_t>(recording.recorderEntityIndex) == entityIndex) {
     bool alive = true;
     if (states && entityIndex < states->size() && (*states)[entityIndex].classId >= 0) {
-      const auto it = (*states)[entityIndex].properties.find("m_lifeState");
-      if (it != (*states)[entityIndex].properties.end() && it->second.type == SendPropType::Int) {
+      const auto& props = (*states)[entityIndex].properties;
+      auto it = props.find("m_lifeState");
+      if (it == props.end()) {
+        for (const auto& [key, val] : props) {
+          if (key.size() > 11 && key[key.size() - 12] == '.'
+              && key.compare(key.size() - 11, 11, "m_lifeState") == 0) {
+            if (val.type == SendPropType::Int) { alive = val.intValue == 0; break; }
+          }
+        }
+      } else if (it->second.type == SendPropType::Int) {
         alive = it->second.intValue == 0;
       }
     }
@@ -215,10 +222,25 @@ bool isEntityCulledOutOfPvs(const DemoRecordingClassification& recording,
   // leave the recorder's PVS when the recorder turns away; keep them rendered at
   // their last-known pose rather than disappearing in free-cam/replay views.
   if (states && entityIndex < states->size() && (*states)[entityIndex].classId >= 0) {
-    const std::int32_t cid = (*states)[entityIndex].classId;
-    for (const auto& schema : summary.serverClassSchemas) {
-      if (static_cast<std::int32_t>(schema.id) == cid && isStaticMapObjectClass(schema.name)) return false;
+    static thread_local const ServerClassSchema* s_lastData = nullptr;
+    static thread_local std::size_t s_lastCount = 0;
+    static thread_local std::vector<std::uint8_t> s_staticMask;
+    const auto* curData = summary.serverClassSchemas.empty() ? nullptr : summary.serverClassSchemas.data();
+    const std::size_t curCount = summary.serverClassSchemas.size();
+    if (curData != s_lastData || curCount != s_lastCount) {
+      s_lastData = curData;
+      s_lastCount = curCount;
+      std::size_t maxId = 0;
+      for (const auto& schema : summary.serverClassSchemas) {
+        if (static_cast<std::size_t>(schema.id) + 1u > maxId) maxId = static_cast<std::size_t>(schema.id) + 1u;
+      }
+      s_staticMask.assign(maxId, 0u);
+      for (const auto& schema : summary.serverClassSchemas) {
+        if (isStaticMapObjectClass(schema.name)) s_staticMask[schema.id] = 1u;
+      }
     }
+    const std::int32_t cid = (*states)[entityIndex].classId;
+    if (static_cast<std::size_t>(cid) < s_staticMask.size() && s_staticMask[cid] != 0u) return false;
   }
   const bool dormantFlag = dormantByIndex && !entityDormantShouldDraw(*dormantByIndex, entityIndex);
   if (dormantFlag) return true;

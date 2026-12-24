@@ -27,6 +27,9 @@ bool matchesExactKind(const std::string& lowerLabel, WeaponSwitchKind kind) {
 }
 
 bool matchesSubstringKind(const std::string& lowerLabel, WeaponSwitchKind kind) {
+  if (lowerLabel.rfind("offhand_", 0) == 0) {
+    return false;
+  }
   if (kind == WeaponSwitchKind::Holster) {
     return lowerLabel.find("holster") != std::string::npos;
   }
@@ -91,44 +94,322 @@ const char* weaponSwitchPhaseName(WeaponSwitchPhase phase) {
   return "none";
 }
 
-bool matchesWeaponPrefix(const std::string& lowerLabel, const std::string& lowerHint) {
+bool hasKnownWeaponPrefix(const std::string& lowerLabel);
+
+bool matchesWeaponPrefix(const std::string& lowerLabel, const std::string& lowerHint, bool drawOnly = false) {
   if (lowerHint.empty()) return false;
   auto has = [&](const char* needle) { return lowerHint.find(needle) != std::string::npos; };
   auto starts = [&](const char* prefix) { return lowerLabel.rfind(prefix, 0) == 0; };
-  if (has("wrench") || has("jag") || has("southern_hospitality") || has("gunslinger")) {
-    return starts("wgl_") || starts("wrench_") || starts("gun_") || starts("melee_");
+  auto unprefixed = [&]() { return drawOnly ? (lowerLabel == "draw") : !hasKnownWeaponPrefix(lowerLabel); };
+  // All-class melee reskins (pan, ham, objector, necro smasher, crossing guard, prinny)
+  if (has("frying_pan") || has("ham_shank") || has("conscientious") || has("necro_smasher")
+      || has("crossing_guard") || has("saxxy") || has("freedom_staff") || has("bat_outta_hell")
+      || has("memory_maker") || has("prinny")) {
+    return starts("melee_allclass_");
   }
-  if (has("pistol") || has("lugermorph") || has("winger") || has("pocket_pistol") || has("capper")) {
-    return starts("pstl_") || starts("pistol_") || starts("p_");
+  // All-class melee weapons (Pan, Ham, Sign, Crossing Guard, Prinny, Necro Smasher, Saxxy, etc.)
+  if (has("frying_pan") || has("c_ham") || has("c_sign") || has("crossing_guard")
+      || has("prinny") || has("necro_smasher") || has("skullbat") || has("saxxy")
+      || has("freedom_staff") || has("memory_maker") || has("c_eagle")) {
+    return starts("melee_allclass_") || starts("b_") || starts("s_")
+      || starts("fa_") || starts("m_") || starts("bs_");
   }
-  if (has("pda") || has("toolbox") || has("builder")) {
-    return starts("pda_") || starts("pdq_") || starts("build_") || starts("box_");
+  // Scout: sg_draw, db_draw, ss_draw, p_draw, ed_draw, bm_draw, b_draw, wb_draw
+  if (has("shortstop")) return starts("ss_");
+  if (has("double_barrel") || has("soda_popper") || has("force_a_nature")) return starts("db_");
+  if (has("scattergun") || has("pep_scattergun") || has("babyface") || has("brawler") || has("back_scatter")) return starts("sg_");
+  if (has("energy_drink") || has("bonk") || has("crit_a_cola")) return starts("ed_");
+  if (has("mad_milk") || has("mutated_milk") || has("breadmonster_milk") || has("cleaver") || has("guillotine")) return starts("bm_") || starts("throw_");
+  if (has("wrap_assassin") || has("xms_giftwrap") || has("giftwrap") || has("bauble")
+      || has("festive_ornament") || has("ornament")) return starts("wb_");
+  if (has("bat") || has("sandman") || has("fish") || has("mackerel") || has("atomizer")
+      || has("boston_basher") || has("candy_cane") || has("sun_on_a_stick") || has("rift_fire_mace")
+      || has("fan_o_war") || has("warfan") || has("three_rune") || has("witcher") || has("scout_sword")
+      || has("batsaber") || has("unarmed_combat")) {
+    return starts("b_") || starts("bat_");
   }
-  if (has("wrangler") || has("giger")) {
-    return starts("wr_") || starts("wgl_");
+  // Soldier: bet_draw (Original), dh_draw (RL/Direct Hit), mangler_, draw (shotgun), bb_draw, wh_draw (Concheror), bison_draw, s_draw
+  if (has("bet_rocketlauncher") || has("quake_rl") || has("original")) return starts("bet_");
+  if (has("cow_mangler") || has("drg_cowmangler") || has("cowmangler")) return starts("mangler_") || starts("dh_");
+  if (has("rocket") || has("directhit") || has("direct_hit") || has("blackbox") || has("liberty_launcher")
+      || has("bazooka") || has("beggar") || has("dumpster") || has("airstrike") || has("rocketjumper")) {
+    return starts("dh_");
   }
-  if (has("shotgun") || has("frontier_justice") || has("widowmaker") || has("pomson") || has("rescue_ranger")) {
-    return starts("fj_") || starts("sg_") || starts("shg_") || starts("shotgun_");
+  if (has("conch") || has("warhorn") || has("shogun_warhorn")) {
+    return starts("wh_") || starts("bb_");
   }
-  if (has("scattergun") || has("double_barrel") || has("soda_popper") || has("shortstop") || has("babyface")) {
-    return starts("sg_") || starts("db_") || starts("scatter_");
+  if (has("buff_banner") || has("bugle") || has("battalion") || has("banner") || has("horn")) {
+    return starts("bb_");
   }
-  if (has("bat") || has("sandman") || has("fish") || has("atomizer") || has("boston_basher") || has("wrap_assassin")) {
-    return starts("b_") || starts("bat_") || starts("melee_");
+  if (has("righteous_bison") || has("bison")) return starts("bison_");
+  if (has("shovel") || has("pickaxe") || has("equalizer") || has("escape_plan")
+      || has("market_gardener") || has("entrenching") || has("disciplinary") || has("whip") || has("riding_crop")) {
+    return starts("s_") || starts("melee_allclass_");
   }
-  if (has("minigun") || has("tomislav") || has("natascha") || has("brass_beast") || has("huo")) {
-    return starts("m_") || starts("mini_");
+  // Pyro: ft_draw, fg_draw, mm_draw, fa_draw, draw (shotgun)
+  if (has("flamethrower") || has("flame_thrower") || has("backburner") || has("degreaser")
+      || has("phlogistinator") || has("rainblower") || has("dragons_fury") || has("dragon_fury")) {
+    return starts("ft_");
   }
-  if (has("sandwich") || has("sandvich") || has("chocolate") || has("steak") || has("banana")) {
-    return starts("sw_") || starts("s_");
+  if (has("manmelter")) return starts("mm_") || starts("fg_");
+  if (has("flaregun") || has("flare_gun") || has("detonator") || has("scorch_shot")) {
+    return starts("fg_");
   }
-  if (has("fists") || has("boxing") || has("gloves") || has("gru") || has("kgb")) {
-    return starts("f_") || starts("kgb_") || starts("bg_");
+  if (has("fireaxe") || has("fire_axe") || has("axtinguisher") || has("sledgehammer")
+      || has("homewrecker") || has("powerjack") || has("back_scratcher") || has("raker")
+      || has("third_degree") || has("thirddegree") || has("neon_annihilator") || has("neonsign")
+      || has("maul") || has("mailbox") || has("volcano") || has("lollichop") || has("slap")) {
+    return starts("fa_");
   }
-  if (has("sword") || has("claymore") || has("eyelander") || has("katana") || has("axe") || has("bottle")) {
-    return starts("sw_") || starts("cm_") || starts("b_") || starts("melee_");
+  // Demoman: g_draw, loch_, sb_draw, cm_draw, b_draw
+  if (has("loch_n_load") || has("lochnload")) return starts("loch_") || starts("g_");
+  if (has("grenade") || has("loose_cannon") || has("demo_cannon") || has("iron_bomber")
+      || has("quadball") || has("c_demo_grenade")) {
+    return starts("g_");
+  }
+  if (has("sticky") || has("stickybomb") || has("scottish_resistance")
+      || has("quickiebomb") || has("kingmaker_sticky")) {
+    return starts("sb_");
+  }
+  if (has("claymore") || has("eyelander") || has("katana") || has("zatoichi") || has("persian")
+      || has("scimitar") || has("claidheamohmor") || has("battleaxe") || has("skullcutter")
+      || has("golfclub") || has("headtaker") || has("sword")) {
+    return starts("cm_");
+  }
+  if (has("bottle") || has("scotland_shard") || has("caber") || has("pain_train") || has("handshake")) {
+    return starts("b_");
+  }
+  // Heavy: m_draw, sw_draw, f_draw, bg_draw, breadglove_draw_A, draw (shotgun)
+  if (has("minigun") || has("tomislav") || has("natascha") || has("brass_beast")
+      || has("gatling_gun") || has("huo") || has("canton") || has("iron_curtain")) {
+    return starts("m_");
+  }
+  if (has("sandwich") || has("sandvich") || has("chocolate") || has("dalokohs")
+      || has("steak") || has("banana") || has("fishcake")) {
+    return starts("sw_");
+  }
+  if (has("breadglove") || has("breadmonster_gloves") || has("bread_bite")) return starts("breadglove_");
+  if (has("boxing") || has("kgb") || has("gru") || has("gloves_running")
+      || has("eviction") || has("fists_of_steel")) {
+    return starts("bg_") || starts("f_");
+  }
+  if (has("fists") || has("fist") || has("warrior") || has("bear_claw")
+      || has("holiday_punch") || has("xms_gloves") || has("xms_glove") || has("apoco") || has("sr3_punch")) {
+    return starts("f_") || starts("bg_");
+  }
+  // Engineer: fj_draw, pomson_draw, pstl_draw, wgl_draw, spk_draw, gun_draw, pda_draw, pdq_draw, box_draw
+  if (has("pomson")) return starts("pomson_");
+  if (has("short_circuit") || has("mechanical_arm") || has("dex_arm")) return starts("spk_");
+  if (has("wrangler") || has("giger")) return starts("wgl_");
+  if (has("gunslinger") || has("robot_arm")) return starts("gun_");
+  if (has("wrench") || has("jag") || has("southern_hospitality") || has("spikewrench")
+      || has("eureka") || has("wrenchmotron") || has("golden_wrench")) {
+    return starts("spk_") || starts("pdq_") || starts("wrench_");
+  }
+  if (has("toolbox")) return starts("box_");
+  if (has("pda") || has("builder")) return starts("pda_") || starts("pdq_") || starts("bld_");
+  // Medic: sg_draw (syringe/crossbow), draw (medigun), bs_draw (bonesaw)
+  if (has("syringegun") || has("syringe") || has("blutsauger") || has("leechgun")
+      || has("overdose") || has("crossbow") || has("crusader")) {
+    return starts("sg_");
+  }
+  if (has("medigun") || has("kritzkrieg") || has("quickfix") || has("vaccinator")) {
+    return unprefixed();
+  }
+  if (has("bonesaw") || has("ubersaw") || has("vitasaw") || has("uberneedle")
+      || has("amputator") || has("solemn_vow") || has("hippocrates")) {
+    return starts("bs_");
+  }
+  // Sniper: draw (sniper rifle), bw_draw (bow), smg_draw, pj_draw (jarate), m_draw (kukri)
+  if (has("bow") || has("huntsman") || has("compound")) return starts("bw_");
+  if (has("smg") || has("carbine") || has("pro_smg")) return starts("smg_");
+  if (has("jarate") || has("urine") || has("breadjar")) return starts("pj_") || starts("bm_");
+  if (has("sniperrifle") || has("sniper_rifle") || has("bazaar") || has("machina")
+      || has("sleeper") || has("dartgun") || has("hitman") || has("pro_rifle") || has("dex_sniperrifle")
+      || has("shooting_star") || has("classic") || has("awp")) {
+    return unprefixed();
+  }
+  if (has("machete") || has("kukri") || has("shiv") || has("bushwacka")
+      || has("croc_knife") || has("shahanshah")) {
+    return starts("m_");
+  }
+  // Spy: draw (revolver), knife_draw, eternal_draw, acr_draw (Sharp Dresser), c_sapper_draw, c_breadmonster_sapper_draw
+  if (has("eternal_reward") || has("wanga_prick") || has("voodoo_pin")) return starts("eternal_");
+  if (has("sharp_dresser") || has("ava_roseknife")) return starts("acr_");
+  if (has("knife") || has("kunai") || has("big_earner") || has("switchblade")
+      || has("spycicle") || has("icicle") || has("xms_cold_shoulder")) {
+    return starts("knife_");
+  }
+  if (has("breadmonster_sapper") || has("snack_attack")) return starts("c_breadmonster_sapper_");
+  if (has("sapper") || has("sd_sapper") || has("red_tape")) return starts("c_sapper_");
+  if (has("revolver") || has("ambassador") || has("letranger") || has("enforcer")
+      || has("snub_nose") || has("diamondback") || has("dex_revolver") || has("ttg_sam_gun")) {
+    return unprefixed();
+  }
+  if (has("cigarette") || has("disguise")) return starts("pda_") || starts("offhand_");
+  // Shared Pistol (Scout p_draw / Engineer pstl_draw) & Shotgun (Engineer fj_draw / Soldier-Pyro-Heavy draw)
+  if (has("pistol") || has("pep_pistol") || has("lugermorph") || has("ttg_max_gun")
+      || has("winger") || has("pocket_pistol") || has("capper")) {
+    return starts("pstl_") || starts("p_");
+  }
+  if (has("shotgun") || has("dex_shotgun") || has("tele_shotgun") || has("frontier_justice")
+      || has("widowmaker") || has("rescue_ranger") || has("reserve_shooter")
+      || has("panic_attack") || has("family_business") || has("russian_riot")) {
+    return starts("fj_") || unprefixed();
   }
   return false;
+}
+
+bool hasKnownWeaponPrefix(const std::string& lowerLabel) {
+  static constexpr const char* kPrefixes[] = {
+    "melee_allclass_", "melee_", "sg_", "db_", "ss_", "ed_", "bm_", "wb_",
+    "b_", "bat_", "p_", "pstl_", "dh_", "rj_", "ft_", "fg_", "gl_", "sb_",
+    "mg_", "sw_", "pdq_", "spk_", "gun_", "wgl_", "pomson_", "bld_", "box_",
+    "fj_", "sniper_", "smg_", "knife_", "sapper_", "c_sapper_", "c_breadmonster_sapper_",
+    "bet_", "mangler_", "mm_", "loch_", "bb_", "bison_", "wh_", "fa_", "cm_", "bg_",
+    "breadglove_", "bs_", "bw_", "pj_", "eternal_", "acr_", "rifolver_", "c_dart_gun_",
+    "revolver_", "bow_", "fists_", "minigun_", "sandvich_", "syringegun_",
+    "medigun_", "bonesaw_", "wrench_", "pda_", "toolbox_", "flamethrower_",
+    "fireaxe_", "flaregun_", "bottle_", "sword_", "grenadelauncher_",
+    "stickybomb_", "rocketlauncher_", "shovel_", "pickaxe_", "shotgun_",
+    "s_", "m_", "g_", "f_"
+  };
+  for (const char* pfx : kPrefixes) {
+    if (lowerLabel.rfind(pfx, 0) == 0) return true;
+  }
+  return false;
+}
+
+bool viewModelSequenceMatchesWeapon(
+    const std::string& sequenceLabel,
+    const std::string& weaponModelHint) {
+  if (sequenceLabel.empty() || weaponModelHint.empty()) return true;
+  const std::string lowerLabel = toLowerAscii(sequenceLabel);
+  if (lowerLabel == "idle" || lowerLabel == "ref") return true;
+  const std::string lowerHint = toLowerAscii(weaponModelHint);
+  if (matchesWeaponPrefix(lowerLabel, lowerHint)) return true;
+  if (hasKnownWeaponPrefix(lowerLabel)) return false;
+  return true;
+}
+
+std::int32_t findViewModelIdleSequence(
+    const AnimationBinding* binding,
+    const std::string& weaponModelHint) {
+  if (binding == nullptr || binding->anims.sequences.empty()) return -1;
+  const std::string lowerHint = toLowerAscii(weaponModelHint);
+  std::int32_t unprefixedIdle = -1;
+  std::int32_t fallbackIdle = -1;
+  for (std::size_t i = 0; i < binding->anims.sequences.size(); ++i) {
+    const auto& seq = binding->anims.sequences[i];
+    if (seq.animDesc < 0 || static_cast<std::size_t>(seq.animDesc) >= binding->anims.animations.size()) continue;
+    const std::string lo = toLowerAscii(seq.label);
+    if (lo.find("idle") == std::string::npos) continue;
+    if (!lowerHint.empty() && matchesWeaponPrefix(lo, lowerHint)) {
+      return static_cast<std::int32_t>(i);
+    }
+    if (unprefixedIdle < 0 && !hasKnownWeaponPrefix(lo)) {
+      unprefixedIdle = static_cast<std::int32_t>(i);
+    }
+    if (fallbackIdle < 0) fallbackIdle = static_cast<std::int32_t>(i);
+  }
+  return unprefixedIdle >= 0 ? unprefixedIdle : fallbackIdle;
+}
+
+bool findViewModelActionSequence(
+    const AnimationBinding* binding,
+    const std::string& weaponModelHint,
+    ViewModelActionKind kind,
+    std::int32_t variantSeed,
+    float tickRate,
+    ViewModelSwitchSequenceInfo& out) {
+  out = ViewModelSwitchSequenceInfo{};
+  if (binding == nullptr || binding->anims.sequences.empty()
+      || !(tickRate > 0.0f) || !std::isfinite(tickRate)) {
+    return false;
+  }
+  const std::string lowerHint = toLowerAscii(weaponModelHint);
+  auto matchesKind = [&](const std::string& lo) -> bool {
+    if (lo.rfind("offhand_", 0) == 0 || lo.find("inspect") != std::string::npos
+        || lo.find("taunt") != std::string::npos || lo.find("stun") != std::string::npos) {
+      return false;
+    }
+    switch (kind) {
+      case ViewModelActionKind::AttackPrimary: {
+        if (lo.find("reload") != std::string::npos || lo.find("draw") != std::string::npos
+            || lo.find("deploy") != std::string::npos || lo.find("holster") != std::string::npos
+            || lo.find("idle") != std::string::npos || lo.find("alt") != std::string::npos
+            || lo.find("secondary") != std::string::npos || lo.find("spool") != std::string::npos
+            || lo.find("fire_end") != std::string::npos || lo.find("fire_start") != std::string::npos) {
+          return false;
+        }
+        // Scout Wrap Assassin / Sandman: wb_fire / b_fire are alt-fire ball/ornament launch
+        // animations; primary melee swings use wb_swing_* / b_swing_*.
+        if (lo == "wb_fire" || lo == "b_fire") return false;
+        return lo.find("fire") != std::string::npos
+            || lo.find("swing") != std::string::npos
+            || lo.find("stab") != std::string::npos
+            || lo.find("attack") != std::string::npos
+            || lo.find("shoot") != std::string::npos
+            || lo.find("throw") != std::string::npos
+            || lo.find("punch") != std::string::npos;
+      }
+      case ViewModelActionKind::AttackSecondary: {
+        if (lo.find("reload") != std::string::npos || lo.find("draw") != std::string::npos
+            || lo.find("deploy") != std::string::npos || lo.find("holster") != std::string::npos
+            || lo.find("idle") != std::string::npos || lo.find("grab") != std::string::npos) {
+          return false;
+        }
+        return lo == "wb_fire" || lo == "b_fire"
+            || lo.find("alt") != std::string::npos
+            || lo.find("secondary") != std::string::npos
+            || lo.find("throw") != std::string::npos;
+      }
+      case ViewModelActionKind::ReloadStart:
+        return lo.find("reload_start") != std::string::npos
+            || (lo.find("reload") != std::string::npos
+                && lo.find("loop") == std::string::npos
+                && lo.find("end") == std::string::npos
+                && lo.find("finish") == std::string::npos);
+      case ViewModelActionKind::ReloadLoop:
+        return lo.find("reload_loop") != std::string::npos;
+      case ViewModelActionKind::ReloadEnd:
+        return lo.find("reload_finish") != std::string::npos
+            || lo.find("reload_end") != std::string::npos;
+    }
+    return false;
+  };
+
+  std::vector<std::size_t> prefixedMatches;
+  std::vector<std::size_t> unprefixedMatches;
+  std::vector<std::size_t> anyMatches;
+  for (std::size_t i = 0; i < binding->anims.sequences.size(); ++i) {
+    const auto& seq = binding->anims.sequences[i];
+    if (seq.animDesc < 0
+        || static_cast<std::size_t>(seq.animDesc) >= binding->anims.animations.size()) {
+      continue;
+    }
+    const std::string lo = toLowerAscii(seq.label);
+    if (!matchesKind(lo)) continue;
+    if (!lowerHint.empty() && matchesWeaponPrefix(lo, lowerHint)) {
+      prefixedMatches.push_back(i);
+    } else if (!hasKnownWeaponPrefix(lo)) {
+      unprefixedMatches.push_back(i);
+    } else {
+      anyMatches.push_back(i);
+    }
+  }
+  const std::vector<std::size_t>* pool = nullptr;
+  if (!prefixedMatches.empty()) {
+    pool = &prefixedMatches;
+  } else if (!unprefixedMatches.empty()) {
+    pool = &unprefixedMatches;
+  } else if (lowerHint.empty() && !anyMatches.empty()) {
+    pool = &anyMatches;
+  }
+  if (pool == nullptr) return false;
+  const std::size_t pickIdx = (*pool)[
+    static_cast<std::size_t>(variantSeed < 0 ? -variantSeed : variantSeed) % pool->size()];
+  return tryBuildSequenceInfo(binding->anims, pickIdx, tickRate, 1.0f, out);
 }
 
 bool findViewModelSwitchSequence(
@@ -161,7 +442,7 @@ bool findViewModelSwitchSequence(
       if (label.empty()) continue;
       const std::string lower = toLowerAscii(label);
       const bool matched = pass == 0
-        ? (matchesSubstringKind(lower, kind) && matchesWeaponPrefix(lower, lowerHint))
+        ? (matchesSubstringKind(lower, kind) && matchesWeaponPrefix(lower, lowerHint, true))
         : (pass == 1 ? matchesExactKind(lower, kind) : matchesSubstringKind(lower, kind));
       if (!matched) continue;
       if (tryBuildSequenceInfo(anims, i, tickRate, effectiveRate, out)) {
@@ -246,18 +527,13 @@ WeaponSwitchOutcome advanceWeaponSwitch(
     state.deploySequence = -1;
     state.deployDurationTicks = 0;
 
-    const AnimationBinding* effectivePrevBinding = prevBinding;
-    if (effectivePrevBinding == nullptr && !state.prevArmsModelPath.empty()
-        && state.prevArmsModelPath == currentArmsModelPath) {
-      effectivePrevBinding = currentBinding;
-    }
-
-    ViewModelSwitchSequenceInfo holsterInfo;
-    if (findViewModelSwitchSequence(effectivePrevBinding, WeaponSwitchKind::Holster,
-          tickRate, holsterInfo, holsterPlaybackRate)) {
-      state.holsterSequence = holsterInfo.sequence;
-      state.holsterDurationTicks = holsterInfo.durationTicks;
-    }
+    // Match live TF2 weapon-switch feel: immediately terminate the previous
+    // weapon's unfinished action and swap straight into the new weapon's deploy
+    // sequence from cycle = 0 (skipping synthetic holster delay).
+    (void)prevBinding;
+    (void)holsterPlaybackRate;
+    state.holsterSequence = -1;
+    state.holsterDurationTicks = 0;
 
     ViewModelSwitchSequenceInfo deployInfo;
     if (findViewModelSwitchSequence(currentBinding, WeaponSwitchKind::Deploy,
@@ -266,9 +542,7 @@ WeaponSwitchOutcome advanceWeaponSwitch(
       state.deployDurationTicks = deployInfo.durationTicks;
     }
 
-    if (state.holsterDurationTicks > 0 && state.holsterSequence >= 0) {
-      state.phase = WeaponSwitchPhase::Holstering;
-    } else if (state.deployDurationTicks > 0 && state.deploySequence >= 0) {
+    if (state.deployDurationTicks > 0 && state.deploySequence >= 0) {
       state.phase = WeaponSwitchPhase::Deploying;
     } else {
       state.phase = WeaponSwitchPhase::None;

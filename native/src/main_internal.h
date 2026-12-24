@@ -77,6 +77,7 @@ double traceNowMs();
 void traceCheckpoint(const char* what);
 void traceFmt(const char* format, ...);
 void openTrace();
+void installCrashHandler();
 
 // ------------------------------------------------ renderer self-test (N24 P1)
 // Moved out of main.cpp by N24 phase 1 (2026-11-19) as pure code motion; the
@@ -278,6 +279,8 @@ struct FramePanels {
   const tf2::native::GameplayFxReading& gameplayFxReading;
   bool gameplayFxReadingValid;
   int hudTimelineEntity;
+  std::int32_t hudObservedEntity = -1;
+  bool hudObservedValid = false;
 };
 void pushFramePanels(FramePanels& panels);
 

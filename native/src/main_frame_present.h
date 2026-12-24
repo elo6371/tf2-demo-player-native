@@ -69,12 +69,34 @@
         }
       }
     }
+    const auto isPovRecorderTarget = [&](std::int32_t entity) -> bool {
+      return entity > 0
+        && g_recordingClassification.kind == tf2::native::DemoRecordingKind::Pov
+        && g_recordingClassification.recorderEntityIndex > 0
+        && entity == g_recordingClassification.recorderEntityIndex
+        && g_povDemoHasRecorderView;
+    };
+    const auto restorePovRecorderCamera = [&]() {
+      g_workspaceFollowOverride = false;
+      g_povTargetLeftPvs = false;
+      g_povHeldTargetDead = false;
+      g_povHoldCamera.valid = false;
+      g_povDesiredTargetEntity = -1;
+      g_povHeldTargetName.clear();
+      g_workspaceDeathCamera.valid = false;
+      g_workspaceDeathCamera.observedDead = false;
+      g_cameraDemoViewUsable = true;
+    };
     if (g_followPendingEntity >= 0) {
-      if (g_workspaceCameraEnabled) {
-        g_workspaceFollowOverride = true;
-        g_workspaceDeathCamera.valid = false;
+      if (isPovRecorderTarget(g_followPendingEntity)) {
+        restorePovRecorderCamera();
+      } else {
+        if (g_workspaceCameraEnabled) {
+          g_workspaceFollowOverride = true;
+          g_workspaceDeathCamera.valid = false;
+        }
+        g_spectateDirector.pickManual(g_followPendingEntity);
       }
-      g_spectateDirector.pickManual(g_followPendingEntity);
       g_followPendingEntity = -1;
     }
     // U4 step 3: pane 1's pick is adopted at the same point in the frame as pane
@@ -96,15 +118,32 @@
       tf2::native::FollowReason::None, followEffect, followPinAccepted);
     const bool tryWorkspacePick = g_workspaceCameraEnabled && g_followSnapshotReady
       && g_spectateManualTarget >= 0;
+    const bool manualPickTargetsPovRecorder = tryWorkspacePick && isPovRecorderTarget(g_spectateManualTarget);
     const auto previousManualPicks = g_spectateDirector.manualPicks();
     if (g_spectateManualTarget >= 0 && (!g_workspaceCameraEnabled || g_followSnapshotReady)) {
-      g_spectateDirector.pickManual(g_spectateManualTarget);
+      if (manualPickTargetsPovRecorder) {
+        restorePovRecorderCamera();
+      } else {
+        g_spectateDirector.pickManual(g_spectateManualTarget);
+      }
       g_spectateManualTarget = -1;
     }
+    static std::int32_t s_lastPovHoldTarget = -1;
+    static std::int32_t s_lastPovHoldTick = -1;
     if (g_recordingClassification.kind == tf2::native::DemoRecordingKind::Pov
         && g_workspaceFollowOverride && g_povDesiredTargetEntity > 0
         && g_povDesiredTargetEntity != g_recordingClassification.recorderEntityIndex
         && spectateSnapshotDrawable) {
+      const bool seekJump = (s_lastPovHoldTick >= 0 && spectateSceneTick >= 0
+          && (spectateSceneTick < s_lastPovHoldTick || spectateSceneTick - s_lastPovHoldTick > 16));
+      if (s_lastPovHoldTarget != g_povDesiredTargetEntity || seekJump) {
+        s_lastPovHoldTarget = g_povDesiredTargetEntity;
+        g_povHoldCamera.valid = false;
+        g_povTargetLeftPvs = false;
+        g_povHeldTargetDead = false;
+        g_povHeldTargetName.clear();
+      }
+      s_lastPovHoldTick = spectateSceneTick;
       std::string desiredName;
       for (const auto& row : g_workspacePlayerRows) {
         if (row.entity == g_povDesiredTargetEntity && !row.name.empty()) {
@@ -134,19 +173,68 @@
           && !g_spectateDirector.hidesModel(g_povDesiredTargetEntity);
         if (desiredAlive) g_povHeldTargetDead = false;
       }
+      const auto captureTargetEntityPose = [&](WorkspaceCameraPose& outPose) -> bool {
+        if (g_povDesiredTargetEntity <= 0
+            || static_cast<std::size_t>(g_povDesiredTargetEntity) >= spectateSlots.size()) {
+          return false;
+        }
+        const auto& slot = spectateSlots[static_cast<std::size_t>(g_povDesiredTargetEntity)];
+        if (!slot.hasOrigin) return false;
+        float viewOffsetZ = 68.0f;
+        float pitch = 0.0f;
+        float yaw = 0.0f;
+        if (static_cast<std::size_t>(g_povDesiredTargetEntity) < currentEntityStates.size()) {
+          const auto& st = currentEntityStates[static_cast<std::size_t>(g_povDesiredTargetEntity)];
+          if (const auto* vo = tf2::native::findPropertyCandidate(st, "m_vecViewOffset[2]")) {
+            const float z = vo->type == tf2::native::SendPropType::Int
+              ? static_cast<float>(vo->intValue) : vo->x;
+            if (std::isfinite(z) && z > 10.0f && z < 120.0f) viewOffsetZ = z;
+          }
+          if (const auto* ang = tf2::native::findPropertyCandidate(st, "m_angEyeAngles")) {
+            if (std::isfinite(ang->x)) pitch = ang->x;
+            if (std::isfinite(ang->y)) yaw = ang->y;
+          } else {
+            if (const auto* p0 = tf2::native::findPropertyCandidate(st, "m_angEyeAngles[0]")) {
+              const float v = p0->type == tf2::native::SendPropType::Int
+                ? static_cast<float>(p0->intValue) : p0->x;
+              if (std::isfinite(v)) pitch = v;
+            }
+            if (const auto* p1 = tf2::native::findPropertyCandidate(st, "m_angEyeAngles[1]")) {
+              const float v = p1->type == tf2::native::SendPropType::Int
+                ? static_cast<float>(p1->intValue) : p1->x;
+              if (std::isfinite(v)) yaw = v;
+            }
+          }
+        }
+        outPose.valid = true;
+        outPose.eye[0] = slot.origin[0];
+        outPose.eye[1] = slot.origin[1];
+        outPose.eye[2] = slot.origin[2] + viewOffsetZ;
+        outPose.pitch = pitch;
+        outPose.yaw = yaw;
+        return true;
+      };
       if (desiredCulled || (g_povTargetLeftPvs && !desiredAlive)) {
-        if (!g_povHoldCamera.valid && g_renderer) {
-          g_povHoldCamera.valid = g_renderer->cameraPoseMapWorld(
-            g_povHoldCamera.eye, g_povHoldCamera.pitch, g_povHoldCamera.yaw);
+        if (!g_povHoldCamera.valid) {
+          if (!captureTargetEntityPose(g_povHoldCamera) && g_renderer
+              && g_spectateDirector.targetIndex() == g_povDesiredTargetEntity) {
+            g_povHoldCamera.valid = g_renderer->cameraPoseMapWorld(
+              g_povHoldCamera.eye, g_povHoldCamera.pitch, g_povHoldCamera.yaw);
+          }
         }
         g_povTargetLeftPvs = true;
-      } else if (g_povTargetLeftPvs) {
-        g_povTargetLeftPvs = false;
-        g_povHeldTargetDead = false;
-        g_povHoldCamera.valid = false;
-        g_spectateDirector.pickManual(g_povDesiredTargetEntity);
+      } else {
+        // Keep last pre-cull pose fresh while target is inside PVS so sudden culling holds exact last frame.
+        captureTargetEntityPose(g_povHoldCamera);
+        if (g_povTargetLeftPvs) {
+          g_povTargetLeftPvs = false;
+          g_povHeldTargetDead = false;
+          g_spectateDirector.pickManual(g_povDesiredTargetEntity);
+        }
       }
     } else if (!g_workspaceFollowOverride) {
+      s_lastPovHoldTarget = -1;
+      s_lastPovHoldTick = -1;
       g_povTargetLeftPvs = false;
       g_povHeldTargetDead = false;
       g_povHoldCamera.valid = false;
@@ -192,7 +280,8 @@
           (g_workspaceFollowOverride || tryWorkspacePick) ? 0 : spectateDirectorHandle, spectateSceneTick,
           static_cast<double>(g_playback.speed), wallSeconds);
       }
-      if (tryWorkspacePick && g_spectateDirector.manualPicks() != previousManualPicks) {
+      if (tryWorkspacePick && !manualPickTargetsPovRecorder
+          && g_spectateDirector.manualPicks() != previousManualPicks) {
         g_workspaceFollowOverride = true;
         g_workspaceDeathCamera.valid = false;
       }
@@ -501,7 +590,9 @@
           || (windowFullscreen() && tf2::native::fullscreenMinimapEnabled()),
         g_d2dShellMode ? g_d2dBroadcastEnabled : hudBroadcastCli,
         g_gameplayFxReading, g_gameplayFxReadingValid,
-        g_cliHudTimelineEntity};
+        g_cliHudTimelineEntity,
+        workspaceHudEntity,
+        workspaceHudEntity >= 1 && (g_spectateDirector.focusValid() || g_recordingClassification.kind == tf2::native::DemoRecordingKind::Pov)};
       pushFramePanels(framePanels);
     }
     writeMetrics(now, false);
@@ -1017,10 +1108,16 @@
       continue;
     }
 
-    const double remainingFrameMs = (targetFrameSeconds - elapsed) * 1000.0;
-    const DWORD waitMs = precisePlaybackPacing
-      ? frameWaiter.waitPrecisely(remainingFrameMs, now, frequency)
-      : frameWaiter.wait(remainingFrameMs, now, frequency);
+    LARGE_INTEGER frameWorkEnd{};
+    QueryPerformanceCounter(&frameWorkEnd);
+    const double frameWorkSeconds = static_cast<double>(frameWorkEnd.QuadPart - now.QuadPart)
+      / static_cast<double>(frequency.QuadPart);
+    const double remainingFrameMs = (targetFrameSeconds - frameWorkSeconds) * 1000.0;
+    const DWORD waitMs = (precisePlaybackPacing && !renderer.settings().vsync)
+      ? 0u
+      : (precisePlaybackPacing
+          ? frameWaiter.waitPrecisely(remainingFrameMs, now, frequency)
+          : frameWaiter.wait(remainingFrameMs, now, frequency));
     if (waitMs != 0) {
       ++waitCalls;
       waitMsTotal += waitMs;
@@ -1039,7 +1136,11 @@
         static_cast<unsigned long>(error),
         static_cast<unsigned long long>(renderedFrames));
       if (error == DXGI_ERROR_DEVICE_REMOVED || error == DXGI_ERROR_DEVICE_RESET) {
-        if (deviceRecoveryAttempts++ >= 1) {
+        if (deviceRecoveryAttempts++ >= 3) {
+          traceFmt("gpu: recovery exhausted attempts=%d", deviceRecoveryAttempts);
+          MessageBoxW(window,
+            L"GPU \u8bbe\u5907\u4e22\u5931\u4e14\u91cd\u8bd5 3 \u6b21\u540e\u4ecd\u672a\u6062\u590d\uff0c\u7a0b\u5e8f\u5c06\u9000\u51fa\u3002",
+            L"TF2 Demo Player Native", MB_OK | MB_ICONERROR);
           PostQuitMessage(4);
           continue;
         }
@@ -1051,9 +1152,17 @@
         asyncAttach.readyPayloads.clear();
         worldVisAppliedClusters = {-2, -2};
         if (!renderer.initialize(window) || !reloadGpuResources()) {
+          MessageBoxW(window,
+            L"GPU \u8bbe\u5907\u91cd\u5efa\u5931\u8d25\uff0c\u7a0b\u5e8f\u5c06\u9000\u51fa\u3002",
+            L"TF2 Demo Player Native", MB_OK | MB_ICONERROR);
           PostQuitMessage(2);
         }
       } else {
+        wchar_t errBuf[192]{};
+        _snwprintf_s(errBuf, _TRUNCATE,
+          L"\u6e32\u67d3\u8bbe\u5907\u8fd4\u56de\u9519\u8bef\uff08HRESULT 0x%08lX\uff09\uff0c\u7a0b\u5e8f\u5c06\u9000\u51fa\u3002",
+          static_cast<unsigned long>(error));
+        MessageBoxW(window, errBuf, L"TF2 Demo Player Native", MB_OK | MB_ICONERROR);
         PostQuitMessage(3);
       }
     }

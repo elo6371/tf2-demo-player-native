@@ -65,34 +65,32 @@ bool finite4(const std::array<float, 4>& v) {
 
 std::array<float, 4> quaternionSlerp(const std::array<float, 4>& from,
     const std::array<float, 4>& to, float amount) {
-  std::array<float, 4> target = to;
-  double dot = 0.0;
-  for (std::size_t i = 0; i < 4; ++i) dot += static_cast<double>(from[i]) * target[i];
-  if (dot < 0.0) {
+  float tx = to[0], ty = to[1], tz = to[2], tw = to[3];
+  float dot = from[0] * tx + from[1] * ty + from[2] * tz + from[3] * tw;
+  if (dot < 0.0f) {
     dot = -dot;
-    for (float& value : target) value = -value;
+    tx = -tx; ty = -ty; tz = -tz; tw = -tw;
   }
-  dot = std::min(1.0, std::max(-1.0, dot));
-  if (dot > 0.9995) {
-    std::array<float, 4> result{};
-    double lengthSquared = 0.0;
-    for (std::size_t i = 0; i < 4; ++i) {
-      result[i] = from[i] + amount * (target[i] - from[i]);
-      lengthSquared += static_cast<double>(result[i]) * result[i];
-    }
-    const double inverseLength = lengthSquared > 1.0e-12 ? 1.0 / std::sqrt(lengthSquared) : 1.0;
-    for (float& value : result) value = static_cast<float>(value * inverseLength);
-    return result;
+  if (dot > 1.0f) dot = 1.0f;
+  if (dot > 0.995f) {
+    const float rx = from[0] + amount * (tx - from[0]);
+    const float ry = from[1] + amount * (ty - from[1]);
+    const float rz = from[2] + amount * (tz - from[2]);
+    const float rw = from[3] + amount * (tw - from[3]);
+    const float lenSq = rx * rx + ry * ry + rz * rz + rw * rw;
+    const float invLen = lenSq > 1.0e-12f ? 1.0f / std::sqrt(lenSq) : 1.0f;
+    return {rx * invLen, ry * invLen, rz * invLen, rw * invLen};
   }
-  const double angle = std::acos(dot);
-  const double sine = std::sin(angle);
-  const double fromWeight = std::sin((1.0 - amount) * angle) / sine;
-  const double toWeight = std::sin(amount * angle) / sine;
-  std::array<float, 4> result{};
-  for (std::size_t i = 0; i < 4; ++i) {
-    result[i] = static_cast<float>(fromWeight * from[i] + toWeight * target[i]);
-  }
-  return result;
+  const float angle = std::acos(dot);
+  const float invSine = 1.0f / std::sin(angle);
+  const float fromWeight = std::sin((1.0f - amount) * angle) * invSine;
+  const float toWeight = std::sin(amount * angle) * invSine;
+  return {
+    fromWeight * from[0] + toWeight * tx,
+    fromWeight * from[1] + toWeight * ty,
+    fromWeight * from[2] + toWeight * tz,
+    fromWeight * from[3] + toWeight * tw,
+  };
 }
 
 std::string companionPath(const std::string& modelPath) {
@@ -474,7 +472,7 @@ bool composeLocalToModelMatrices(
     reason = "bone parent is outside the skeleton";
     return false;
   }
-  modelMatrices.assign(count, {});
+  modelMatrices.resize(count);
   for (std::size_t i = 0; i < count; ++i) {
     const auto parent = parents[i];
     // Only an earlier bone is composable. A forward or self reference would need
@@ -669,12 +667,15 @@ AnimationSample sampleInterpolatedPose(const AnimationModel& model, std::int32_t
   const auto& next = sampleAnimDescCached(model, animation, looping, frame + 1, clip.fps);
   if (next.status != AnimationStatus::Ok) return next;
   for (std::size_t bone = 0; bone < pose.localPosition.size(); ++bone) {
-    for (std::size_t axis = 0; axis < 3; ++axis) {
-      auto& position = pose.localPosition[bone][axis];
-      position += fraction * (next.localPosition[bone][axis] - position);
-    }
+    const std::uint8_t animMask = static_cast<std::uint8_t>(pose.boneAnimated[bone] | next.boneAnimated[bone]);
+    if (animMask == 0u) continue;
+    pose.boneAnimated[bone] = animMask;
+    auto& pos = pose.localPosition[bone];
+    const auto& npos = next.localPosition[bone];
+    pos[0] += fraction * (npos[0] - pos[0]);
+    pos[1] += fraction * (npos[1] - pos[1]);
+    pos[2] += fraction * (npos[2] - pos[2]);
     pose.localRotation[bone] = quaternionSlerp(pose.localRotation[bone], next.localRotation[bone], fraction);
-    pose.boneAnimated[bone] |= next.boneAnimated[bone];
   }
   return pose;
 }
@@ -685,7 +686,9 @@ bool samplePoseGrid(const AnimationBinding& binding, const AnimationSequence& se
   const AnimationModel& model = binding.anims;
   if (!poseGridCoordinates(model, sequence, request.pose, out.coordinates, reason)) return false;
   std::vector<LocalPose> poses;
+  poses.reserve(4);
   std::vector<float> weights;
+  weights.reserve(4);
   out.boneMask.assign(model.bones.size(), 0);
   float dominantWeight = -1.0f;
   for (std::size_t corner = 0; corner < 4; ++corner) {
@@ -1659,13 +1662,50 @@ AnimationSampleResult buildAnimationSkinMatrices(const AnimationBinding* binding
   // below actually used, so a caller can measure it without inverting matrices.
   result.localPose = std::move(pose);
 
-  // The animation skeleton's own parent chain.
-  std::vector<std::int32_t> parents;
-  parents.reserve(binding->anims.bones.size());
-  for (const auto& bone : binding->anims.bones) parents.push_back(bone.parent);
-  std::vector<std::array<float, 12>> animWorld;
+  // Cache immutable per-binding static skeleton tables (parent chain + helper-bone bind transforms).
+  struct CachedBindingStatic {
+    std::size_t animBoneCount = 0;
+    std::size_t poseBoneCount = 0;
+    std::vector<std::int32_t> parents;
+    std::vector<std::array<float, 12>> childBind;
+    std::vector<std::array<float, 12>> localBind;
+    std::vector<std::uint8_t> hasLocalBind;
+  };
+  static thread_local std::unordered_map<const AnimationBinding*, CachedBindingStatic> s_bindingStaticCache;
+  auto& bStatic = s_bindingStaticCache[binding];
+  if (bStatic.animBoneCount != binding->anims.bones.size()
+      || bStatic.poseBoneCount != binding->poseToBone.size()) {
+    bStatic.animBoneCount = binding->anims.bones.size();
+    bStatic.poseBoneCount = binding->poseToBone.size();
+    bStatic.parents.resize(bStatic.animBoneCount);
+    for (std::size_t b = 0; b < bStatic.animBoneCount; ++b) {
+      bStatic.parents[b] = binding->anims.bones[b].parent;
+    }
+    const auto inverseBind = [](const std::array<float, 12>& p2b, std::array<float, 12>& out) {
+      for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) out[r * 4 + c] = p2b[c * 4 + r];
+        out[r * 4 + 3] = -(out[r * 4 + 0] * p2b[3]
+          + out[r * 4 + 1] * p2b[7]
+          + out[r * 4 + 2] * p2b[11]);
+      }
+    };
+    bStatic.childBind.resize(bStatic.poseBoneCount);
+    bStatic.localBind.resize(bStatic.poseBoneCount);
+    bStatic.hasLocalBind.assign(bStatic.poseBoneCount, 0u);
+    for (std::size_t i = 0; i < bStatic.poseBoneCount; ++i) {
+      if (!binding->poseToBoneValid[i]) continue;
+      inverseBind(binding->poseToBone[i], bStatic.childBind[i]);
+      const std::int32_t parent = i < binding->boneParent.size() ? binding->boneParent[i] : -1;
+      if (parent >= 0 && static_cast<std::size_t>(parent) < i && binding->poseToBoneValid[parent]) {
+        bStatic.localBind[i] = concatTransforms(binding->poseToBone[parent], bStatic.childBind[i]);
+        bStatic.hasLocalBind[i] = 1u;
+      }
+    }
+  }
+  static thread_local std::vector<std::array<float, 12>> animWorld;
+  animWorld.clear();
   std::string composeReason;
-  if (!composeLocalToModelMatrices(parents, result.localPose.position, result.localPose.rotation,
+  if (!composeLocalToModelMatrices(bStatic.parents, result.localPose.position, result.localPose.rotation,
       animWorld, composeReason)) {
     return refuse(AnimationInputStatus::SampleFailed, composeReason);
   }
@@ -1674,83 +1714,53 @@ AnimationSampleResult buildAnimationSkinMatrices(const AnimationBinding* binding
   // channels keep their bind-relative local transform under the animated parent.
   static const std::array<float, 16> identity = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
   static const std::array<float, 12> identity12 = {1,0,0, 0, 0,1,0, 0, 0,0,1, 0};
-  result.skinMatrices.assign(binding->poseToBone.size(), identity);
-  result.boneModelMatrices.assign(binding->poseToBone.size(), identity12);
+  const std::size_t poseBoneCount = binding->poseToBone.size();
+  result.skinMatrices.resize(poseBoneCount);
+  result.boneModelMatrices.resize(poseBoneCount);
   std::array<const std::array<float, 12>*, kMaxSkinningBones> animatedByRenderBone{};
   const std::size_t mappedBones = std::min(binding->animToModel.size(), animWorld.size());
   for (std::size_t a = 0; a < mappedBones; ++a) {
     const auto renderBone = static_cast<std::size_t>(binding->animToModel[a]);
-    // Keep the first channel when multiple animation bones map to the same bone.
-    if (renderBone < binding->poseToBone.size() && animatedByRenderBone[renderBone] == nullptr) {
+    if (renderBone < poseBoneCount && animatedByRenderBone[renderBone] == nullptr) {
       animatedByRenderBone[renderBone] = &animWorld[a];
     }
   }
   std::size_t written = 0;
   std::size_t acceptedChannels = 0;
-  for (std::size_t i = 0; i < binding->poseToBone.size(); ++i) {
+  for (std::size_t i = 0; i < poseBoneCount; ++i) {
     const auto* animated = animatedByRenderBone[i];
     if (animated == nullptr) {
-      // No channel: the bone did not move relative to its parent, so its
-      // CURRENT model-space frame is the parent's current frame times the
-      // bind-relative transform of this bone inside that parent.
-      //
-      // Read `poseToBone` the way Source does: it maps MODEL space into BONE
-      // space (it is the inverse bind), so the bone's bind frame is its
-      // inverse. Measured on demo.mdl: bip_hand_R lands at (-20.35, 46.30,
-      // 3.35) and its child weapon_bone at (-19.34, 40.17, 6.43) -- 6.9 units
-      // from the hand, i.e. the grip. Reading the same numbers as if they were
-      // bone->model puts the weapon bone at y = -6.4, under the floor, which is
-      // the "gun at the feet" the first attempt produced.
-      //
-      //   B[i]     = inverse(poseToBone[i])                (bone -> model, bind)
-      //   local    = inverse(B[parent]) * B[i] = poseToBone[parent] * B[i]
-      //   current  = current[parent] * local
-      //
-      // Neither the identity (a child of this bone lands on the MODEL origin)
-      // nor the raw inverse bind (a weapon behind the back) is that answer.
-      const std::int32_t parent =
-        i < binding->boneParent.size() ? binding->boneParent[i] : -1;
-      const auto inverseBind = [](const std::array<float, 12>& p2b, std::array<float, 12>& out) {
-        for (int r = 0; r < 3; ++r) {
-          for (int c = 0; c < 3; ++c) out[r * 4 + c] = p2b[c * 4 + r];
-          out[r * 4 + 3] = -(out[r * 4 + 0] * p2b[3]
-            + out[r * 4 + 1] * p2b[7]
-            + out[r * 4 + 2] * p2b[11]);
-        }
-      };
-      if (parent >= 0 && static_cast<std::size_t>(parent) < i
-          && binding->poseToBoneValid[i] && binding->poseToBoneValid[parent]) {
-        std::array<float, 12> childBind{};
-        inverseBind(binding->poseToBone[i], childBind);
-        const auto localBind = concatTransforms(binding->poseToBone[parent], childBind);
-        const auto model = concatTransforms(result.boneModelMatrices[parent], localBind);
+      if (!binding->poseToBoneValid[i]) {
+        result.boneModelMatrices[i] = identity12;
+        result.skinMatrices[i] = identity;
+        continue;
+      }
+      const std::int32_t parent = i < binding->boneParent.size() ? binding->boneParent[i] : -1;
+      if (bStatic.hasLocalBind[i] != 0u) {
+        const auto model = concatTransforms(result.boneModelMatrices[parent], bStatic.localBind[i]);
         bool finite = true;
         for (int k = 0; k < 12; ++k) {
-          if (!std::isfinite(model[k])) finite = false;
+          if (!std::isfinite(model[k])) { finite = false; break; }
         }
-        result.boneModelMatrices[i] = finite ? model : childBind;
-      } else if (binding->poseToBoneValid[i]) {
-        // No usable ancestor: this bone's own bind frame is the honest answer.
-        std::array<float, 12> childBind{};
-        inverseBind(binding->poseToBone[i], childBind);
-        result.boneModelMatrices[i] = childBind;
+        result.boneModelMatrices[i] = finite ? model : bStatic.childBind[i];
+      } else {
+        result.boneModelMatrices[i] = bStatic.childBind[i];
       }
-      if (binding->poseToBoneValid[i]) {
-        const auto skin = concatTransforms(result.boneModelMatrices[i], binding->poseToBone[i]);
-        for (int k = 0; k < 12; ++k) {
-          if (!std::isfinite(skin[k])) {
-            return refuse(AnimationInputStatus::SampleFailed, "helper skin matrix is not finite");
-          }
+      const auto skin = concatTransforms(result.boneModelMatrices[i], binding->poseToBone[i]);
+      for (int k = 0; k < 12; ++k) {
+        if (!std::isfinite(skin[k])) {
+          return refuse(AnimationInputStatus::SampleFailed, "helper skin matrix is not finite");
         }
-        result.skinMatrices[i] = toColumnMajor(skin);
-        ++written;
       }
+      result.skinMatrices[i] = toColumnMajor(skin);
+      ++written;
       continue;
     }
-    // Published even when the inverse bind is unusable: an attachment only needs
-    // the bone's frame, not the skinned-vertex matrix derived from it.
     result.boneModelMatrices[i] = *animated;
-    if (!binding->poseToBoneValid[i]) continue;
+    if (!binding->poseToBoneValid[i]) {
+      result.skinMatrices[i] = identity;
+      continue;
+    }
     const auto skin = concatTransforms(*animated, binding->poseToBone[i]);
     for (int k = 0; k < 12; ++k) {
       if (!std::isfinite(skin[k])) {

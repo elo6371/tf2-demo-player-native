@@ -30,6 +30,29 @@ struct BulletTracerBuildStats {
   std::int32_t windowTicks = 0;
 };
 
+struct TracerStaticPropObb {
+  float origin[3] = {};
+  // Column-major Source AngleMatrix (columns = local X, Y, Z axes in world space).
+  float axes[9] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+  float localMin[3] = {};
+  float localMax[3] = {};
+  float worldMin[3] = {};
+  float worldMax[3] = {};
+};
+
+TracerStaticPropObb buildTracerStaticPropObb(
+  const float origin[3],
+  const float angles[3],
+  const float localMin[3],
+  const float localMax[3]);
+
+float clipTracerRayToWorld(
+  const BspMap* map,
+  const std::vector<TracerStaticPropObb>* staticPropObbs,
+  float ox, float oy, float oz,
+  float dx, float dy, float dz,
+  float maxRange);
+
 std::vector<BulletTracerSegment> buildBulletTracerSegments(
   const TempEffectTimeline& effects,
   const std::vector<EntityState>& statesByIndex,
@@ -37,6 +60,7 @@ std::vector<BulletTracerSegment> buildBulletTracerSegments(
   double tickRate,
   const BulletTracerBuildRequest& request = {},
   BulletTracerBuildStats* stats = nullptr,
-  const BspMap* bspMap = nullptr);
+  const BspMap* bspMap = nullptr,
+  const std::vector<TracerStaticPropObb>* staticPropObbs = nullptr);
 
 } // namespace tf2::native

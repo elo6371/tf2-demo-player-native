@@ -506,7 +506,7 @@ bool Renderer::uploadViewModelBones(const std::vector<std::array<float, 16>>& bo
     viewModelBoneCapacity_ = capacity;
   }
   D3D11_MAPPED_SUBRESOURCE mapped{};
-  if (FAILED(context_->Map(viewModelBoneBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
+  if (!viewModelBoneBuffer_ || FAILED(context_->Map(viewModelBoneBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData) return false;
   std::memcpy(mapped.pData, boneMatrices.data(), boneMatrices.size() * sizeof(std::array<float, 16>));
   context_->Unmap(viewModelBoneBuffer_.Get(), 0);
   viewModelBoneUploadCount_ = boneMatrices.size();
@@ -665,7 +665,12 @@ bool Renderer::drawViewModel(std::uint32_t viewportWidth, std::uint32_t viewport
   const bool matchingGrip = weaponBodyWillDraw && viewModelWeaponState_.weaponPreferMatchingGrip
     && viewModelState_.gripBoneValid && viewModelWeaponState_.gripBoneValid
     && viewModelState_.gripBoneName == viewModelWeaponState_.gripBoneName;
-  const bool unifiedProjection = settings_.viewModelUnifiedProjection || matchingGrip;
+  const bool weaponBoneMerged = weaponBodyWillDraw && viewModelWeaponState_.skinningEnabled
+    && viewModelWeaponState_.boneCount > 0
+    && viewModelWeaponState_.skinBoneOffset <= viewModelBoneUploadCount_
+    && viewModelWeaponState_.boneCount <= viewModelBoneUploadCount_ - viewModelWeaponState_.skinBoneOffset;
+  const bool sourceCameraSpace = matchingGrip || weaponBoneMerged;
+  const bool unifiedProjection = settings_.viewModelUnifiedProjection || sourceCameraSpace;
   const ViewModelProjectionPlanes projectionPlanes = resolveViewModelProjectionPlanes(
     viewModelVerticalFov, radius, distance, weaponBodyWillDraw,
     std::max(viewModelWeaponMeshRadius_, 1e-3f), unifiedProjection);
@@ -709,7 +714,7 @@ bool Renderer::drawViewModel(std::uint32_t viewportWidth, std::uint32_t viewport
   viewModelPlacementTarget_ = { targetX, targetY, targetZ };
   const auto placement = translation34(targetX - centerX, targetY - centerY, targetZ - centerZ);
   auto world = multiply34(placement, attachmentHand);
-  if (matchingGrip) {
+  if (sourceCameraSpace) {
     // Source viewmodel axes are forward, left, up. The LH view's right
     // column corresponds to Source's left before the projection flip.
     const float handSign = viewModelState_.leftHand ? -1.0f : 1.0f;
@@ -898,17 +903,22 @@ bool Renderer::drawViewModel(std::uint32_t viewportWidth, std::uint32_t viewport
     // bone (a model with no `weapon_bone` carries none); otherwise the
     // attachment placement stays and the reading says `bone-missing`, rather
     // than letting a body drawn at the model origin pass for a bone-placed one.
-    weaponSkinned = matchingGrip && viewModelArmsWorldValid_ && viewModelArmGripBoneValid_
-      && viewModelWeaponState_.skinningEnabled && weaponBoneCount > 0
-      && weaponBoneOffset <= viewModelBoneUploadCount_
-      && weaponBoneCount <= viewModelBoneUploadCount_ - weaponBoneOffset;
-    if (matchingGrip && viewModelArmsWorldValid_ && viewModelArmGripBoneValid_) {
+    weaponSkinned = weaponBoneMerged && viewModelArmsWorldValid_;
+    if (weaponSkinned && viewModelArmsWorldValid_) {
+      // Merged weapon bones already place the mesh in arms model space (including
+      // dual-hand weapons like Heavy boxing gloves / Holiday Punch / Fists of Steel
+      // that bind to bip_hand_L / bip_hand_R rather than weapon_bone).
+      weaponWorld = viewModelArmsWorld_;
+      if (viewModelArmGripBoneValid_) {
+        const auto gripWorld = multiply34(viewModelArmsWorld_, viewModelArmGripBoneWorld_);
+        viewModelGripArmsWorld_ = {gripWorld[3], gripWorld[7], gripWorld[11]};
+      }
+      viewModelWeaponAttachSource_ = "bone-merge";
+    } else if (matchingGrip && viewModelArmsWorldValid_ && viewModelArmGripBoneValid_) {
       const auto gripWorld = multiply34(viewModelArmsWorld_, viewModelArmGripBoneWorld_);
-      // Merged weapon bones already place the mesh in arms model space.
-      weaponWorld = weaponSkinned ? viewModelArmsWorld_
-        : multiply34(gripWorld, viewModelWeaponState_.gripBoneInverseBind);
+      weaponWorld = multiply34(gripWorld, viewModelWeaponState_.gripBoneInverseBind);
       viewModelGripArmsWorld_ = {gripWorld[3], gripWorld[7], gripWorld[11]};
-      viewModelWeaponAttachSource_ = weaponSkinned ? "bone-merge" : "bone-bind";
+      viewModelWeaponAttachSource_ = "bone-bind";
     } else if (viewModelWeaponState_.weaponAttachBone) {
       if (viewModelArmsWorldValid_ && viewModelArmGripBoneValid_) {
         weaponWorld = multiply34(viewModelArmsWorld_, viewModelArmGripBoneWorld_);

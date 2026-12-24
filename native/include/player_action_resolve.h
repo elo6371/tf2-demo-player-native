@@ -27,7 +27,7 @@ inline bool isMeleeWeaponClassName(std::string_view wc) {
   static constexpr std::string_view kMeleeClasses[] = {
     "CTFBat", "CTFBat_Fish", "CTFBat_Giftwrap", "CTFBat_Wood", "CTFBonesaw",
     "CTFBottle", "CTFBreakableMelee", "CTFBreakableSign", "CTFClub",
-    "CTFFireAxe", "CTFFists", "CTFKatana", "CTFKnife", "CTFMechanicalArm",
+    "CTFFireAxe", "CTFFists", "CTFKatana", "CTFKnife",
     "CTFRobotArm", "CTFShovel", "CTFSlap", "CTFStickBomb", "CTFSword",
     "CTFWeaponBaseMelee", "CTFWrench"
   };
@@ -56,6 +56,12 @@ inline std::string resolveWeaponPoseFamily(std::string_view modelPath,
   if (modelPath == "models/player/spy.mdl" && weaponClassName == "CTFWeaponSapper") {
     return "sapper";
   }
+  if (modelPath == "models/player/engineer.mdl") {
+    // Override schema slots that route toolbox/Short Circuit/Gunslinger onto PDA or MELEE.
+    if (weaponClassName == "CTFWeaponBuilder") return "building";
+    if (weaponClassName == "CTFMechanicalArm") return "item1";
+    if (weaponClassName == "CTFRobotArm") return "item2";
+  }
   if (!family.empty() || weaponClassName.empty()) return family;
 
   const auto startsWith = [](std::string_view s, std::string_view prefix) {
@@ -81,15 +87,17 @@ inline std::string resolveWeaponPoseFamily(std::string_view modelPath,
   if (startsWith(weaponClassName, "CTFFlareGun") || weaponClassName == "CTFSword"
       || weaponClassName == "CTFKatana" || weaponClassName == "CTFJarMilk"
       || weaponClassName == "CTFLunchBox_Drink" || weaponClassName == "CTFBuffItem"
-      || weaponClassName == "CTFJar") {
+      || weaponClassName == "CTFJar" || weaponClassName == "CTFMechanicalArm") {
     return "item1";
   }
   if (weaponClassName == "CTFCompoundBow" || weaponClassName == "CTFCleaver"
       || weaponClassName == "CTFRobotArm") {
     return "item2";
   }
-  if (startsWith(weaponClassName, "CTFWeaponPDA") || weaponClassName == "CTFWeaponBuilder"
-      || weaponClassName == "CTFWeaponSapper") {
+  if (weaponClassName == "CTFWeaponBuilder") {
+    return modelPath == "models/player/engineer.mdl" ? "building" : "pda";
+  }
+  if (startsWith(weaponClassName, "CTFWeaponPDA") || weaponClassName == "CTFWeaponSapper") {
     return "pda";
   }
   if (isMeleeWeaponClassName(weaponClassName)) {
@@ -209,13 +217,16 @@ inline FamilyReloadPick pickFamilyReloadSequences(std::size_t sequenceCount,
     "ReloadStand_" + f + "_loop",
     "layer_reload_standing_" + f + "_arms_loop",
     "layer_reload_standing_arms_" + f + "_loop",
+    "layer_reload_arms_" + f + "_loop",
     f + "_reload_loop",
-    "a_" + f + "_reload_loop"
+    "a_" + f + "_reload_loop",
+    "b_" + f + "_reload_loop"
   }, &out.standLoopLabel);
   out.standEnd = firstOf({
     "ReloadStand_" + f + "_end",
     "layer_reload_standing_" + f + "_arms_end",
     "layer_reload_standing_arms_" + f + "_end",
+    "layer_reload_arms_" + f + "_end",
     f + "_reload_end",
     "a_" + f + "_reload_end"
   }, &out.standEndLabel);
@@ -223,6 +234,7 @@ inline FamilyReloadPick pickFamilyReloadSequences(std::size_t sequenceCount,
   out.crouchStart = firstOf({
     "ReloadCrouch_" + f,
     "layer_reload_crouching_arms_" + f,
+    "layer_reload_crouch_arms_" + f,
     f + "_crouch_reload_start",
     f + "_crouch_reload",
     "a_" + f + "crouch_reload",
@@ -234,7 +246,8 @@ inline FamilyReloadPick pickFamilyReloadSequences(std::size_t sequenceCount,
     "ReloadCrouch_" + f + "_loop",
     f + "_crouch_reload_loop",
     "a_" + f + "_crouch_reload_loop",
-    "a_" + f + "_reloadcrouch_loop"
+    "a_" + f + "_reloadcrouch_loop",
+    "b_" + f + "_reloadcrouch_loop"
   }, &out.crouchLoopLabel);
   out.crouchEnd = firstOf({
     "ReloadCrouch_" + f + "_end",
@@ -372,10 +385,21 @@ inline GestureClipInfo resolvePlayerGestureClip(
     if (gesture) {
       const auto& sequences = binding.anims.sequences;
       const auto family = weaponPoseFamily.empty() ? "primary" : weaponPoseFamily;
-      sequence = chooseExactPlayerSequence(sequences.size(),
-        [&](std::size_t i) -> const std::string& { return sequences[i].label; },
-        [&](std::size_t i) { return sequences[i].animDesc >= 0 ? 1 : 0; },
-        "gesture_" + family + "_" + gesture, nullptr);
+      const auto tryVoice = [&](const std::string& fam) {
+        return chooseExactPlayerSequence(sequences.size(),
+          [&](std::size_t i) -> const std::string& { return sequences[i].label; },
+          [&](std::size_t i) { return sequences[i].animDesc >= 0 ? 1 : 0; },
+          "gesture_" + fam + "_" + gesture, nullptr);
+      };
+      sequence = tryVoice(family);
+      if (sequence < 0 && (family == "building" || family == "building_deployed")) {
+        sequence = tryVoice("pda");
+      } else if (sequence < 0 && (family == "item1" || family == "item2" || family == "melee_allclass")) {
+        sequence = tryVoice("melee");
+      }
+      if (sequence < 0 && family != "primary") {
+        sequence = tryVoice("primary");
+      }
     }
   } else if (poseWeaponClassName == "CWeaponMedigun"
       && (activity == GestureActivity::AttackPre

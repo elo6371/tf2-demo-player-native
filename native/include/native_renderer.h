@@ -210,6 +210,10 @@ struct RenderSettings {
   std::int32_t selectedPlayerEntity = -1;
   // A15: hitscan bullet tracer toggle (default on).
   bool bulletTracer = true;
+  // Player sight-line rays (default off; independent of bulletTracer).
+  bool playerSightLines = false;
+  // Lightweight physics/kinematic death ragdolls (default on).
+  bool ragdolls = true;
   bool burningVignette = true;
   bool critHitText = true;
   // How long a trail outlives the projectile that drew it, at the demo's own tick
@@ -328,6 +332,7 @@ struct WorldTexture {
   // and 16; neither key costs an upload because the pixels were always there
   // (worldTileBlit memcpy's four channels per texel, world_tile_atlas.cpp:271).
   bool translucent = false;
+  bool additive = false;
   bool alphaTest = false;
   // task-34: the material's `$alphatestreference` (0.5 when it declares none).
   // The renderer quantises it into featureMask bits 12..19 per vertex, because
@@ -1455,7 +1460,9 @@ public:
     const std::vector<std::uint8_t>& rgba, UINT width, UINT height, std::uint32_t materialFlags = 0,
     const std::vector<std::uint8_t>& secondRgba = {}, UINT secondWidth = 0, UINT secondHeight = 0,
     const VmtMaterialProxy& proxy = {}, Texture2D* sharedBase = nullptr,
-    Texture2D* sharedSecond = nullptr);
+    Texture2D* sharedSecond = nullptr,
+    const VtfCompressedImage* compressedBase = nullptr,
+    const VtfCompressedImage* compressedSecond = nullptr);
   void setEntityModelTime(double seconds) { entityModelTimeSeconds_ = seconds; }
   // T105/task-37 Half B: arm the per-instance lighting trace for ONE frame.
   //
@@ -1567,7 +1574,7 @@ public:
   // Layer C's bound: at most this many entity instances reach one update. Named
   // here so the ledger can print the capacity it is measured against instead of
   // repeating a literal.
-  static constexpr std::size_t entityModelInstanceCapacityLimit = 96;
+  static constexpr std::size_t entityModelInstanceCapacityLimit = 160;
   // Separate map capacity: the six launch maps contain up to 1,866 static
   // instances and 201 distinct models. They must not spend player/weapon slots.
   static constexpr std::size_t mapStaticPropMeshCapacityLimit = 512;
@@ -1993,6 +2000,13 @@ public:
   // triangle's DrawIndexed, reads the three clip quads back, and unbinds both
   // before the next pass runs -- the water and entity passes never see this.
   void setWorldClipCaptureEnabled(bool enabled) { worldClipCaptureRequested_ = enabled; }
+  void setRetainWorldTriangleDebugData(bool enabled) {
+    retainWorldTriangleDebugData_ = enabled;
+    if (!enabled) {
+      std::vector<std::array<float, 4>>{}.swap(worldTriangleColour_);
+      std::vector<std::array<float, 9>>{}.swap(worldTrianglePosition_);
+    }
+  }
   bool worldClipCaptureEnabled() const { return worldClipCaptureRequested_; }
   // 1 = a sample was captured this frame, 0 = not attempted, -1 = attempted and
   // refused. Three answers rather than a bool, because "no channel" and "the
@@ -2094,6 +2108,9 @@ public:
     float offsetY = 0.0f;
     bool playerName = false;
     std::int32_t attackerEntity = -1;
+    // True only for SourceTV m_iHealth-drop fallback events where player_hurt is absent.
+    bool attackerUnknown = false;
+    bool isHeal = false;
   };
   void setSceneText(std::vector<SceneText> text) { sceneText_ = std::move(text); }
   void setSceneTextHiddenPlayers(std::int32_t primary, std::int32_t secondary) {
@@ -2927,6 +2944,7 @@ private:
   Microsoft::WRL::ComPtr<ID3D11GeometryShader> worldClipCaptureGeometryShader_;
   Microsoft::WRL::ComPtr<ID3D11Buffer> worldClipCaptureBuffer_;
   Microsoft::WRL::ComPtr<ID3D11Buffer> worldClipCaptureReadback_;
+  bool retainWorldTriangleDebugData_ = false;
   bool worldClipCaptureRequested_ = false;
   bool worldClipCaptureValid_ = false;
   bool worldClipCaptureAttempted_ = false;
@@ -2976,6 +2994,10 @@ private:
   Microsoft::WRL::ComPtr<ID3D11Buffer> projectileVertexBuffer_;
   std::size_t projectileVertexCapacity_ = 0;
   UINT projectileVertexCount_ = 0;
+  // Separate GPU buffer for setParticleTimeline so particle uploads never overwrite projectile lines.
+  Microsoft::WRL::ComPtr<ID3D11Buffer> particleVertexBuffer_;
+  std::size_t particleVertexCapacity_ = 0;
+  UINT particleVertexCount_ = 0;
   // T53: the observed-trajectory pass gets its OWN buffer, not the one above.
   // The two passes would otherwise overwrite each other between the upload and
   // the draw -- both are uploaded once per scene tick and drawn in the same
@@ -3657,6 +3679,8 @@ private:
   // T6.5: depth-biased rasterizer and no-write depth state for $decal / overlay
   // surfaces coplanar with world walls so signs and decals do not z-fight.
   Microsoft::WRL::ComPtr<ID3D11RasterizerState> worldDecalRasterizerState_;
+  Microsoft::WRL::ComPtr<ID3D11RasterizerState> worldTranslucentRasterizerState_;
+  Microsoft::WRL::ComPtr<ID3D11RasterizerState> worldTranslucentNoCullRasterizerState_;
   Microsoft::WRL::ComPtr<ID3D11DepthStencilState> worldDecalDepthStencilState_;
   UINT worldSkyVertexCount_ = 0;
   UINT worldSkySide_ = 0;

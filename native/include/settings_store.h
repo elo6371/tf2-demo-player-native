@@ -64,6 +64,8 @@ struct PersistentSettings {
   // persisting an explicit off/on.
   bool cosmeticsGiven = false;
   bool halloweenCosmeticsGiven = false;
+  bool playerSightLinesGiven = false;
+  bool ragdollsGiven = false;
   std::filesystem::path tfRoot;
   // T50: the two sections this struct does NOT own but must not destroy. They
   // live in the same file, and saveSettings rewrites the file through a
@@ -129,6 +131,8 @@ bool setDemoCacheDirectory(const std::filesystem::path& directory);
 std::filesystem::path settingsPath();
 bool loadUiEnglish();
 bool saveUiEnglish(bool english);
+UiLanguage loadUiLanguage();
+bool saveUiLanguage(UiLanguage language);
 UiTheme loadUiTheme();
 bool saveUiTheme(UiTheme theme);
 // Read settings from, and write them to, this path for the whole process. For

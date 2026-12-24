@@ -45,13 +45,12 @@ constexpr std::size_t kMaxTurnLines = 200;
 constexpr float kPresenceTop = 16.0f;
 constexpr float kPresenceHeight = 4.0f;
 constexpr float kCurveTop = 26.0f;
-constexpr float kCurveHeight = 12.0f;
+constexpr float kCurveHeight = 14.0f;
 // The curve's scale, aligned with DET-1's 180-deg/tick sharp-turn threshold.
-constexpr float kCurveTopDegrees = 240.0f;
+constexpr float kCurveTopDegrees = 120.0f;
 constexpr float kCurveThresholdDegrees = 180.0f;
-// A turn is one tick wide on the axis; drawing it 1 px keeps a flick a spike and not a
-// smear, and two flicks a few ticks apart stay two spikes.
-constexpr float kCurveBarWidth = 1.0f;
+// 2 px bars with a perceptual power curve keep ordinary flicks and rapid snaps crisp and legible.
+constexpr float kCurveBarWidth = 2.0f;
 constexpr float kStripeHeight = 3.0f;
 constexpr float kKillTickHeight = 7.0f;
 constexpr float kPlayheadOvershoot = 5.0f;
@@ -93,8 +92,10 @@ constexpr float kPresenceDeadColour[4] = {0.44f, 0.45f, 0.49f, 0.95f};
 // the first version, the 0.55-alpha threshold line matched a single colour on 23 of its
 // 1,240 columns -- a reference line that changes colour along its own length reads as
 // noise and cannot be gated. Both of these marks are information drawn over the view.
-constexpr float kCurveColour[4] = {0.42f, 0.52f, 0.68f, 1.0f};
-constexpr float kCurveThresholdColour[4] = {0.60f, 0.58f, 0.52f, 1.0f};
+constexpr float kCurveBackdropColour[4] = {0.06f, 0.08f, 0.12f, 0.78f};
+constexpr float kCurveColour[4] = {0.28f, 0.86f, 1.00f, 1.0f};
+constexpr float kCurveMidColour[4] = {1.00f, 0.72f, 0.16f, 1.0f};
+constexpr float kCurveThresholdColour[4] = {0.72f, 0.68f, 0.58f, 1.0f};
 
 const float* teamColour(std::int32_t team) {
   if (team == 2) return kTeamRedColour;
@@ -287,10 +288,14 @@ TimelineHudStrip composeTimelineStrip(const MatchTimelineReport& report,
       ++strip.anomalyBlocks;
       // TL-2: qualified player anomaly moments draw a downward top triangle on the lane
       // plus any span bar when the merged moment spans multiple ticks.
-      const float* sevCol = anomaly.severity >= 2
-          ? kAnomalyBlockColour
-          : (anomaly.severity == 1 ? kAnomalyMediumColour : kAnomalyLowColour);
-      const float triW = 6.0f;
+      float hlCol[4]{};
+      const bool isHighlight = highlightTimelineColour(anomaly.kind, hlCol);
+      const float* sevCol = isHighlight
+          ? hlCol
+          : (anomaly.severity >= 2
+              ? kAnomalyBlockColour
+              : (anomaly.severity == 1 ? kAnomalyMediumColour : kAnomalyLowColour));
+      const float triW = isHighlight ? 7.0f : 6.0f;
       const float triX = std::clamp(markX - triW * 0.5f, strip.trackX0, strip.trackX1 - triW);
       addTriangle(strip, triX, strip.anomalyLaneY, triW, kAnomalyLaneHeight, sevCol);
       if (clampedW > kAnomalyBlockMinWidth) {
@@ -431,6 +436,7 @@ TimelineHudStrip composeTimelineStrip(const MatchTimelineReport& report,
     // 1) the view turn-rate curve. The threshold line is drawn first so the bars sit over
     // it, and a bar over the threshold borrows the exception lane's red: the same colour
     // means the same word across the strip.
+    addRect(strip, strip.trackX0, strip.curveY, trackW, kCurveHeight, kCurveBackdropColour);
     addRect(strip, strip.trackX0, strip.curveThresholdY, trackW, 1.0f, kCurveThresholdColour);
     const float curveBase = strip.curveY + kCurveHeight;
     // The axis is ~1200 px wide but a recording has tens of ticks per pixel, so the curve
@@ -458,12 +464,15 @@ TimelineHudStrip composeTimelineStrip(const MatchTimelineReport& report,
       for (int column = 0; column < columns; ++column) {
         const float degrees = columnDegrees[static_cast<std::size_t>(column)];
         if (degrees < 0.0f) continue;
-        const float barH = std::max(1.0f,
-            std::clamp(degrees / kCurveTopDegrees, 0.0f, 1.0f) * kCurveHeight);
+        const float linear = std::clamp(degrees / kCurveTopDegrees, 0.0f, 1.0f);
+        const float curved = std::pow(linear, 0.40f);
+        const float minBar = degrees >= 1.0f ? 2.0f : 1.0f;
+        const float barH = std::max(minBar, curved * kCurveHeight);
+        const float* barCol = columnOver[static_cast<std::size_t>(column)]
+          ? kAnomalyBlockColour
+          : (degrees >= 45.0f ? kCurveMidColour : kCurveColour);
         addRect(strip, strip.trackX0 + static_cast<float>(column), curveBase - barH,
-                kCurveBarWidth, barH,
-                columnOver[static_cast<std::size_t>(column)] ? kAnomalyBlockColour
-                                                             : kCurveColour);
+                kCurveBarWidth, barH, barCol);
       }
     }
     strip.viewMaxDegrees = static_cast<float>(view.maxDegrees);

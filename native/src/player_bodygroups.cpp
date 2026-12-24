@@ -13,10 +13,11 @@ std::uint32_t computePlayerBody(const std::vector<ModelBodyPart>& parts, const I
     int team, const std::vector<int>& wearables, int activeWeapon,
     std::uint32_t baseBody, const std::vector<int>* allWeapons) {
   std::uint32_t body = baseBody;
-  const auto apply = [&](int item) {
+  const auto apply = [&](int item, bool allowHandsHide) {
     if (item < 0) return;
     for (const auto& rule : schema.playerBodygroups(item, team, 0)) {
       if (rule.value < 0) continue;
+      if (!allowHandsHide && _stricmp(rule.name.c_str(), "hands") == 0) continue;
       const char* lookupName = (_stricmp(rule.name.c_str(), "whole_head") == 0)
         ? "head" : rule.name.c_str();
       const auto part = std::find_if(parts.begin(), parts.end(), [&](const ModelBodyPart& candidate) {
@@ -35,11 +36,11 @@ std::uint32_t computePlayerBody(const std::vector<ModelBodyPart>& parts, const I
       if (next <= (std::numeric_limits<std::uint32_t>::max)()) body = static_cast<std::uint32_t>(next);
     }
   };
-  for (int item : wearables) apply(item);
+  for (int item : wearables) apply(item, true);
   if (allWeapons != nullptr) {
-    for (int w : *allWeapons) apply(w);
+    for (int w : *allWeapons) apply(w, false);
   }
-  if (activeWeapon >= 0) apply(activeWeapon);
+  if (activeWeapon >= 0) apply(activeWeapon, true);
   return body;
 }
 

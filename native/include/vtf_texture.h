@@ -52,6 +52,24 @@ struct VtfHeader {
   }
 };
 
+struct VtfCompressedMip {
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  std::uint32_t rowPitch = 0;
+  std::size_t offset = 0;
+  std::size_t byteSize = 0;
+};
+
+struct VtfCompressedImage {
+  // DXGI_FORMAT values: 71 = BC1_UNORM, 74 = BC2_UNORM, 77 = BC3_UNORM.
+  std::uint32_t dxgiFormat = 0;
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  std::vector<VtfCompressedMip> mips;
+  std::vector<std::uint8_t> data;
+  bool empty() const { return dxgiFormat == 0 || mips.empty() || data.empty(); }
+};
+
 class VtfTexture {
 public:
   bool parse(const std::vector<std::uint8_t>& bytes, std::string* error = nullptr);
@@ -63,6 +81,12 @@ public:
   // available mip. Report the dimensions of the image actually decoded.
   std::vector<std::uint8_t> decodeRgbaAtMost(const std::vector<std::uint8_t>& bytes,
     std::uint32_t maxExtent, std::uint32_t& width, std::uint32_t& height) const;
+  // Extract raw BC1/BC2/BC3 (DXT1/DXT3/DXT5) mip levels in largest-to-smallest
+  // order for direct D3D11 upload. Returns false for non-BC formats, cubemaps,
+  // multi-frame/volume textures, or non-4x4-aligned top mips so callers can
+  // fall back to decodeRgbaAtMost().
+  bool extractCompressedMipsAtMost(const std::vector<std::uint8_t>& bytes,
+    std::uint32_t maxExtent, VtfCompressedImage& out) const;
   // One face of a cubemap VTF, decoded as a plain 2D RGBA image.
   //
   // The face order is Source's own: 0=+X(rt) 1=-X(lf) 2=+Y(bk) 3=-Y(ft)

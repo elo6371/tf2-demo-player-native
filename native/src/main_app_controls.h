@@ -369,4 +369,7 @@ bool setPaneLayoutNamed(const char* name, const char* source, std::string* appli
   return true;
 }
 
+inline bool g_returnToLauncherRequested = false;
+inline std::uint64_t g_demoSessionGeneration = 0;
+
 }  // namespace tf2::native::main_internal

@@ -347,7 +347,8 @@ void testCheckpointArchiveCarry(bool disk) {
 
   check(!summary.entityHistoryArchive.empty(), "history checkpoints flushed into archive");
   for (const auto& checkpoint : summary.entityHistoryArchive) {
-    check(checkpoint.states.empty() == disk, "archive uses requested state storage");
+    const bool hasMem = !checkpoint.states.empty() || !checkpoint.sharedStates.empty();
+    check(hasMem == !disk && static_cast<bool>(checkpoint.diskStates) == disk, "archive uses requested state storage");
   }
   std::vector<tf2::native::EntityState> states;
   std::vector<std::uint8_t> dormantByIndex;
@@ -374,7 +375,8 @@ void testCheckpointArchiveCarry(bool disk) {
   check(tf2::native::spillLiveEntityCheckpoints(summary) == 0u,
         "finished scan does not spill the same checkpoint twice");
   for (const auto& checkpoint : summary.entityHistoryCheckpoints) {
-    check(checkpoint.states.empty() == disk && static_cast<bool>(checkpoint.diskStates) == disk,
+    const bool hasMem = !checkpoint.states.empty() || !checkpoint.sharedStates.empty();
+    check(hasMem == !disk && static_cast<bool>(checkpoint.diskStates) == disk,
           "live checkpoint uses the requested storage");
   }
   std::vector<tf2::native::EntityState> liveStates;

@@ -530,16 +530,17 @@ std::wstring widenAscii(const std::string& text) {
 }
 
 const wchar_t* classDisplayName(std::int32_t cls) {
+  // [S] tf_shareddefs.h:203-213 (TFClassType)
   switch (cls) {
   case 1: return uiText(UiTextId::PanelClassScout);
   case 2: return uiText(UiTextId::PanelClassSniper);
   case 3: return uiText(UiTextId::PanelClassSoldier);
   case 4: return uiText(UiTextId::PanelClassDemoman);
   case 5: return uiText(UiTextId::PanelClassMedic);
-  case 6: return uiText(UiTextId::PanelClassEngineer);
-  case 7: return uiText(UiTextId::PanelClassHeavy);
-  case 8: return uiText(UiTextId::PanelClassPyro);
-  case 9: return uiText(UiTextId::PanelClassSpy);
+  case 6: return uiText(UiTextId::PanelClassHeavy);
+  case 7: return uiText(UiTextId::PanelClassPyro);
+  case 8: return uiText(UiTextId::PanelClassSpy);
+  case 9: return uiText(UiTextId::PanelClassEngineer);
   default: return uiText(UiTextId::PanelClassUnknown);
   }
 }
@@ -1487,6 +1488,16 @@ void appendUiShellKillfeedShapes(
           1.0f, 0.125f, 0.125f, (std::min)(0.95f, 0.32f * boost * a));
       pushOverlayCircle(out, glowCx, glowCy, glowRx * 0.45f, glowRy * 0.45f,
           1.0f, 0.18f, 0.18f, (std::min)(0.95f, 0.42f * boost * a));
+    } else if (row.miniCrit) {
+      const float glowCx = cursorX + iconW * 0.5f;
+      const float glowCy = y + rowH * 0.5f;
+      const float glowRx = iconW * 0.58f;
+      const float glowRy = rowH * 0.38f;
+      const float boost = row.highlighted ? 1.20f : 1.0f;
+      pushOverlayCircle(out, glowCx, glowCy, glowRx, glowRy,
+          1.0f, 0.80f, 0.18f, (std::min)(0.90f, 0.20f * boost * a));
+      pushOverlayCircle(out, glowCx, glowCy, glowRx * 0.55f, glowRy * 0.55f,
+          1.0f, 0.88f, 0.30f, (std::min)(0.90f, 0.36f * boost * a));
     }
 
     if (slot != nullptr) {

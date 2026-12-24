@@ -1,8 +1,10 @@
 // Modularized from main.cpp: World trace helpers, viewmodel readings, metrics writer & scratch buffers
   const auto applyWorldVisClip = [&]() {
     applyDiagnosticView(renderer);
+    const bool worldVisEnabled = (!worldVisClipGiven || worldVisClipRequested)
+      && g_recordingClassification.kind != tf2::native::DemoRecordingKind::Pov;
     updateWorldVisibility(renderer, displayMap,
-      !worldVisClipGiven || worldVisClipRequested, g_paneSplit, worldVisCameraEye,
+      worldVisEnabled, g_paneSplit, worldVisCameraEye,
       worldVisAppliedClusters, worldVisKeptIndices);
   };
   // Both of the readings below are taken from flags the draw calls set inside
@@ -275,7 +277,8 @@
     const auto slot = static_cast<std::size_t>(entityIndex);
     if (currentEntityStates[slot].classId < 0) return false;
     std::array<float, 12> world{};
-    std::string reason;
+    static thread_local std::string reason;
+    reason.clear();
     if (!tf2::native::resolveEntityWorldMatrix(currentEntityStates, slot, world, reason)) return false;
     outOrigin[0] = world[3];
     outOrigin[1] = world[7];

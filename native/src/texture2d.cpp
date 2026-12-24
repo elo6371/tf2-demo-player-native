@@ -139,6 +139,71 @@ bool Texture2D::createMipped(ID3D11Device* device, ID3D11DeviceContext* context,
   return true;
 }
 
+bool Texture2D::createCompressedMipped(ID3D11Device* device,
+    const std::vector<std::uint8_t>& data,
+    const std::vector<VtfCompressedMip>& mips,
+    UINT width, UINT height, DXGI_FORMAT format,
+    std::string* error, std::uint64_t maxBytes) {
+  reset();
+  failureHresult_ = S_OK;
+  const auto fail = [&](const char* message) {
+    if (error) *error = message;
+    if (failureHresult_ == S_OK) failureHresult_ = E_FAIL;
+    reset();
+    return false;
+  };
+  const bool validFormat = format == DXGI_FORMAT_BC1_UNORM
+    || format == DXGI_FORMAT_BC2_UNORM
+    || format == DXGI_FORMAT_BC3_UNORM;
+  if (!device || !validFormat || width < 4 || height < 4 || (width & 3u) != 0
+      || (height & 3u) != 0 || mips.empty() || mips.size() > 16 || data.empty()) {
+    return fail("invalid D3D11 compressed texture arguments");
+  }
+  if (data.size() > maxBytes) {
+    return fail("compressed texture exceeds the caller's byte budget");
+  }
+  std::vector<D3D11_SUBRESOURCE_DATA> subresources(mips.size());
+  for (std::size_t i = 0; i < mips.size(); ++i) {
+    const auto& mip = mips[i];
+    if (mip.rowPitch == 0 || mip.byteSize == 0
+        || mip.offset > data.size() || mip.byteSize > data.size() - mip.offset) {
+      return fail("compressed texture mip data out of bounds");
+    }
+    subresources[i].pSysMem = data.data() + mip.offset;
+    subresources[i].SysMemPitch = mip.rowPitch;
+    subresources[i].SysMemSlicePitch = 0;
+  }
+  D3D11_TEXTURE2D_DESC description{};
+  description.Width = width;
+  description.Height = height;
+  description.MipLevels = static_cast<UINT>(mips.size());
+  description.ArraySize = 1;
+  description.Format = format;
+  description.SampleDesc.Count = 1;
+  description.Usage = D3D11_USAGE_IMMUTABLE;
+  description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  const HRESULT created = device->CreateTexture2D(
+    &description, subresources.data(), texture_.GetAddressOf());
+  if (FAILED(created)) {
+    failureHresult_ = created;
+    return fail("D3D11 compressed texture creation failed");
+  }
+  D3D11_SHADER_RESOURCE_VIEW_DESC viewDescription{};
+  viewDescription.Format = format;
+  viewDescription.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+  viewDescription.Texture2D.MostDetailedMip = 0;
+  viewDescription.Texture2D.MipLevels = static_cast<UINT>(mips.size());
+  const HRESULT viewCreated = device->CreateShaderResourceView(
+    texture_.Get(), &viewDescription, view_.GetAddressOf());
+  if (FAILED(viewCreated)) {
+    failureHresult_ = viewCreated;
+    return fail("D3D11 compressed shader resource view creation failed");
+  }
+  width_ = width;
+  height_ = height;
+  return true;
+}
+
 void Texture2D::reset() {
   view_.Reset();
   texture_.Reset();

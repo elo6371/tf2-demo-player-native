@@ -32,9 +32,13 @@ std::vector<std::uint8_t> interpolateSceneEntities(EntitySnapshotReplay& snapsho
     }
     if (limits.trace) traceFmt("%s", formatEntityInterpBracketTrace(bracket).c_str());
     if (!bracket.valid || (!bracket.hasOrigin && !bracket.hasAngles)) continue;
-    if (bracket.source == nullptr || std::strcmp(bracket.source, "lerp") != 0) continue;
-    const auto pose = evaluateSinglePointInterp(
-        bracket.prev, bracket.curr, static_cast<float>(bracket.frac), true, false);
+    const bool isLerp = bracket.source != nullptr && std::strcmp(bracket.source, "lerp") == 0;
+    const bool isExactHold = bracket.source != nullptr && std::strcmp(bracket.source, "hold") == 0
+        && bracket.reason != nullptr && std::strcmp(bracket.reason, "ok") == 0;
+    if (!isLerp && !isExactHold) continue;
+    const auto pose = isLerp
+        ? evaluateSinglePointInterp(bracket.prev, bracket.curr, static_cast<float>(bracket.frac), true, false)
+        : evaluateSinglePointInterp(bracket.prev, bracket.prev, 0.0f, true, false);
     snapshot.applyPose(slot, pose.origin, bracket.hasOrigin, pose.angles, bracket.hasAngles);
     interpolatedPoseSlots[slot] = (bracket.hasOrigin ? kInterpolatedOrigin : 0u)
       | (bracket.hasAngles ? kInterpolatedAngles : 0u);

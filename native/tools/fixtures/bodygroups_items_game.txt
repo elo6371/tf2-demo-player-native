@@ -1,0 +1,42 @@
+"items_game"
+{
+  "prefabs"
+  {
+    "base"
+    {
+      "visuals"
+      {
+        "player_bodygroups" { "medal" "1" "hat" "1" "headphones" "0" }
+        "styles"
+        {
+          "0" { "additional_hidden_bodygroups" { "dogtags" "1" } }
+          "1" { "additional_hidden_bodygroups" { "glasses" "1" } }
+        }
+      }
+    }
+    "outer"
+    {
+      "prefab" "base"
+      "visuals" { "player_bodygroups" { "headphones" "1" } }
+      "visuals_red"
+      {
+        "use_visualsblock_as_base" "visuals"
+        "player_bodygroups" { "shoes" "1" }
+      }
+    }
+    "secondary" { "visuals" { "player_bodygroups" { "headphones" "0" } } }
+    "loop_a" { "prefab" "loop_b" }
+    "loop_b" { "prefab" "loop_a" }
+  }
+  "items"
+  {
+    "1"
+    {
+      "prefab" "outer secondary"
+      "visuals" { "player_bodygroups" { "HaT" "0" } }
+      "visuals_blu" { "player_bodygroups" { "hat" "1" } }
+    }
+    "2" { "visuals_blue" { "player_bodygroups" { "hat" "1" } } }
+    "3" { "prefab" "loop_a missing" }
+  }
+}

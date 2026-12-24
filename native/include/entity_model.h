@@ -140,6 +140,12 @@ struct EntityPackedFields {
   std::int64_t moveParent = 0;
   bool hasActiveWeapon = false;
   std::int64_t activeWeapon = 0;
+  bool hasWorldModelIndex = false;
+  std::int64_t worldModelIndex = -1;
+  bool hasNModelIndex = false;
+  std::int64_t nModelIndex = -1;
+  bool hasIModelIndex = false;
+  std::int64_t iModelIndex = -1;
 };
 
 class EntityFieldCache final {

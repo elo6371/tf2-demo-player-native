@@ -4,6 +4,7 @@
 #include <array>
 #include <map>
 #include <memory>
+#include <optional>
 #include <functional>
 #include <string>
 #include <vector>
@@ -290,6 +291,7 @@ struct PlayerAnimEventSample {
   std::uint16_t entity = 0;
   std::uint16_t event = 0;
   std::int32_t data = 0;
+  std::uint16_t weaponEntity = 0;  // Active weapon slot at event decode time (0 = unknown)
 };
 
 struct DemoWeaponFireEvent {
@@ -337,6 +339,8 @@ struct TempEntityEvent {
   std::string particleName;
   bool hasVelocity = false;
   float velocity[3] = {};
+  std::int8_t shooterTeam = 0;        // Snapshot at fire tick (2=RED, 3=BLU, 0=unknown)
+  std::int8_t shooterCritState = -1;  // Snapshot at fire tick (-1=unknown, 0=none, 1=crit, 2=mini)
   bool hasModelIndex = false;
   std::int64_t modelIndex = 0;
   bool hasOwner = false;
@@ -447,7 +451,9 @@ struct EntityHistoryEvent {
   // Enter events carry the complete post-update state (instance baseline plus
   // the wire properties). Preserve events carry only `changes`.
   bool fullState = false;
-  EntityState state;
+  // Optional so Preserve/Leave/Dormant/sharedState events avoid constructing an
+  // empty std::unordered_map (2 heap allocations on MSVC STL) millions of times.
+  std::optional<EntityState> state;
   // Properties touched by a Preserve update. Before this existed every event
   // deep-copied the whole EntityState; on koth_bagel_rc13 that is 1.39M copies
   // of a ~50-entry unordered_map and dominated the scan.
@@ -461,6 +467,11 @@ struct EntityHistoryEvent {
   // Shared immutable Enter state used during disk-archived playback scans to avoid
   // duplicate EntityState unordered_map clones across baselines and history.
   std::shared_ptr<const EntityState> sharedState;
+
+  const EntityState* resolvedState() const {
+    if (sharedState) return sharedState.get();
+    return state ? &(*state) : nullptr;
+  }
 };
 
 struct ArchivedEntityStates;
@@ -1327,6 +1338,21 @@ struct DemoNetworkSummary {
   bool entityPvsSpansBuilt = false;
   std::size_t entityDormantDepartures = 0;
   std::size_t entityDormantReturns = 0;
+  struct PlayerHealthDropEvent {
+    std::int32_t serverTick = -1;
+    std::uint16_t entityIndex = 0;
+    std::int32_t drop = 0;
+  };
+  struct PlayerHealthTrack {
+    std::int32_t health = -1;
+    std::int32_t lifeState = -1;
+  };
+  std::vector<PlayerHealthDropEvent> playerHealthDrops;
+  std::vector<PlayerHealthDropEvent> playerHealthGains;
+  std::array<PlayerHealthTrack, 35> playerHealthTracks{};
+  std::int32_t playerHealthClassId = -2;
+  std::int32_t playerHealthHpPropIdx = -1;
+  std::int32_t playerHealthLsPropIdx = -1;
   std::vector<EntityHistoryEvent> entityHistoryEvents;
   std::vector<EntityHistoryCheckpoint> entityHistoryCheckpoints;
   std::vector<EntityHistoryPacket> entityHistoryPackets;
@@ -2003,5 +2029,16 @@ bool findFixAngleViewAtOrBeforeTick(const DemoNetworkSummary& summary, std::int3
 DemoRecordingClassification classifyDemoRecording(const DemoHeader& header, const DemoNetworkSummary& summary);
 void applyTempEntityFields(TempEntityEvent& event);
 bool projectileFromTempEntity(const TempEntityEvent& event, ProjectileTimelineEvent& timeline);
+
+// Streams archived delta events for entity indices [1..maxEntityIndex]
+// followed by the unflushed live tail without retaining decoded copies.
+void forEachEntityHistoryEventInRange(
+    const DemoNetworkSummary& summary,
+    std::uint16_t maxEntityIndex,
+    const std::function<void(const EntityHistoryEvent&)>& callback);
+
+// Process-wide flag raised if background entity-archive spill WriteFile fails.
+bool entityHistoryArchiveWriteFailed();
+void resetEntityHistoryArchiveWriteFailed();
 
 } // namespace tf2::native

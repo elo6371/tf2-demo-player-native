@@ -6,7 +6,6 @@
 // outputs whose initializers moved (assets/cacheDirectory/hashStatus/demoSha256)
 // are assigned, everything else already lives in main and travels by reference.
 #include "main_internal.h"
-
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -73,8 +72,20 @@ void writeCacheRows(std::ostream& output, const std::vector<T>& rows) {
     static_cast<std::streamsize>(rows.size() * sizeof(T)));
 }
 
-constexpr std::uint32_t kAnalysisCacheVersion = 0x37414d44; // DMA7 (LZMS compressed analysis cache)
-constexpr std::uint32_t kQuickAnalysisCacheVersion = 0x43414d44; // DMAA (serverTick event alignment + teleport FP fix)
+std::uint32_t computeCacheCrc32(const void* data, std::size_t size) {
+  const auto* bytes = static_cast<const std::uint8_t*>(data);
+  std::uint32_t crc = 0xFFFFFFFFu;
+  for (std::size_t i = 0; i < size; ++i) {
+    crc ^= bytes[i];
+    for (int bit = 0; bit < 8; ++bit) {
+      crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+  }
+  return ~crc;
+}
+
+constexpr std::uint32_t kAnalysisCacheVersion = 0x3d414d44; // DMAD (direct-hit airshot + 15s multikill + uber drop + air headshot)
+constexpr std::uint32_t kQuickAnalysisCacheVersion = 0x48414d47; // DMAI (direct-hit airshot + 15s multikill + uber drop + air headshot)
 
 struct QuickAnalysisCache {
   tf2::native::UiMotionAnalysis motionAnalysis;
@@ -139,11 +150,12 @@ void writeUiAnomalies(std::ostream& output, const std::vector<tf2::native::UiMot
 bool readQuickAnalysisCache(const std::filesystem::path& path, QuickAnalysisCache& cache) {
   std::error_code error;
   const auto fsize = std::filesystem::file_size(path, error);
-  if (fsize < 12u || fsize > 32u * 1024u * 1024u || error) return false;
+  if (fsize < 16u || fsize > 32u * 1024u * 1024u || error) return false;
   std::ifstream fileIn(path, std::ios::binary);
-  std::uint32_t version = 0, rawSize = 0, compSize = 0;
+  std::uint32_t version = 0, rawSize = 0, compSize = 0, storedCrc = 0;
   if (!readCacheValue(fileIn, version) || version != kQuickAnalysisCacheVersion
       || !readCacheValue(fileIn, rawSize) || !readCacheValue(fileIn, compSize)
+      || !readCacheValue(fileIn, storedCrc)
       || rawSize == 0u || rawSize > 32u * 1024u * 1024u) return false;
   std::string rawBuf(rawSize, static_cast<char>(0));
   if (compSize == 0u) {
@@ -159,6 +171,7 @@ bool readQuickAnalysisCache(const std::filesystem::path& path, QuickAnalysisCach
     CloseDecompressor(dh);
     if (!ok) return false;
   }
+  if (computeCacheCrc32(rawBuf.data(), rawBuf.size()) != storedCrc) return false;
   std::istringstream input(rawBuf, std::ios::binary);
   std::uint32_t innerVer = 0;
   if (!readCacheValue(input, innerVer) || innerVer != kQuickAnalysisCacheVersion) return false;
@@ -443,9 +456,11 @@ bool writeQuickAnalysisCache(const std::filesystem::path& path, const QuickAnaly
   }
   std::ofstream fileOut(temporary, std::ios::binary | std::ios::trunc);
   const std::uint32_t rawSize = static_cast<std::uint32_t>(raw.size());
+  const std::uint32_t rawCrc = computeCacheCrc32(raw.data(), raw.size());
   writeCacheValue(fileOut, kQuickAnalysisCacheVersion);
   writeCacheValue(fileOut, rawSize);
   writeCacheValue(fileOut, compSize);
+  writeCacheValue(fileOut, rawCrc);
   if (compSize > 0u) {
     fileOut.write(reinterpret_cast<const char*>(compBuf.data()), static_cast<std::streamsize>(compSize));
   } else {
@@ -522,11 +537,12 @@ void writeAnomalyRows(std::ostream& output, const std::vector<MotionAnomaly>& ro
 bool readAnalysisCache(const std::filesystem::path& path, CachedAnalysis& cache) {
   std::error_code error;
   const auto fsize = std::filesystem::file_size(path, error);
-  if (fsize < 12u || fsize > 128u * 1024u * 1024u || error) return false;
+  if (fsize < 16u || fsize > 128u * 1024u * 1024u || error) return false;
   std::ifstream fileIn(path, std::ios::binary);
-  std::uint32_t version = 0, rawSize = 0, compSize = 0;
+  std::uint32_t version = 0, rawSize = 0, compSize = 0, storedCrc = 0;
   if (!readCacheValue(fileIn, version) || version != kAnalysisCacheVersion
       || !readCacheValue(fileIn, rawSize) || !readCacheValue(fileIn, compSize)
+      || !readCacheValue(fileIn, storedCrc)
       || rawSize == 0u || rawSize > 128u * 1024u * 1024u) return false;
   std::string rawBuf(rawSize, static_cast<char>(0));
   if (compSize == 0u) {
@@ -542,6 +558,7 @@ bool readAnalysisCache(const std::filesystem::path& path, CachedAnalysis& cache)
     CloseDecompressor(dh);
     if (!ok) return false;
   }
+  if (computeCacheCrc32(rawBuf.data(), rawBuf.size()) != storedCrc) return false;
   std::istringstream input(rawBuf, std::ios::binary);
   std::uint32_t players = 0;
   std::array<std::uint64_t, 8> counters{};
@@ -560,7 +577,7 @@ bool readAnalysisCache(const std::filesystem::path& path, CachedAnalysis& cache)
         || !readCacheRows(input, cache.census.playerSpans[slot])) return false;
   }
   const auto validRow = [](const MotionAnomaly& row) {
-    return row.kind >= MotionAnomalyKind::Stall && row.kind <= MotionAnomalyKind::Spinbot
+    return row.kind >= MotionAnomalyKind::Stall && row.kind <= MotionAnomalyKind::AirHeadshot
       && row.startTick >= 0 && row.endTick >= row.startTick && std::isfinite(row.metric);
   };
   if (input.peek() != std::char_traits<char>::eof()
@@ -626,17 +643,25 @@ bool readAnalysisCache(const std::filesystem::path& path, CachedAnalysis& cache)
     }
   }
   std::ofstream fileOut(std::filesystem::path(temporary), std::ios::binary | std::ios::trunc);
+  if (!fileOut) {
+    DeleteFileW(temporary);
+    return false;
+  }
   const auto rawSize = static_cast<std::uint32_t>(rawStr.size());
+  const std::uint32_t rawCrc = computeCacheCrc32(rawStr.data(), rawStr.size());
   writeCacheValue(fileOut, kAnalysisCacheVersion);
   writeCacheValue(fileOut, rawSize);
   writeCacheValue(fileOut, compSize);
+  writeCacheValue(fileOut, rawCrc);
   if (compSize > 0u) {
     fileOut.write(reinterpret_cast<const char*>(compBuf.data()), static_cast<std::streamsize>(compSize));
   } else {
     fileOut.write(rawStr.data(), static_cast<std::streamsize>(rawStr.size()));
   }
+  fileOut.flush();
+  const bool writeOk = static_cast<bool>(fileOut);
   fileOut.close();
-  if (fileOut && MoveFileExW(temporary, path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+  if (writeOk && MoveFileExW(temporary, path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
   DeleteFileW(temporary);
   return false;
 }
@@ -680,6 +705,15 @@ DemoSessionStatus openDemoSession(DemoSession& session, const DemoSessionRequest
   auto& modelUnknownPaths = session.modelUnknownPaths;
   auto& itemSchemaHits = session.itemSchemaHits;
   auto& itemSchemaMisses = session.itemSchemaMisses;
+  if (session.progressiveLoader) {
+    session.progressiveLoader->cancel();
+    session.progressiveLoader.reset();
+  }
+  g_analysisResultRows.clear();
+  demoNetworkSummary = {};
+  demoIndex = {};
+  g_entityInterpIndex = {};
+  session.cachedMatchStats = {};
   const double sessionStartMs = traceNowMs();
   double openDemoMs = 0.0;
   double scanMs = 0.0;
@@ -716,13 +750,13 @@ DemoSessionStatus openDemoSession(DemoSession& session, const DemoSessionRequest
   }
   assets = tf2::native::AssetRoot::findInstalled(candidates);
   traceFmt("resources: requested=%s tf_root=%s valid=%d",
-    commandTfRoot.empty() ? "-" : commandTfRoot.string().c_str(),
-    assets.tfDirectory.empty() ? "-" : assets.tfDirectory.string().c_str(),
+    commandTfRoot.empty() ? "-" : commandTfRoot.u8string().c_str(),
+    assets.tfDirectory.empty() ? "-" : assets.tfDirectory.u8string().c_str(),
     assets.valid() ? 1 : 0);
   nativeUi.setTfRoot(assets.valid() ? assets.tfDirectory : fallbackTfRoot);
   // E11: the class-icon chain reads materials out of this same install.
-  tf2::native::mapOverviewSetTfRoot(assets.valid() ? assets.tfDirectory.string()
-    : fallbackTfRoot.string());
+  tf2::native::mapOverviewSetTfRoot(assets.valid() ? assets.tfDirectory.u8string()
+    : fallbackTfRoot.u8string());
   cacheDirectory = localCacheDirectory(cacheStatus);
   struct ImportInputs {
     std::string hashStatus;
@@ -759,6 +793,10 @@ DemoSessionStatus openDemoSession(DemoSession& session, const DemoSessionRequest
   demoNetworkSummary = {};
   // Capture pointers below borrow storage only until this synchronous scan returns.
   if (demoTickAuditRequested || analysisScanEnabled) demoNetworkSummary.tickAuditCapture = &demoTickAuditCapture;
+  struct TickAuditCaptureGuard {
+    tf2::native::DemoNetworkSummary& summary;
+    ~TickAuditCaptureGuard() { summary.tickAuditCapture = nullptr; }
+  } tickAuditCaptureGuard{demoNetworkSummary};
   if (wearableCaptureEnabled && !fastAnalysisOnly) demoNetworkSummary.wearableSlotCapture = &wearableSlotCapture;
   if (!fastAnalysisOnly) {
     demoNetworkSummary.cameraTrackLimits.enabled = true;
@@ -813,6 +851,8 @@ DemoSessionStatus openDemoSession(DemoSession& session, const DemoSessionRequest
             mark.endTick = a.endTick + entryOrigin;
             mark.entity = a.entity;
             mark.metric = a.metric;
+            mark.severity = a.severity;
+            mark.associatedKills = static_cast<int>(a.associatedKills);
             timelineAnomalies.push_back(mark);
           }
           for (const auto& h : quickCache.motionAnalysis.hints) {
@@ -865,16 +905,18 @@ DemoSessionStatus openDemoSession(DemoSession& session, const DemoSessionRequest
         demoNetworkSummary.entityTransformLimits.enabled = true;
         auto& transformLimits = demoNetworkSummary.entityTransformLimits;
         transformLimits.interactiveClasses = request.entityInterpInteractive;
-        // Four ticks cover roughly 60 ms at TF2's normal tick rate.
-        if (transformLimits.interactiveClasses) transformLimits.minTickStride = 4;
+        // Capture full tick-rate transforms (stride=1) so 66Hz POV demos interpolate smoothly without 16.5Hz stutter.
+        if (transformLimits.interactiveClasses) {
+          transformLimits.minTickStride = 1;
+          transformLimits.maxSamples = 4000000u;
+        }
       }
       demoNetworkSummary.entityHistoryLimits.archiveOnDisk = request.archiveEntityStatesOnDisk;
       demoNetworkSummary.entityHistoryLimits.retainArchivedDeltas = request.retainArchivedEntityDeltas;
       demoNetworkSummary.entityHistoryLimits.maxEvents =
-        demoIndex.packetCount >= 35000u ? 98304u : 49152u;
-      if (demoIndex.packetCount >= 35000u) {
-        demoNetworkSummary.entityHistoryLimits.checkpointStride = 1024u;
-      }
+        demoIndex.packetCount >= 35000u ? 262144u : 131072u;
+      demoNetworkSummary.entityHistoryLimits.maxCheckpoints = 64u;
+      demoNetworkSummary.entityHistoryLimits.checkpointStride = demoIndex.packetCount >= 60000u ? 512u : 256u;
       demoNetworkSummary.captureProjectileModels = request.captureProjectileModels;
       demoNetworkSummary.projectileTrackLimits.enabled = request.captureProjectileModels;
       if (request.captureProjectileModels) {
@@ -1150,6 +1192,8 @@ DemoSessionStatus openDemoSession(DemoSession& session, const DemoSessionRequest
             // to carry them -- the same two numbers the shell's list shows.
             mark.entity = anomaly.entity;
             mark.metric = anomaly.metric;
+            mark.severity = anomaly.severity;
+            mark.associatedKills = static_cast<int>(anomaly.associatedKills);
             timelineAnomalies.push_back(mark);
           }
           for (const tf2::native::UiMotionAnomaly& hint : motionAnalysis.hints) {
@@ -1227,14 +1271,21 @@ DemoSessionStatus openDemoSession(DemoSession& session, const DemoSessionRequest
           integrity.clockJumps = cacheHit ? cachedAnalysis.clockJumps : demoTickAuditReport.clockJumps;
           integrity.clockSamples = cacheHit ? cachedAnalysis.clockSamples : demoTickAuditReport.clockSamples;
           integrity.stalls = motionReport.stalls;
-          integrity.anomalyCount = motionReport.anomalies.size();
+          std::size_t nonHighlightAnomalies = 0;
+          for (const auto& a : motionReport.anomalies) {
+            if (!tf2::native::isHighlightAnomalyKind(a.kind)) ++nonHighlightAnomalies;
+          }
+          integrity.anomalyCount = nonHighlightAnomalies;
           integrity.hintCount = motionReport.hints.size();
           integrity.killCount = matchTimeline.killCount;
           integrity.roundCount = matchTimeline.rounds.size();
           nativeUi.setIntegritySummary(integrity);
+          const tf2::native::DemoRecordingClassification sessionRecording =
+              tf2::native::classifyDemoRecording(demoHeader, demoNetworkSummary);
           const tf2::native::OverviewInput overview =
               tf2::native::mapOverviewBuildInput(demoNetworkSummary.entityStates,
-                  demoNetworkSummary, demoHeader.mapName, 0, 0, 0, 66.6666667);
+                  demoNetworkSummary, demoHeader.mapName, 0, 0, 0, 66.6666667,
+                  &sessionRecording);
           std::vector<tf2::native::UiPlayerName> playerNames;
           playerNames.reserve(overview.players.size());
           for (const tf2::native::OverviewPlayer& player : overview.players) {
@@ -1290,6 +1341,9 @@ DemoSessionStatus openDemoSession(DemoSession& session, const DemoSessionRequest
         }
       }
       }
+      if (fastAnalysisOnly) {
+        demoNetworkSummary = {};
+      }
       postScanMs = traceNowMs() - postScanStartMs;
       SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
       traceFmt("perf: demoStage1 openDemoMs=%.1f scanMs=%.1f postScanMs=%.1f totalMs=%.1f packets=%zu malformed=%zu",
@@ -1335,12 +1389,15 @@ DemoSessionStatus upgradeDemoSessionForPlayback(DemoSession& session, const Demo
   if (request.entityInterp) {
     demoNetworkSummary.entityTransformLimits.enabled = true;
     demoNetworkSummary.entityTransformLimits.interactiveClasses = request.entityInterpInteractive;
-    if (request.entityInterpInteractive) demoNetworkSummary.entityTransformLimits.minTickStride = 4;
+    if (request.entityInterpInteractive) {
+      demoNetworkSummary.entityTransformLimits.minTickStride = 1;
+      demoNetworkSummary.entityTransformLimits.maxSamples = 4000000u;
+    }
   }
   demoNetworkSummary.entityHistoryLimits.archiveOnDisk = request.archiveEntityStatesOnDisk;
   demoNetworkSummary.entityHistoryLimits.retainArchivedDeltas = request.retainArchivedEntityDeltas;
-  demoNetworkSummary.entityHistoryLimits.maxEvents = demoIndex.packetCount >= 35000u ? 98304u : 49152u;
-  if (demoIndex.packetCount >= 35000u) demoNetworkSummary.entityHistoryLimits.checkpointStride = 1024u;
+  demoNetworkSummary.entityHistoryLimits.maxEvents = demoIndex.packetCount >= 35000u ? 262144u : 131072u;
+  demoNetworkSummary.entityHistoryLimits.checkpointStride = demoIndex.packetCount >= 60000u ? 512u : 256u;
   demoNetworkSummary.captureProjectileModels = request.captureProjectileModels;
   demoNetworkSummary.projectileTrackLimits.enabled = request.captureProjectileModels;
   if (request.captureProjectileModels) demoNetworkSummary.projectileTrackLimits.maxSamples = 2000000u;
@@ -1413,19 +1470,23 @@ DemoSessionStatus upgradeDemoSessionForPlayback(DemoSession& session, const Demo
 }
 
 bool hasDemoAnalysisCache(const std::filesystem::path& demoPath) {
-  if (!kDemoDiskCacheEnabled || demoPath.empty()) return false;
-  std::error_code ec;
-  if (!std::filesystem::is_regular_file(demoPath, ec) || ec) return false;
-  const auto cacheDir = demoCacheDirectory();
-  if (cacheDir.empty() || !std::filesystem::is_directory(cacheDir, ec) || ec) return false;
-  std::string status = "failed";
-  const std::string sha = sha256File(demoPath, status);
-  if (sha.empty()) return false;
-  const auto path = cacheDir / (sha + ".analysis");
-  if (!std::filesystem::is_regular_file(path, ec) || ec) return false;
-  std::ifstream in(path, std::ios::binary);
-  std::uint32_t ver = 0;
-  return readCacheValue(in, ver) && ver == kQuickAnalysisCacheVersion;
+  try {
+    if (!kDemoDiskCacheEnabled || demoPath.empty()) return false;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(demoPath, ec) || ec) return false;
+    const auto cacheDir = demoCacheDirectory();
+    if (cacheDir.empty() || !std::filesystem::is_directory(cacheDir, ec) || ec) return false;
+    std::string status = "failed";
+    const std::string sha = sha256File(demoPath, status);
+    if (sha.empty()) return false;
+    const auto path = cacheDir / (sha + ".analysis");
+    if (!std::filesystem::is_regular_file(path, ec) || ec) return false;
+    std::ifstream in(path, std::ios::binary);
+    std::uint32_t ver = 0;
+    return readCacheValue(in, ver) && ver == kQuickAnalysisCacheVersion;
+  } catch (...) {
+    return false;
+  }
 }
 
 }  // namespace tf2::native::main_internal

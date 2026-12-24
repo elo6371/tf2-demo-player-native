@@ -304,6 +304,14 @@
         }
       }
     }
+    if (mapPakfileBytes && !mapPakfileBytes->empty()) {
+      const std::size_t originalSize = mapPakfileBytes->size();
+      if (tf2::native::BspParser::retainRuntimeLumps(*mapPakfileBytes)) {
+        mapPakfileIndex = tf2::native::BspPakfileIndex::build(*mapPakfileBytes);
+        traceFmt("map: runtime BSP originalBytes=%zu retainedBytes=%zu",
+          originalSize, mapPakfileBytes->size());
+      }
+    }
     // The map's cubemap, resolved the way the capability layer measures it: one
     // file per sample named after the sample's integer coordinates, in the tf
     // tree or the VPKs, and -- for every TF2 map -- inside the BSP's own pakfile
@@ -1317,6 +1325,7 @@
           // the exit of the jump that used to drop them. The renderer turns them
           // into featureMask bits 8/16 and reports mode=blended|cutout|refused.
           tiled.translucent = material.translucent;
+          tiled.additive = material.additive;
           tiled.alphaTest = material.alphaTest;
           tiled.alphaTestReference = alphaTestReference;
           tiled.decal = material.decal;
@@ -1433,7 +1442,9 @@
         const auto path = tf2::native::normalizeModelPath(precache.second);
         if (path.rfind("models/props", 0) == 0 || path.rfind("models/models/props", 0) == 0
             || path.rfind("models/effects/cappoint", 0) == 0
-            || path.rfind("models/buildables/", 0) == 0) {
+            || path.rfind("models/buildables/", 0) == 0
+            || path.rfind("models/items/medkit", 0) == 0
+            || path.rfind("models/items/ammopack", 0) == 0) {
           mapNetworkModelPaths.insert(path);
           pathFrequency.emplace(path, 0);
           if (path.rfind("models/buildables/sentry", 0) == 0) {

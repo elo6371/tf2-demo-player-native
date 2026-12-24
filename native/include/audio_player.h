@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 #include <functional>
+#include <memory>
 
 #include <Windows.h>
 #include <mmsystem.h>
@@ -20,6 +21,11 @@ namespace tf2::native {
 // (right); volume is clamped and samples are saturated to their PCM range.
 bool applyPcmPan(std::vector<std::uint8_t>& pcm, std::uint16_t& channels,
   std::uint16_t bitsPerSample, float volume, float pan);
+
+// Pre-converts playable 8/16-bit mono/stereo PCM into immutable interleaved
+// stereo float32 samples at wav.sampleRate so real-time voice triggers avoid
+// per-play heap allocations and sample conversion on the render thread.
+std::shared_ptr<const std::vector<float>> buildStereoFloatSamples(const WavPcmData& wav);
 
 // Process-wide counters for real audio-device opens. Every waveOutOpen attempt
 // increments the first; every successful open increments the second. A run
@@ -212,6 +218,9 @@ struct AudioScheduleStats {
 class AudioEventScheduler final {
 public:
   using Resolver = std::function<bool(const std::string&, WavPcmData&)>;
+  // Zero-copy resolver returning an immutable cached buffer (with optional
+  // pre-converted stereoFloatCache) to avoid deep PCM copies per sound event.
+  using SharedResolver = std::function<bool(const std::string&, std::shared_ptr<const WavPcmData>&)>;
   using PlaybackSink = std::function<bool(const WavPcmData&, float, float)>;
   using EntityOriginResolver = std::function<bool(std::int32_t, float[3])>;
   // A sink result that can say "deliberately not played" as itself. The bool
@@ -235,6 +244,7 @@ public:
   using ContentObserver = std::function<void(const SoundPlaybackEvent&, const WavPcmData&, const char*)>;
 
   void setResolver(Resolver resolver) { resolver_ = std::move(resolver); }
+  void setSharedResolver(SharedResolver resolver) { sharedResolver_ = std::move(resolver); }
   void setPlaybackSink(PlaybackSink sink) { playbackSink_ = std::move(sink); outcomeSink_ = nullptr; }
   void setOutcomeSink(OutcomeSink sink) { outcomeSink_ = std::move(sink); playbackSink_ = nullptr; }
   void setEntityOriginResolver(EntityOriginResolver resolver) { entityOriginResolver_ = std::move(resolver); }
@@ -273,7 +283,7 @@ public:
   bool spatialReference() const { return spatialReference_; }
 
 private:
-  static constexpr std::size_t kVoiceCount = 8;
+  static constexpr std::size_t kVoiceCount = 32;
   struct VoiceSource {
     std::int32_t entityIndex = 0;
     std::uint32_t soundIndex = 0;
@@ -282,18 +292,20 @@ private:
     // Kept per voice so the per-frame recompute in advance() uses the level the
     // event was scheduled with, not the level of whatever event runs next.
     std::uint16_t soundLevel = 0;
+    bool nonSpatial = false;
     float spatialGain = 1.0f;
     float pan = 0.0f;
     float origin[3]{};
   };
   // soundLevel is the event's svc_Sounds level (0 = not stored); it only
   // matters on the shipped path, the reference switch pins its own radius.
-  SpatialMix mixFor(const float origin[3], std::uint16_t soundLevel) const;
+  SpatialMix mixFor(const float origin[3], std::uint16_t soundLevel, bool nonSpatial = false) const;
   std::array<AudioPlayer, kVoiceCount> players_{};
   std::array<VoiceSource, kVoiceCount> voiceSources_{};
   std::size_t nextVoice_ = 0;
   std::chrono::steady_clock::time_point nextVoiceRecovery_{};
   Resolver resolver_;
+  SharedResolver sharedResolver_;
   PlaybackSink playbackSink_;
   OutcomeSink outcomeSink_;
   EntityOriginResolver entityOriginResolver_;

@@ -233,6 +233,7 @@ struct BspDynamicBrushModel {
   float dmodelOrigin[3] = {0.0f, 0.0f, 0.0f}; // dmodel_t::origin (lump 14 +24..+35)
   float entityOrigin[3] = {0.0f, 0.0f, 0.0f}; // lump 0 entity origin keyvalue
   bool hasEntityOrigin = false;
+  bool startDisabled = false;                 // func_brush StartDisabled=1 in lump 0
   float entityAngles[3] = {0.0f, 0.0f, 0.0f}; // lump 0 entity angles keyvalue
   bool hasEntityAngles = false;
 };
@@ -847,5 +848,22 @@ BspBrushKind classifyBrushEntityClass(
 // disjoint, so no class is at once "drawn when it moves" and "never a drawable".
 const std::vector<std::string>& bspBrushDynamicClassNames();
 const std::vector<std::string>& bspBrushNoDrawClassNames();
+
+inline bool bspPointIsSolid(const BspMap& map, float x, float y, float z) {
+  if (map.nodes.empty() || map.planes.empty() || map.leaves.empty()) return false;
+  int nodeIdx = 0;
+  for (int guard = 0; guard < 512 && nodeIdx >= 0; ++guard) {
+    if (static_cast<std::size_t>(nodeIdx) >= map.nodes.size()) return false;
+    const BspNode& node = map.nodes[static_cast<std::size_t>(nodeIdx)];
+    if (node.plane < 0 || static_cast<std::size_t>(node.plane) >= map.planes.size()) return false;
+    const BspPlane& pl = map.planes[static_cast<std::size_t>(node.plane)];
+    const float d = x * pl.normal[0] + y * pl.normal[1] + z * pl.normal[2] - pl.dist;
+    nodeIdx = node.child[d >= 0.0f ? 0 : 1];
+  }
+  if (nodeIdx >= 0) return false;
+  const int leafIdx = -(nodeIdx + 1);
+  if (leafIdx < 0 || static_cast<std::size_t>(leafIdx) >= map.leaves.size()) return false;
+  return map.leaves[static_cast<std::size_t>(leafIdx)].solid;
+}
 
 } // namespace tf2::native

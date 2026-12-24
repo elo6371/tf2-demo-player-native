@@ -7,6 +7,8 @@
 #include <vector>
 #include <wrl/client.h>
 
+#include "vtf_texture.h"
+
 namespace tf2::native {
 
 class Texture2D {
@@ -28,6 +30,12 @@ public:
     const std::vector<std::uint8_t>& rgba, UINT width, UINT height,
     std::string* error = nullptr,
     std::uint64_t maxBytes = 64ull * 1024ull * 1024ull, UINT maxExtent = 0);
+  bool createCompressedMipped(ID3D11Device* device,
+    const std::vector<std::uint8_t>& data,
+    const std::vector<VtfCompressedMip>& mips,
+    UINT width, UINT height, DXGI_FORMAT format,
+    std::string* error = nullptr,
+    std::uint64_t maxBytes = 64ull * 1024ull * 1024ull);
   void reset();
   ID3D11ShaderResourceView* view() const { return view_.Get(); }
   UINT width() const { return width_; }

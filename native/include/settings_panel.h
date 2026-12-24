@@ -128,10 +128,13 @@ SettingsPanelContext* boundSettingsPanelContext();
 class KeyBindTable;
 class NativeUiController;
 bool openShortcutSettings(HWND owner, KeyBindTable& display, KeyBindTable& camera,
-                          Renderer* renderer, NativeUiController* ui);
+                          Renderer* renderer, NativeUiController* ui,
+                          bool* stackDamageNumbers = nullptr);
 bool fullscreenMinimapEnabled();
 unsigned hitFeedbackVolume();
 void setSettingsLiveFrameMs(double ms);
+void setSettingsPanelPovLodLocked(bool locked);
+bool isSettingsPanelPovLodLocked();
 bool openWorkspaceDisplayPanel(HWND owner, Renderer* renderer, int& deathViewMode, bool& stackDamageNumbers);
 
 // True on non-repeat Ctrl+, (VK_OEM_COMMA with Ctrl and without Alt/Shift).

@@ -147,10 +147,4 @@
       viewModelRequest.fov, viewModelLeftHand ? "left" : "right",
       viewModelRequest.reason.empty() ? "-" : viewModelRequest.reason.c_str());
   }
-  if (persistent.render.preset == tf2::native::QualityPreset::LowMemory && mapPakfileBytes) {
-    const std::size_t originalSize = mapPakfileBytes->size();
-    if (tf2::native::BspParser::retainRuntimeLumps(*mapPakfileBytes)) {
-      traceFmt("map: runtime BSP originalBytes=%zu retainedBytes=%zu",
-        originalSize, mapPakfileBytes->size());
-    }
-  }
+  // Runtime BSP lump trimming now runs in main_map_load_stage.h for all presets with mapPakfileIndex rebuilt.

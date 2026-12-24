@@ -2,7 +2,17 @@
     ++mainLoopIterations;
     if (demoSession.progressiveLoader
         && demoSession.progressiveLoader->pollReady(demoNetworkSummary, g_entityInterpIndex)) {
+      g_entityHistoryGapCount = demoNetworkSummary.entityHistoryGapEvents
+        + (demoNetworkSummary.entityHistoryHasGap && demoNetworkSummary.entityHistoryGapEvents == 0 ? 1u : 0u);
       damageEvents = hudCollectDamageEvents(demoNetworkSummary);
+      cachedSceneTextValid = false;
+      effectTimeline.clear();
+      for (const auto& source : demoNetworkSummary.tempEntityEvents) {
+        tf2::native::addFireBulletsEvent(source, effectTimeline);
+        tf2::native::addExplosionEvent(source, effectTimeline);
+        tf2::native::addParticleEvent(source, effectTimeline);
+      }
+      effectTimeline.sortByTick();
       traceFmt("perf: progressivePhase2Ready packets=%zu phase2Ms=%.1f",
         demoNetworkSummary.packetsScanned, demoSession.progressiveLoader->phase2ElapsedMs);
       demoSession.progressiveLoader.reset();
@@ -15,6 +25,21 @@
       DispatchMessageW(&message);
     }
     if (!running) break;
+    if (interactivePacing && !g_timelineReview.active() && window && IsIconic(window)) {
+      if (!minimizedAudioStopped && !g_playback.paused) {
+        tf2::native::AudioPlayer::stopAllRealTimeVoices();
+        soundScheduler.stop();
+        minimizedAudioStopped = true;
+      }
+      QueryPerformanceCounter(&lastLoopSample);
+      lastFrame = lastLoopSample;
+      MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, QS_ALLINPUT);
+      continue;
+    }
+    if (minimizedAudioStopped) {
+      minimizedAudioStopped = false;
+      if (!g_playback.paused) soundScheduler.reset(g_playback.tick);
+    }
 
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
@@ -306,29 +331,46 @@
         const auto mode = pane1 ? g_pane1CameraMode.mode() : g_cameraMode.mode();
         if (sought) tf2::native::AudioPlayer::stopAllRealTimeVoices();
         if (!sought && !g_playback.paused && lastAudioTick >= 0 && g_playback.tick > lastAudioTick
-            && mode == tf2::native::CameraMode::FirstPerson && !povFeedbackEvents.empty()
+            && (mode == tf2::native::CameraMode::FirstPerson || mode == tf2::native::CameraMode::ThirdPerson)
+            && !povFeedbackEvents.empty()
             && firstPacketTick >= 0 && soundScheduler.masterVolume() > 0.0f) {
           const auto target = pane1 ? g_pane1Director.targetIndex()
             : g_cameraDemoViewUsable && g_scenePovEye.offsetApplied
               ? static_cast<std::int32_t>(g_scenePovEye.entityIndex) : g_spectateDirector.targetIndex();
           const auto observer = std::find_if(g_workspacePlayerRows.begin(), g_workspacePlayerRows.end(),
             [target](const auto& row) { return row.entity == target && row.userId > 0; });
-          if (observer != g_workspacePlayerRows.end()) {
+          if (observer != g_workspacePlayerRows.end()
+              && (observer->team == 2 || observer->team == 3)) {
             const auto begin = std::upper_bound(povFeedbackEvents.begin(), povFeedbackEvents.end(),
               firstPacketTick + lastAudioTick, [](int tick, const auto& event) { return tick < event.tick; });
+            std::unordered_map<std::int32_t, int> teamByUid;
+            teamByUid.reserve(g_workspacePlayerRows.size());
+            for (const auto& row : g_workspacePlayerRows) {
+              if (row.userId > 0) teamByUid[row.userId] = row.team;
+            }
             bool cues[2]{};
+            int maxHitDamage = 0;
+            bool anyCritHit = false;
             for (auto it = begin; it != povFeedbackEvents.end() && it->tick <= firstPacketTick + g_playback.tick; ++it) {
               if (it->attacker != observer->userId) continue;
-              const auto victim = std::find_if(g_workspacePlayerRows.begin(), g_workspacePlayerRows.end(),
-                [&](const auto& row) { return row.userId == it->victim; });
-              if (victim == g_workspacePlayerRows.end() || (observer->team != 2 && observer->team != 3)
-                  || victim->team + observer->team != 5
-                  || victim->team == observer->team) continue;
+              const auto vIt = teamByUid.find(it->victim);
+              if (vIt == teamByUid.end() || vIt->second + observer->team != 5
+                  || vIt->second == observer->team) continue;
               cues[it->kill ? 1 : 0] = true;
+              if (!it->kill) {
+                if (it->damage > maxHitDamage) maxHitDamage = it->damage;
+                if (it->crit) anyCritHit = true;
+              }
             }
-            const float volume = soundScheduler.masterVolume() * tf2::native::hitFeedbackVolume() / 100.0f;
+            const float baseVolume = soundScheduler.masterVolume() * tf2::native::hitFeedbackVolume() / 100.0f;
             for (int cue = 0; cue < 2; ++cue) {
-              if (!cues[cue] || volume <= 0.0f || !hitFeedbackSounds[cue].valid) continue;
+              if (!cues[cue] || baseVolume <= 0.0f || !hitFeedbackSounds[cue].valid) continue;
+              float cueScale = 1.0f;
+              if (cue == 0) {
+                const float dmgNorm = std::clamp(static_cast<float>(maxHitDamage) / 120.0f, 0.0f, 1.0f);
+                cueScale = (0.82f + 0.25f * dmgNorm) * (anyCritHit ? 1.12f : 1.0f);
+              }
+              const float volume = std::clamp(baseVolume * cueScale, 0.0f, 1.0f);
               const bool played = hitFeedbackPlayers[cue].play(hitFeedbackSounds[cue], volume);
               traceFmt("audio: pov-feedback tick=%d target=%d cue=%s played=%d",
                 g_playback.tick, target, cue == 1 ? "kill" : "hit", played ? 1 : 0);
@@ -432,6 +474,18 @@
           static_cast<int>(g_playback.tick), g_playback.paused ? 1 : 0);
       }
     }
+    if (g_renderer && g_freeCamPath.playing() && g_cameraMode.mode() == tf2::native::CameraMode::FreeLook) {
+      float cpEye[3]{}, cpPitch = 0.0f, cpYaw = 0.0f;
+      if (g_freeCamPath.evaluate(g_playbackControl.fractionalTick(), cpEye, cpPitch, cpYaw)) {
+        g_workspaceFreeCamera.eye[0] = cpEye[0];
+        g_workspaceFreeCamera.eye[1] = cpEye[1];
+        g_workspaceFreeCamera.eye[2] = cpEye[2];
+        g_workspaceFreeCamera.pitch = cpPitch;
+        g_workspaceFreeCamera.yaw = cpYaw;
+        g_workspaceFreeCamera.valid = true;
+        g_renderer->setObserverDemoViewWorld(cpEye[0], cpEye[1], cpEye[2], cpPitch, cpYaw);
+      }
+    }
     // U4 step 3: pane 1's mode latch, applied on the frame the mode is requested
     // for the same reason as pane 0's above -- a mode set while paused must still
     // reach the renderer. Leaving first person releases the pane's demo eye here
@@ -494,8 +548,7 @@
     const bool trajectoryChanged = lastSceneProjectileTrajectory != persistent.render.projectileTrajectory
       || lastSceneBulletTracer != persistent.render.bulletTracer;
     const bool observerChanged = g_workspaceCameraEnabled
-      && (((!g_cameraDemoViewUsable || g_workspaceFollowOverride)
-        && g_spectateDirector.targetIndex() != lastSceneDirectorTarget)
+      && (g_spectateDirector.targetIndex() != lastSceneDirectorTarget
         || lastSceneFollowOverride != g_workspaceFollowOverride);
     const bool interpolatePlaybackFrame = !g_playback.paused
       && ((cameraInterp && g_cameraDemoViewUsable && g_scenePovEye.offsetApplied)
@@ -707,37 +760,91 @@
       // absent falls back to the parse-time hint -- absent is not a mismatch.
       if (worldDynamicBrushRequested && sceneTickKnown && sceneTickResolved) {
         const double sm5DynBrushStart = pacingNowMs();
-        if (cachedBrushEntityTick != resolvedSceneTick || cachedBrushEntityStatesSize != currentEntityStates.size()) {
-          cachedBrushEntityByModel.clear();
-          cachedBrushEntityByModel.reserve(displayMap.dynamicBrushModels.size() * 2u + 1u);
-          for (std::size_t slot = 0; slot < currentEntityStates.size(); ++slot) {
-          const auto& slotState = currentEntityStates[slot];
-          if (slotState.classId < 0) continue;
-          std::int32_t modelIndex = 0;
-          const tf2::native::RenderTrackSample* rt = (interactivePacing && resolvedSceneTick == sceneTick
-              && entitySnapshotStatus == tf2::native::EntitySnapshotQueryStatus::Available && slot < 2048)
-            ? tf2::native::queryRenderTrack(demoNetworkSummary, static_cast<std::uint16_t>(slot), sceneTick, slotState.classId)
-            : nullptr;
-          if (rt && rt->modelIndex >= 0) {
-            modelIndex = static_cast<std::int32_t>(rt->modelIndex);
-          } else if (!readDynamicBrushModelIndex(slotState, modelIndex)) continue;
-          if (modelIndex < 1 || modelIndex > 0xffff) continue;
-          const auto precache = demoNetworkSummary.modelPrecache.find(
-              static_cast<std::uint16_t>(modelIndex));
-          if (precache == demoNetworkSummary.modelPrecache.end()
-              || precache->second.empty()) continue;
-          std::int32_t token = 0;
-          if (!parseDynamicBrushModelToken(precache->second, token)) continue;
-            if (cachedBrushEntityByModel.find(token) == cachedBrushEntityByModel.end()) {
-              cachedBrushEntityByModel.emplace(token, static_cast<std::int32_t>(slot));
+        static std::unordered_map<std::uint16_t, std::int32_t> s_brushTokenByModelIdx;
+        static std::uint64_t s_brushTokenGen = 0;
+        static std::size_t s_brushTokenPrecacheSize = static_cast<std::size_t>(-1);
+        if (s_brushTokenGen != g_demoSessionGeneration
+            || s_brushTokenPrecacheSize != demoNetworkSummary.modelPrecache.size()) {
+          s_brushTokenGen = g_demoSessionGeneration;
+          s_brushTokenPrecacheSize = demoNetworkSummary.modelPrecache.size();
+          s_brushTokenByModelIdx.clear();
+          for (const auto& [mid, mpath] : demoNetworkSummary.modelPrecache) {
+            std::int32_t tok = -1;
+            if (!mpath.empty() && parseDynamicBrushModelToken(mpath, tok)) {
+              s_brushTokenByModelIdx.emplace(mid, tok);
+            }
+          }
+        }
+        static std::uint64_t s_lastDynBrushUploadGen = 0;
+        static std::int32_t s_lastDynBrushUploadTick = -2;
+        static std::size_t s_lastDynBrushUploadCount = 0;
+        static bool s_lastDynBrushUploadValid = false;
+        static std::uint64_t s_brushScanGen = 0;
+        const bool needFullBrushScan = s_brushScanGen != g_demoSessionGeneration
+          || cachedBrushEntityTick < 0
+          || cachedBrushEntityStatesSize != currentEntityStates.size()
+          || !replayChanges.incremental;
+        const bool needBrushEntityScan = needFullBrushScan || cachedBrushEntityTick != resolvedSceneTick;
+        if (needBrushEntityScan) {
+          if (needFullBrushScan) {
+            cachedBrushEntityByModel.clear();
+            cachedBrushEntityByModel.reserve(displayMap.dynamicBrushModels.size() * 2u + 1u);
+            s_brushScanGen = g_demoSessionGeneration;
+          }
+          if (!s_brushTokenByModelIdx.empty()) {
+            const std::size_t maxSlot = currentEntityStates.size();
+            for (std::size_t slot = 0; slot < maxSlot; ++slot) {
+              if (!needFullBrushScan && (slot >= replayChanges.slots.size() || replayChanges.slots[slot] == 0u)) continue;
+              const auto& slotState = currentEntityStates[slot];
+              if (slotState.classId < 0) continue;
+              std::int32_t modelIndex = 0;
+              const tf2::native::RenderTrackSample* rt = (interactivePacing && resolvedSceneTick == sceneTick
+                  && entitySnapshotStatus == tf2::native::EntitySnapshotQueryStatus::Available && slot < 2048)
+                ? tf2::native::queryRenderTrack(demoNetworkSummary, static_cast<std::uint16_t>(slot), sceneTick, slotState.classId)
+                : nullptr;
+              if (rt && rt->modelIndex >= 0) {
+                modelIndex = static_cast<std::int32_t>(rt->modelIndex);
+              } else if (!readDynamicBrushModelIndex(slotState, modelIndex)) continue;
+              if (modelIndex < 1 || modelIndex > 0xffff) continue;
+              const auto tokIt = s_brushTokenByModelIdx.find(static_cast<std::uint16_t>(modelIndex));
+              if (tokIt == s_brushTokenByModelIdx.end()) continue;
+              if (cachedBrushEntityByModel.find(tokIt->second) == cachedBrushEntityByModel.end()) {
+                cachedBrushEntityByModel.emplace(tokIt->second, static_cast<std::int32_t>(slot));
+              }
             }
           }
           cachedBrushEntityTick = resolvedSceneTick;
           cachedBrushEntityStatesSize = currentEntityStates.size();
         }
+        bool dynBrushInterpTouched = false;
+        if (!needBrushEntityScan && s_lastDynBrushUploadValid
+            && s_lastDynBrushUploadGen == g_demoSessionGeneration
+            && s_lastDynBrushUploadTick == resolvedSceneTick
+            && s_lastDynBrushUploadCount == displayMap.dynamicBrushModels.size()) {
+          for (const auto& kv : cachedBrushEntityByModel) {
+            if (kv.second < 0) continue;
+            const auto bSlot = static_cast<std::size_t>(kv.second);
+            if ((bSlot < interpolatedPoseSlots.size() && interpolatedPoseSlots[bSlot] != 0u)
+                || (bSlot < packedInterpolatedSlots.size() && packedInterpolatedSlots[bSlot] != 0u)) {
+              dynBrushInterpTouched = true;
+              break;
+            }
+          }
+        } else {
+          dynBrushInterpTouched = true;
+        }
+        const bool reuseDynBrushUpload = !needBrushEntityScan && !dynBrushInterpTouched
+          && s_lastDynBrushUploadValid
+          && s_lastDynBrushUploadGen == g_demoSessionGeneration
+          && s_lastDynBrushUploadTick == resolvedSceneTick
+          && s_lastDynBrushUploadCount == displayMap.dynamicBrushModels.size();
+        if (!reuseDynBrushUpload) {
         const auto& brushEntityByModel = cachedBrushEntityByModel;
-        std::vector<tf2::native::DynamicBrushDraw> dynamicBrushDraws;
-        dynamicBrushDraws.reserve(displayMap.dynamicBrushModels.size());
+        static thread_local std::vector<tf2::native::DynamicBrushDraw> dynamicBrushDraws;
+        dynamicBrushDraws.clear();
+        if (dynamicBrushDraws.capacity() < displayMap.dynamicBrushModels.size()) {
+          dynamicBrushDraws.reserve(displayMap.dynamicBrushModels.size());
+        }
         for (const auto& dynamic : displayMap.dynamicBrushModels) {
           const char* refused = nullptr;
           std::string poseRefusal;
@@ -761,7 +868,22 @@
           }
           const std::string* serverName = nullptr;
           if (!haveEntity) {
-            refused = "no-model-binding";
+            if (dynamic.className == "func_brush" && !dynamic.startDisabled) {
+              const bool hasDmodelOrig = std::fabs(dynamic.dmodelOrigin[0]) > 1e-4f
+                || std::fabs(dynamic.dmodelOrigin[1]) > 1e-4f
+                || std::fabs(dynamic.dmodelOrigin[2]) > 1e-4f;
+              if (dynamic.hasEntityOrigin || hasDmodelOrig) {
+                const float* orig = dynamic.hasEntityOrigin ? dynamic.entityOrigin : dynamic.dmodelOrigin;
+                if (dynamic.hasEntityAngles) {
+                  dynamicBrushRotationRows(dynamic.entityAngles, rows);
+                }
+                rows[3] = orig[0];
+                rows[7] = orig[1];
+                rows[11] = orig[2];
+              }
+            } else {
+              refused = "no-model-binding";
+            }
           } else if (g_recordingClassification.kind != tf2::native::DemoRecordingKind::Pov
                      && !tf2::native::entityDormantShouldDraw(sceneDormantByIndex, entityIndex)) {
             refused = "dormant";
@@ -847,14 +969,21 @@
         }
         const bool dynamicUploaded = renderer.setWorldDynamicBrushes(
             displayMap.dynamicBrushTriangles, displayMap.dynamicBrushModels, dynamicBrushDraws);
+        s_lastDynBrushUploadGen = g_demoSessionGeneration;
+        s_lastDynBrushUploadTick = resolvedSceneTick;
+        s_lastDynBrushUploadCount = displayMap.dynamicBrushModels.size();
+        s_lastDynBrushUploadValid = dynamicUploaded;
+        }
         sm5DynBrushMs = pacingNowMs() - sm5DynBrushStart;
-        const float* dynSample = renderer.worldDynamicBrushSampleVertex();
-        traceFmt("gpu: world brush dynamic draw upload=%d poses=%zu vertices=%u draws=%u"
-                 " sample=(%.3f,%.3f,%.3f)",
-          dynamicUploaded ? 1 : 0, dynamicBrushDraws.size(),
-          renderer.worldDynamicBrushVertexCount(), renderer.worldDynamicBrushDrawCalls(),
-          dynSample ? dynSample[0] : 0.0f, dynSample ? dynSample[1] : 0.0f,
-          dynSample ? dynSample[2] : 0.0f);
+        if (!reuseDynBrushUpload && tf2::native::main_internal::traceActive()) {
+          const float* dynSample = renderer.worldDynamicBrushSampleVertex();
+          traceFmt("gpu: world brush dynamic draw upload=%d poses=%zu vertices=%u draws=%u"
+                   " sample=(%.3f,%.3f,%.3f)",
+            s_lastDynBrushUploadValid ? 1 : 0, displayMap.dynamicBrushModels.size(),
+            renderer.worldDynamicBrushVertexCount(), renderer.worldDynamicBrushDrawCalls(),
+            dynSample ? dynSample[0] : 0.0f, dynSample ? dynSample[1] : 0.0f,
+            dynSample ? dynSample[2] : 0.0f);
+        }
       }
       // ---- P4: the gameplay-effects reading for this scene tick ---------------
       // Read once, from the snapshot just resolved; the tint below, the draw list
@@ -1386,9 +1515,50 @@
                 ? g_spectateDirector.targetIndex()
                 : demoNetworkSummary.lastViewEntity)));
       workspaceHudEntity = snapshotDrawable ? hudTargetEntity : -1;
-      hudState = snapshotDrawable
-        ? tf2::native::readPlaybackHud(currentEntityStates, hudTargetEntity)
-        : tf2::native::PlaybackHudState{};
+      {
+        static std::uint64_t s_hudCacheGen = 0;
+        static std::int32_t s_hudCacheSceneTick = -2;
+        static std::int32_t s_hudCacheResolvedTick = -2;
+        static std::int32_t s_hudCacheTarget = -2;
+        static bool s_hudCacheDrawable = false;
+        static bool s_hudCacheValid = false;
+        static tf2::native::PlaybackHudState s_hudCacheState{};
+        const bool hudCacheHit = s_hudCacheValid && sceneTickKnown
+          && s_hudCacheGen == g_demoSessionGeneration
+          && s_hudCacheSceneTick == sceneTick
+          && s_hudCacheResolvedTick == resolvedSceneTick
+          && s_hudCacheTarget == hudTargetEntity
+          && s_hudCacheDrawable == snapshotDrawable;
+        if (hudCacheHit) {
+          hudState = s_hudCacheState;
+        } else {
+          hudState = snapshotDrawable
+            ? tf2::native::readPlaybackHud(currentEntityStates, hudTargetEntity)
+            : tf2::native::PlaybackHudState{};
+          s_hudCacheGen = g_demoSessionGeneration;
+          s_hudCacheSceneTick = sceneTickKnown ? sceneTick : -2;
+          s_hudCacheResolvedTick = resolvedSceneTick;
+          s_hudCacheTarget = hudTargetEntity;
+          s_hudCacheDrawable = snapshotDrawable;
+          s_hudCacheState = hudState;
+          s_hudCacheValid = sceneTickKnown;
+        }
+      }
+      // In POV demos, DT_LocalWeaponData (m_iClip1) and DT_LocalPlayerExclusive
+      // (m_iAmmo) are only networked for the recorder, never for other players.
+      // Hide clip & reserve ammo numbers for all non-recorder POV players.
+      const bool povNonRecorderTarget =
+        g_recordingClassification.kind == tf2::native::DemoRecordingKind::Pov
+        && hudTargetEntity > 0
+        && (g_recordingClassification.recorderEntityIndex > 0
+            ? (hudTargetEntity != g_recordingClassification.recorderEntityIndex)
+            : !hudState.clipKnown);
+      if (povNonRecorderTarget) {
+        hudState.clipKnown = false;
+        hudState.reserveAmmoKnown = false;
+        hudState.clip = -1;
+        hudState.reserveAmmo = -1;
+      }
       // Evidence for the gate: names the entity the reading came from and what was
       // read from it, so "the readout follows the name line" is assertable from a trace.
       traceFmt("hud: target entity=%d spectateTarget=%d focusValid=%d health=%d healthKnown=%d clip=%d clipKnown=%d reserve=%d reserveKnown=%d",
@@ -1398,17 +1568,26 @@
         static_cast<int>(hudState.clip), hudState.clipKnown ? 1 : 0,
         static_cast<int>(hudState.reserveAmmo), hudState.reserveAmmoKnown ? 1 : 0);
       hudEffectsDue = sceneTickKnown ? effectTimeline.countThrough(sceneTick) : 0;
-      std::vector<tf2::native::FxRibbon> sentryLasers;
+      static thread_local std::vector<tf2::native::FxRibbon> sentryLasers;
+      sentryLasers.clear();
       if (sceneTickResolved) {
         const bool ovOn = g_overlayToggle.enabled();
-        if (!cachedSceneTextValid || cachedSceneTextTick != sceneTick || cachedSceneTextOverlay != ovOn || cachedSceneTextStack != g_stackDamageNumbers) {
+        const bool dmgOn = renderer.settings().showDamageNumbers;
+        static double s_cachedSceneTextEntryTick = -1.0;
+        const bool subTickChanged = std::abs(sceneEntryTick - s_cachedSceneTextEntryTick) >= 0.25;
+        if (!cachedSceneTextValid || cachedSceneTextTick != sceneTick || subTickChanged
+            || cachedSceneTextOverlay != ovOn
+            || cachedSceneTextStack != g_stackDamageNumbers || cachedSceneTextDamage != dmgOn) {
           hudUpdateSceneText(renderer, demoNetworkSummary, currentEntityStates, damageEvents,
             sceneTick, sceneEntryTick, firstPacketTick, g_playback.tickRate,
-            ovOn, g_stackDamageNumbers, readIntSlot, playerVisibilityAtTick);
+            ovOn, g_stackDamageNumbers, readIntSlot, playerVisibilityAtTick,
+            &g_recordingClassification);
           cachedSceneTextValid = true;
           cachedSceneTextTick = sceneTick;
+          s_cachedSceneTextEntryTick = sceneEntryTick;
           cachedSceneTextOverlay = ovOn;
           cachedSceneTextStack = g_stackDamageNumbers;
+          cachedSceneTextDamage = dmgOn;
         }
       } else {
         cachedSceneTextValid = false;

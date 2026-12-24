@@ -311,21 +311,24 @@ double PlaybackFrameSmoother::advance(double wallSeconds, bool frameDue) {
   const double interval = pending_;
   pending_ = 0.0;
   const double count = static_cast<double>(intervals_.size());
-  if (interval > 0.25) {
-    const double previousCadence = sum_ / count;
+  // Reject seek-decode hitches (> 80ms) so they never fill the 8-slot window
+  // and cause multi-tick rubber-banding after a large POV jump.
+  if (interval > 0.08) {
+    const double previousCadence = sum_ > 0.0 ? std::min(sum_ / count, 0.05) : (1.0 / 60.0);
     reset();
     return previousCadence;
   }
   if (interval == 0.0) return 0.0;
   if (sum_ == 0.0) {
-    intervals_.fill(interval);
-    sum_ = interval * count;
+    const double seed = std::min(interval, 0.05);
+    intervals_.fill(seed);
+    sum_ = seed * count;
   } else {
     sum_ += interval - intervals_[next_];
     intervals_[next_] = interval;
     next_ = (next_ + 1) % intervals_.size();
   }
-  return sum_ / count;
+  return std::min(sum_ / count, 0.05);
 }
 
 void PlaybackFrameSmoother::reset() { *this = {}; }

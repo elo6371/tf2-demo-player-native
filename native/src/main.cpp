@@ -33,6 +33,7 @@
 #include "material_slot_resolution.h"
 #include "viewmodel.h"
 #include "viewmodel_switch.h"
+#include "pov_weapon_sim.h"
 #include "entity_model.h"
 #include "entity_dormant.h"
 #include "entity_interp_view.h"
@@ -214,8 +215,11 @@ using namespace tf2::native::main_internal;
 #include "main_window_proc.h"
 
 int WINAPI wWinMain(HINSTANCE processInstance, HINSTANCE, PWSTR, int showCommand) {
+  tf2::native::main_internal::installCrashHandler();
+  try {
   #include "main_startup_init.h"
   #include "main_cli_parse.h"
+  for (;;) {
   #include "main_session_setup.h"
   #include "main_attach_supply.h"
   const double stage2BspVpkStartMs = tf2::native::main_internal::traceNowMs();
@@ -264,7 +268,8 @@ int WINAPI wWinMain(HINSTANCE processInstance, HINSTANCE, PWSTR, int showCommand
   LARGE_INTEGER lastLoopSample = lastFrame;
   tf2::native::PlaybackFrameSmoother playbackFrameClock;
   double lastPlaybackClockSpeed = g_playback.speed;
-  while (running) {
+  bool minimizedAudioStopped = false;
+  while (running && !g_returnToLauncherRequested) {
     #include "main_frame_playback.h"
       #include "main_frame_entities.h"
       // ---- First-person ViewModel animation input (companion proof) --------
@@ -286,6 +291,46 @@ int WINAPI wWinMain(HINSTANCE processInstance, HINSTANCE, PWSTR, int showCommand
     #include "main_frame_present.h"
   }
   if (asyncAttach.worker.valid()) asyncAttach.worker.wait();
+  if (g_returnToLauncherRequested && IsWindow(window)) {
+    g_returnToLauncherRequested = false;
+    ++g_demoSessionGeneration;
+    g_analysisResultRows.clear();
+    tf2::native::AudioPlayer::stopAllRealTimeVoices();
+    soundScheduler.stop();
+    soundTimeline.clear();
+    if (g_paneSplit) closePopoutWindow(false);
+    const int savedRecent = g_d2dRuntime.selectedRecent();
+    g_d2dRuntime.disable();
+    renderer.shutdown();
+    g_d2dRuntime.enable(d2dCallbacks, window);
+    g_d2dRuntime.setSelectedRecent(savedRecent);
+    g_d2dDemoSession = nullptr;
+    g_playback = {};
+    g_playbackControl = {};
+    g_spectateDirector = {};
+    g_followTarget = {};
+    g_followState = {};
+    g_recordingClassification = {};
+    g_entityHistoryGapCount = 0;
+    tf2::native::main_internal::hudClearRecordingClassification();
+    tf2::native::resetEntityHistoryArchiveWriteFailed();
+    g_scenePovEye = {};
+    g_povDesiredTargetEntity = -1;
+    g_povTargetLeftPvs = false;
+    g_povHoldCamera = {};
+    tf2::native::setSettingsPanelPovLodLocked(false);
+    g_launcherImport = {};
+    g_timelineReview.stop();
+    g_freeCamPath.clear();
+    g_activeDemoFilePath.clear();
+    commandDemo.clear();
+    if (!tf2::native::main_internal::g_cliExplicitViewModel) {
+      commandViewModel.clear();
+    }
+    g_firstPersonSuppressed = false;
+    g_firstPersonHeldState = {};
+    continue;
+  }
   LARGE_INTEGER metricsEnd{};
   if (QueryPerformanceCounter(&metricsEnd)) writeMetrics(metricsEnd, true);
   // The quiet-capture contract, read at the last point where everything it
@@ -343,4 +388,12 @@ int WINAPI wWinMain(HINSTANCE processInstance, HINSTANCE, PWSTR, int showCommand
   // keeps the historical WM_QUIT code.
   if (g_cameraScriptExitCode >= 0) return g_cameraScriptExitCode;
   return static_cast<int>(message.wParam);
+  }
+  } catch (const std::exception& ex) {
+    tf2::native::main_internal::traceFmt("FATAL std::exception: %s", ex.what());
+    std::terminate();
+  } catch (...) {
+    tf2::native::main_internal::traceCheckpoint("FATAL unknown C++ exception");
+    std::terminate();
+  }
 }

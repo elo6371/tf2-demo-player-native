@@ -342,6 +342,27 @@ void runSuite() {
     check(!mapPlaybackTickToServerTick(serverTicks, known,
           std::numeric_limits<double>::quiet_NaN()).known,
           "server-tick-nan-refused", "t=nan");
+
+    // Dual-clock helpers: handle unknown -1 holes and non-monotonic rollbacks safely.
+    const std::vector<std::int32_t> messyTicks = {-1, 100, 105, 102, 110, -1};
+    const std::vector<std::uint8_t> messyKnown = {0, 1, 1, 1, 1, 0};
+    ServerTickToRowIndex inverse;
+    inverse.build(messyTicks, messyKnown);
+    check(inverse.lookupRow(90) == 1, "inverse-clamps-low-skipping-hole",
+          "row=" + std::to_string(inverse.lookupRow(90)));
+    check(inverse.lookupRow(102) == 3, "inverse-finds-non-monotonic-tick",
+          "row=" + std::to_string(inverse.lookupRow(102)));
+    check(inverse.lookupRow(104) == 2, "inverse-gap-picks-next-known",
+          "row=" + std::to_string(inverse.lookupRow(104)));
+    check(inverse.lookupRow(200) == 4, "inverse-clamps-high-skipping-hole",
+          "row=" + std::to_string(inverse.lookupRow(200)));
+    std::int32_t mapped = -1;
+    check(lookupPacketServerTick(messyTicks, messyKnown, 50, 52, mapped) && mapped == 105,
+          "entry-to-server-valid", "srv=" + std::to_string(mapped));
+    check(!lookupPacketServerTick(messyTicks, messyKnown, 50, 50, mapped),
+          "entry-to-server-unknown-refused", "entry=50");
+    check(!lookupPacketServerTick(messyTicks, messyKnown, 50, 49, mapped),
+          "entry-to-server-before-first-refused", "entry=49");
   }
 
   const PlaybackReadings readings = PlaybackControl().readings();

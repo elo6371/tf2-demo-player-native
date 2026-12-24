@@ -18,8 +18,21 @@
 # `--version` has to answer before any file exists to read. VERSION.txt beside
 # the executable can still override it at run time (see install_lifecycle.cpp),
 # so a packaged build does not need a rebuild to be re-numbered.
-set(TF2_PACKAGE_VERSION "0.1.0" CACHE STRING "Package version reported by --version")
-set(TF2_PACKAGE_VERSION_CODE "100" CACHE STRING "Monotonic package version code")
+set(_tf2_default_version "0.1.4")
+set(_tf2_default_version_code "108")
+set(_tf2_version_file "${CMAKE_CURRENT_SOURCE_DIR}/../VERSION.txt")
+if(EXISTS "${_tf2_version_file}")
+  file(STRINGS "${_tf2_version_file}" _tf2_version_lines)
+  foreach(_line IN LISTS _tf2_version_lines)
+    if(_line MATCHES "^version=(.+)$")
+      set(_tf2_default_version "${CMAKE_MATCH_1}")
+    elseif(_line MATCHES "^versionCode=([0-9]+)$")
+      set(_tf2_default_version_code "${CMAKE_MATCH_1}")
+    endif()
+  endforeach()
+endif()
+set(TF2_PACKAGE_VERSION "${_tf2_default_version}" CACHE STRING "Package version reported by --version" FORCE)
+set(TF2_PACKAGE_VERSION_CODE "${_tf2_default_version_code}" CACHE STRING "Monotonic package version code" FORCE)
 
 # T90 (2026-11-07): THE BUILD IDENTITY IS MEASURED AT BUILD TIME, NOT HERE.
 #

@@ -73,6 +73,21 @@ private:
   std::size_t decodedEventIndex_ = 0;
   std::size_t deltaOffset_ = 0;
   std::int32_t deltaTick_ = -1;
+  std::int32_t liveBaseCheckpointTick_ = -1;
+  std::size_t livePacketIndex_ = 0;
+  std::int32_t liveTick_ = -1;
+  bool liveValid_ = false;
+  struct SlotPropPtrCache {
+    std::int32_t classId = -1;
+    std::vector<EntityPropertyValue*> ptrs;
+  };
+  std::array<SlotPropPtrCache, 2048> slotPropPtrs_{};
+  void clearSlotPropPtrs() {
+    for (auto& slot : slotPropPtrs_) {
+      slot.classId = -1;
+      slot.ptrs.clear();
+    }
+  }
 };
 
 }  // namespace tf2::native

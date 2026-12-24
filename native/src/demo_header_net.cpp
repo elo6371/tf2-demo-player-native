@@ -454,7 +454,8 @@ void ensureSendTableWatchMasks(const SendTableSchema& table) {
       }
     }
     if (name == "m_hOwnerEntity" || name == "m_hOwner" || name == "m_iItemDefinitionIndex"
-        || name == "m_hLauncher" || name == "m_hOriginalLauncher" || name == "m_hThrower") {
+        || name == "m_hLauncher" || name == "m_hOriginalLauncher" || name == "m_hThrower"
+        || name == "m_hActiveWeapon") {
       mask |= kPropWatchAnalysisAux;
     }
     if (idx <= static_cast<std::size_t>(std::numeric_limits<std::int16_t>::max())) {

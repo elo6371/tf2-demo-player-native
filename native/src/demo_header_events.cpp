@@ -380,7 +380,17 @@ bool readTempEntities(MessageBits& bits, DemoNetworkSummary& summary, std::int32
       if (animPlayer && animEvent) {
         const auto entity = static_cast<std::uint16_t>(*animPlayer & 0x7ffu);
         if (entity != 0x7ff) {
-          summary.playerAnimEvents.push_back({packetTick, entity, *animEvent, animData});
+          std::uint16_t activeWepEnt = 0;
+          if (entity > 0 && entity < summary.entityStates.size()) {
+            if (const auto* wProp = findPropertySuffix(summary.entityStates[entity].properties, "m_hActiveWeapon");
+                wProp && wProp->type == SendPropType::Int) {
+              const std::uint32_t wIdx = static_cast<std::uint32_t>(wProp->intValue) & 0x7ffu;
+              if (wIdx > 0 && wIdx < 2048u) activeWepEnt = static_cast<std::uint16_t>(wIdx);
+            }
+          }
+          if (summary.playerAnimEvents.size() < 262144u) {
+            summary.playerAnimEvents.push_back({packetTick, entity, *animEvent, animData, activeWepEnt});
+          }
           if (*animEvent == 0 && entity > 0 && entity < summary.entityStates.size()
               && summary.weaponFireEvents.size() < 262144u) {
             const auto& pState = summary.entityStates[entity];
@@ -389,15 +399,14 @@ bool readTempEntities(MessageBits& bits, DemoNetworkSummary& summary, std::int32
               const std::uint32_t wEnt = static_cast<std::uint32_t>(wProp->intValue) & 0x7ffu;
               if (wEnt > 0 && wEnt < summary.entityStates.size()) {
                 const auto& wState = summary.entityStates[wEnt];
-                if (wState.classId >= 0
-                    && static_cast<std::size_t>(wState.classId) < summary.serverClassNames.size()) {
+                if (const std::string* wClassPtr = resolveServerClassName(summary, wState.classId)) {
                   std::int32_t itemDef = -1;
                   if (const auto* defProp = findPropertySuffix(wState.properties, "m_iItemDefinitionIndex");
                       defProp && defProp->type == SendPropType::Int) {
                     itemDef = static_cast<std::int32_t>(defProp->intValue);
                   }
                   summary.weaponFireEvents.push_back({packetTick, 0, entity, 0, -1, itemDef,
-                    summary.serverClassNames[static_cast<std::size_t>(wState.classId)], 0});
+                    *wClassPtr, 0});
                 }
               }
             }
@@ -405,7 +414,44 @@ bool readTempEntities(MessageBits& bits, DemoNetworkSummary& summary, std::int32
         }
       }
     }
-    if (summary.tempEntityEvents.size() < DemoNetworkSummary::kTempEntityRetentionCap) {
+    if (eventClassName == "CTEFireBullets" && summary.weaponFireEvents.size() < 262144u) {
+      const auto* plProp = findPropertySuffix(eventState.properties, "m_iPlayer");
+      if (plProp && plProp->type == SendPropType::Int) {
+        const std::uint16_t playerEnt = static_cast<std::uint16_t>((plProp->intValue + 1) & 0x7ffu);
+        if (playerEnt > 0 && playerEnt < summary.entityStates.size()) {
+          std::string wClass;
+          std::int32_t itemDef = -1;
+          const auto& pState = summary.entityStates[playerEnt];
+          if (const auto* wProp = findPropertySuffix(pState.properties, "m_hActiveWeapon");
+              wProp && wProp->type == SendPropType::Int) {
+            const std::uint32_t wEnt = static_cast<std::uint32_t>(wProp->intValue) & 0x7ffu;
+            if (wEnt > 0 && wEnt < summary.entityStates.size()) {
+              const auto& wState = summary.entityStates[wEnt];
+              if (const std::string* wClassPtr = resolveServerClassName(summary, wState.classId)) {
+                wClass = *wClassPtr;
+              }
+              if (const auto* defProp = findPropertySuffix(wState.properties, "m_iItemDefinitionIndex");
+                  defProp && defProp->type == SendPropType::Int) {
+                itemDef = static_cast<std::int32_t>(defProp->intValue);
+              }
+            }
+          }
+          std::int32_t wid = -1;
+          if (const auto* widProp = findPropertySuffix(eventState.properties, "m_iWeaponID");
+              widProp && widProp->type == SendPropType::Int) {
+            wid = static_cast<std::int32_t>(widProp->intValue);
+          }
+          summary.weaponFireEvents.push_back({packetTick, 0, playerEnt, 0, wid,
+            itemDef, std::move(wClass), 4});
+        }
+      }
+    }
+    const bool isCombatTempEntity = (eventClassName == "CTEFireBullets"
+        || eventClassName == "CTETFExplosion"
+        || eventClassName == "CTEExplosion");
+    constexpr std::size_t kCombatTempEntityCap = 131072u;
+    if (summary.tempEntityEvents.size() < DemoNetworkSummary::kTempEntityRetentionCap
+        || (isCombatTempEntity && summary.tempEntityEvents.size() < kCombatTempEntityCap)) {
       TempEntityEvent event;
       event.tick = packetTick;
       event.className = std::move(eventClassName);
@@ -417,30 +463,42 @@ bool readTempEntities(MessageBits& bits, DemoNetworkSummary& summary, std::int32
       applyTempEntityFields(event);
       if (event.className == "CTEFireBullets") {
         summary.tempFireBulletsFieldHits += event.knownFieldCount;
-        if (event.hasPlayer && summary.weaponFireEvents.size() < 262144u) {
-          const std::uint16_t playerEnt = static_cast<std::uint16_t>((event.player + 1) & 0x7ffu);
-          if (playerEnt > 0 && playerEnt < summary.entityStates.size()) {
-            std::string wClass;
-            std::int32_t itemDef = -1;
-            const auto& pState = summary.entityStates[playerEnt];
-            if (const auto* wProp = findPropertySuffix(pState.properties, "m_hActiveWeapon");
-                wProp && wProp->type == SendPropType::Int) {
-              const std::uint32_t wEnt = static_cast<std::uint32_t>(wProp->intValue) & 0x7ffu;
-              if (wEnt > 0 && wEnt < summary.entityStates.size()) {
-                const auto& wState = summary.entityStates[wEnt];
-                if (wState.classId >= 0
-                    && static_cast<std::size_t>(wState.classId) < summary.serverClassNames.size()) {
-                  wClass = summary.serverClassNames[static_cast<std::size_t>(wState.classId)];
-                }
-                if (const auto* defProp = findPropertySuffix(wState.properties, "m_iItemDefinitionIndex");
-                    defProp && defProp->type == SendPropType::Int) {
-                  itemDef = static_cast<std::int32_t>(defProp->intValue);
-                }
-              }
+        // Snapshot shooter team & crit state at exact fire tick so lingering tracers
+        // are not retroactively recoloured if the shooter dies, swaps teams, or loses kritz.
+        if (event.hasPlayer && event.player >= 0 && event.player < 64) {
+          const std::size_t pEnt = static_cast<std::size_t>(event.player + 1);
+          if (pEnt < summary.entityStates.size()) {
+            const auto& pProps = summary.entityStates[pEnt].properties;
+            if (const auto* tProp = findPropertySuffix(pProps, "m_iTeamNum");
+                tProp && tProp->type == SendPropType::Int
+                && (tProp->intValue == 2 || tProp->intValue == 3)) {
+              event.shooterTeam = static_cast<std::int8_t>(tProp->intValue);
             }
-            summary.weaponFireEvents.push_back({packetTick, 0, playerEnt, 0,
-              event.hasWeaponId ? static_cast<std::int32_t>(event.weaponId) : -1,
-              itemDef, std::move(wClass), 4});
+            std::uint32_t cond[4]{};
+            for (const auto& [k, val] : pProps) {
+              if (val.type != SendPropType::Int) continue;
+              const auto condBits = static_cast<std::uint32_t>(val.intValue & 0xFFFFFFFFll);
+              auto ends = [&](const char* sfx) {
+                const std::size_t n = std::strlen(sfx);
+                return k.size() >= n && k.compare(k.size() - n, n, sfx) == 0
+                    && (k.size() == n || k[k.size() - n - 1] == '.');
+              };
+              if (ends("m_nPlayerCond") || ends("_condition_bits")) cond[0] |= condBits;
+              else if (ends("m_nPlayerCondEx")) cond[1] |= condBits;
+              else if (ends("m_nPlayerCondEx2")) cond[2] |= condBits;
+              else if (ends("m_nPlayerCondEx3")) cond[3] |= condBits;
+            }
+            auto hasBit = [&](std::uint32_t b) {
+              return b < 128u && ((cond[b / 32u] >> (b % 32u)) & 1u) != 0u;
+            };
+            if (hasBit(11) || hasBit(33) || hasBit(34) || hasBit(35) || hasBit(37)
+                || hasBit(38) || hasBit(39) || hasBit(40) || hasBit(44) || hasBit(56) || hasBit(105)) {
+              event.shooterCritState = 1;
+            } else if (hasBit(16) || hasBit(19) || hasBit(78)) {
+              event.shooterCritState = 2;
+            } else {
+              event.shooterCritState = 0;
+            }
           }
         }
       }

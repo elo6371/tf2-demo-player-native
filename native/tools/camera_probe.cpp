@@ -674,6 +674,33 @@ void checkCameraInterpolation() {
     "hold when an intervening row changes lifetime");
   summary.cameraTickSamples.pop_back();
   check(interpolateDemoCamera(summary, 10.5, 0.5, 66.0).fraction == 0.0, "hold final camera row");
+
+  // Dual-clock alignment: uneven packet server-tick spacing (entry 0->100, 1->101, 2->105).
+  // Both eye and angle must advance by (101-100)/(105-100) = 0.20, not entry fraction 0.50.
+  DemoNetworkSummary aligned;
+  aligned.viewSamplesOrdered = true;
+  aligned.firstDataEntryTick = 0;
+  aligned.packetServerTicks = {100, 101, 105};
+  aligned.packetServerTickKnown = {1, 1, 1};
+  auto eye0 = before;
+  eye0.tick = 100;
+  eye0.origin[0] = 0.0f;
+  eye0.viewOffsetZ = 60.0f;
+  auto eye1 = before;
+  eye1.tick = 105;
+  eye1.origin[0] = 50.0f;
+  eye1.viewOffsetZ = 60.0f;
+  aligned.cameraTickSamples = {eye0, eye1};
+  DemoViewSample v0, v1;
+  v0.tick = 0; v0.hasAngles = true; v0.angles[1] = 0.0f;
+  v1.tick = 2; v1.hasAngles = true; v1.angles[1] = 50.0f;
+  aligned.viewSamples = {v0, v1};
+  const auto syncSample = interpolateDemoCamera(aligned, 101.0, 1.0, 66.0);
+  check(syncSample.held == nullptr
+      && std::abs(syncSample.fraction - 0.2) < 1e-6
+      && std::abs(syncSample.eye[0] - 10.0f) < 1e-4f
+      && std::abs(syncSample.angles[1] - 10.0f) < 1e-3f,
+    "dual-clock aligns eye and angles onto serverTick across uneven packet spacing");
 }
 
 } // namespace

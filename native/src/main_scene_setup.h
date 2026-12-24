@@ -180,6 +180,90 @@
       }
     }
   }
+  // Synthesize fallback spatial explosion / objective / uber audio cues when not already present nearby.
+  std::size_t soundFallbackAdded = 0u;
+  if (soundOriginFound) {
+    constexpr std::uint32_t kSyntheticSoundIndex = 0xFFFFu;
+    std::unordered_set<std::int32_t> explodeTicks;
+    std::unordered_set<std::int32_t> uberTicks;
+    std::unordered_set<std::int32_t> captureTicks;
+    for (const auto& existing : soundTimeline.events()) {
+      if (existing.stop || existing.stopEntity) continue;
+      if (existing.name.find("explode") != std::string::npos) {
+        explodeTicks.insert(existing.tick);
+      }
+      if (existing.name.find("medigun_charged") != std::string::npos
+          || existing.name.find("invulnerable") != std::string::npos) {
+        uberTicks.insert(existing.tick);
+      }
+      if (existing.name.find("captured") != std::string::npos
+          || existing.name.find("scored") != std::string::npos) {
+        captureTicks.insert(existing.tick);
+      }
+    }
+    auto hasNearTick = [](const std::unordered_set<std::int32_t>& ticks, std::int32_t t, std::int32_t radius) {
+      for (std::int32_t d = -radius; d <= radius; ++d) {
+        if (ticks.count(t + d) != 0) return true;
+      }
+      return false;
+    };
+    static constexpr const char* kExplodeSfx[3] = {
+      "weapons/explode1.wav", "weapons/explode2.wav", "weapons/explode3.wav"
+    };
+    std::size_t expIdx = 0u;
+    for (const auto& te : demoNetworkSummary.tempEntityEvents) {
+      if (te.className != "CTETFExplosion" && te.className != "CTEExplosion") continue;
+      if (!te.hasOrigin) continue;
+      std::int32_t relTick = 0;
+      if (!tf2::native::soundEventRelativeTick(te.tick, soundOriginTick, relTick)) continue;
+      if (hasNearTick(explodeTicks, relTick, 2)) continue;
+      tf2::native::SoundPlaybackEvent ev{};
+      ev.tick = relTick;
+      ev.soundIndex = kSyntheticSoundIndex;
+      ev.soundLevel = 120u;
+      ev.name = kExplodeSfx[(expIdx++) % 3u];
+      ev.volume = 0.85f;
+      ev.skipVoice = false;
+      ev.origin[0] = te.origin[0];
+      ev.origin[1] = te.origin[1];
+      ev.origin[2] = te.origin[2];
+      if (soundTimeline.add(std::move(ev))) {
+        explodeTicks.insert(relTick);
+        ++soundFallbackAdded;
+      }
+    }
+    for (const auto& ge : demoNetworkSummary.gameEvents) {
+      const char* cuePath = nullptr;
+      float cueVol = 0.72f;
+      std::unordered_set<std::int32_t>* seenTicks = nullptr;
+      if (ge.name == "teamplay_point_captured") {
+        cuePath = "ui/scored.wav";
+        cueVol = 0.68f;
+        seenTicks = &captureTicks;
+      } else if (ge.name == "player_chargedeployed") {
+        cuePath = "weapons/medigun_charged.wav";
+        cueVol = 0.78f;
+        seenTicks = &uberTicks;
+      }
+      if (!cuePath || !seenTicks) continue;
+      std::int32_t relTick = 0;
+      if (!tf2::native::soundEventRelativeTick(ge.tick, soundOriginTick, relTick)) continue;
+      if (hasNearTick(*seenTicks, relTick, 6)) continue;
+      tf2::native::SoundPlaybackEvent ev{};
+      ev.tick = relTick;
+      ev.soundIndex = kSyntheticSoundIndex;
+      ev.name = cuePath;
+      ev.volume = cueVol;
+      ev.skipVoice = false;
+      ev.nonSpatial = true;
+      if (soundTimeline.add(std::move(ev))) {
+        seenTicks->insert(relTick);
+        ++soundFallbackAdded;
+      }
+    }
+  }
+  g_activeMapName = demoHeader.mapName;
+  if (!g_launcherImport.demo.empty()) { g_activeDemoFilePath = g_launcherImport.demo; if (g_playback.tickBookmarks.empty()) tf2::native::main_internal::loadTickBookmarksSidecar(g_activeDemoFilePath, g_playback.tickBookmarks); }
   soundTimeline.sortByTick();
   traceFmt("map: building destruction effects=%zu", buildingDestructionEffects);
   const tf2::native::SoundKindCounts soundKindCounts = tf2::native::countSoundKinds(soundTimeline);
@@ -193,6 +277,17 @@
     soundEventsRead, soundTimeline.size(), soundEventsUnresolved, soundEventsUnplaceable,
     soundEventsRefused, soundKindCounts.weapon, soundKindCounts.footstep, soundKindCounts.uber,
     soundKindCounts.world, soundKindCounts.voice, soundKindCounts.announcer, soundKindCounts.music);
+  traceFmt("audio: decode-audit rawDropped=%zu rawPayloadDrop=%zu rawCapDrop=%zu decodeFail=%zu"
+    " eventCapDrop=%zu precacheFail=%zu precacheMatch=%zu precacheMiss=%zu fallbackAdded=%zu",
+    static_cast<std::size_t>(demoNetworkSummary.rawSoundMessagesDropped),
+    static_cast<std::size_t>(demoNetworkSummary.rawSoundMessagesDroppedPayloadTooLarge),
+    static_cast<std::size_t>(demoNetworkSummary.rawSoundMessagesDroppedMessageCap),
+    static_cast<std::size_t>(demoNetworkSummary.decodedSoundEventFailures),
+    static_cast<std::size_t>(demoNetworkSummary.decodedSoundEventCapDrops),
+    static_cast<std::size_t>(demoNetworkSummary.soundPrecacheDecodeFailures),
+    static_cast<std::size_t>(demoNetworkSummary.decodedSoundResourceMatches),
+    static_cast<std::size_t>(demoNetworkSummary.decodedSoundResourceMisses),
+    soundFallbackAdded);
   tf2::native::TempEffectTimeline effectTimeline;
   for (const auto& source : demoNetworkSummary.tempEntityEvents) {
     tf2::native::addFireBulletsEvent(source, effectTimeline);
@@ -212,18 +307,20 @@
         if (tf2::native::readSoundResource(*archive, paths[sound], resource)
             && tf2::native::wavPcmIsPlayable(resource.wav)) {
           hitFeedbackSounds[sound] = std::move(resource.wav);
+          hitFeedbackSounds[sound].stereoFloatCache =
+            tf2::native::buildStereoFloatSamples(hitFeedbackSounds[sound]);
           break;
         }
       }
       traceFmt("audio: pov-feedback asset=%s loaded=%d", paths[sound], hitFeedbackSounds[sound].valid ? 1 : 0);
     }
   }
-  struct PovFeedbackEvent { std::int32_t tick, attacker, victim; bool kill; };
+  struct PovFeedbackEvent { std::int32_t tick, attacker, victim; bool kill; int damage; bool crit; };
   std::vector<PovFeedbackEvent> povFeedbackEvents;
   if (hitFeedbackSounds[0].valid || hitFeedbackSounds[1].valid) {
     for (const auto& damage : damageEvents) {
       if (damage.playerVictim && damage.attacker > 0 && damage.attacker != damage.victim)
-        povFeedbackEvents.push_back({damage.tick, damage.attacker, damage.victim, false});
+        povFeedbackEvents.push_back({damage.tick, damage.attacker, damage.victim, false, damage.amount, damage.crit || damage.minicrit});
     }
     for (const auto& event : demoNetworkSummary.gameEvents) {
       if (event.name != "player_death") continue;
@@ -236,7 +333,7 @@
         if (error != std::errc{} || end != value.data() + value.size()) *field = 0;
       }
       if (attacker > 0 && victim > 0 && attacker != victim && (flags & 32) == 0)
-        povFeedbackEvents.push_back({event.tick, attacker, victim, true});
+        povFeedbackEvents.push_back({event.tick, attacker, victim, true, 0, false});
     }
     std::stable_sort(povFeedbackEvents.begin(), povFeedbackEvents.end(),
       [](const auto& a, const auto& b) { return a.tick < b.tick; });
@@ -254,40 +351,56 @@
       return tf2::native::AudioEventScheduler::PlaybackOutcome::skipped;
     });
   }
-  std::unordered_map<std::string, tf2::native::WavPcmData> soundCache;
+  struct CachedSoundEntry {
+    std::shared_ptr<const tf2::native::WavPcmData> wav;
+    std::size_t bytes = 0;
+    std::uint64_t lastUsed = 0;
+  };
+  std::unordered_map<std::string, CachedSoundEntry> soundCache;
   std::unordered_set<std::string> soundMissingCache;
-  constexpr std::size_t kSoundCacheLimit = 32u * 1024u * 1024u;
-  constexpr std::size_t kSoundCacheEntryLimit = 512u;
+  constexpr std::size_t kSoundCacheLimit = 64u * 1024u * 1024u;
+  constexpr std::size_t kSoundCacheEntryLimit = 1024u;
   std::size_t soundCacheBytes = 0;
+  std::uint64_t soundCacheClock = 0;
   std::size_t soundResolutionFailures = 0;
-  soundScheduler.setResolver([&soundArchives, &soundCache, &soundMissingCache, &soundCacheBytes,
-      &soundResolutionFailures](const std::string& name, tf2::native::WavPcmData& out) {
+  soundScheduler.setSharedResolver([&soundArchives, &soundCache, &soundMissingCache, &soundCacheBytes,
+      &soundCacheClock, &soundResolutionFailures](
+      const std::string& name, std::shared_ptr<const tf2::native::WavPcmData>& out) {
     const auto cached = soundCache.find(name);
-    if (cached != soundCache.end()) { out = cached->second; return true; }
+    if (cached != soundCache.end()) {
+      cached->second.lastUsed = ++soundCacheClock;
+      out = cached->second.wav;
+      return true;
+    }
     if (soundMissingCache.count(name) != 0) return false;
     std::string failure;
     for (const auto& archive : soundArchives) {
       tf2::native::SoundResource resource;
-      // The pre-T7 form of this condition also required `codec ==
-      // SoundCodec::Wav`, and that test was how "this is audio the output path
-      // can play" was spelled while the reader could only turn WAV bytes into
-      // PCM. readSoundResource now hands back decoded PCM for MP3 as well, so
-      // the same requirement is expressed as what it was always about: the
-      // decoded buffer is playable at a rate the output path accepts. Keeping
-      // the codec test here would have left this resolver refusing every event
-      // the decode had just made playable -- the content map would read
-      // `resolved` while the scheduler counted the same event as a missing
-      // resource, and nothing would reach the sink.
+      // readSoundResource returns decoded PCM for both WAV and MP3; gate on
+      // playability rather than codec so decoded MP3 events reach the mixer.
       if (tf2::native::readSoundResource(*archive, name, resource)
           && resource.wav.valid && tf2::native::wavPcmIsPlayable(resource.wav)) {
-        const std::size_t pcmBytes = resource.wav.pcm.size();
-        if (soundCache.size() < kSoundCacheEntryLimit && pcmBytes <= kSoundCacheLimit - soundCacheBytes) {
-          auto inserted = soundCache.emplace(name, std::move(resource.wav));
-          soundCacheBytes += inserted.first->second.pcm.size();
-          out = inserted.first->second;
-        } else {
-          out = std::move(resource.wav);
+        auto wavPtr = std::make_shared<tf2::native::WavPcmData>(std::move(resource.wav));
+        wavPtr->stereoFloatCache = tf2::native::buildStereoFloatSamples(*wavPtr);
+        const std::size_t entryBytes = wavPtr->pcm.size()
+          + (wavPtr->stereoFloatCache ? wavPtr->stereoFloatCache->size() * sizeof(float) : 0u);
+        if (entryBytes <= kSoundCacheLimit) {
+          // Evict least-recently-used entries so long demos never hit a permanent
+          // cache ceiling that forces synchronous VPK re-reads on the render thread.
+          while (!soundCache.empty()
+              && (soundCache.size() >= kSoundCacheEntryLimit
+                  || entryBytes > kSoundCacheLimit - soundCacheBytes)) {
+            auto victim = soundCache.begin();
+            for (auto it = std::next(soundCache.begin()); it != soundCache.end(); ++it) {
+              if (it->second.lastUsed < victim->second.lastUsed) victim = it;
+            }
+            soundCacheBytes -= victim->second.bytes;
+            soundCache.erase(victim);
+          }
+          soundCache.emplace(name, CachedSoundEntry{wavPtr, entryBytes, ++soundCacheClock});
+          soundCacheBytes += entryBytes;
         }
+        out = std::move(wavPtr);
         return true;
       }
       if (!resource.archivePath.empty()) {
@@ -325,6 +438,9 @@
     if (demoHeader.valid) {
       const auto recording = tf2::native::classifyDemoRecording(demoHeader, demoNetworkSummary);
       g_recordingClassification = recording;
+      tf2::native::main_internal::hudSetRecordingClassification(recording);
+      g_entityHistoryGapCount = demoNetworkSummary.entityHistoryGapEvents
+        + (demoNetworkSummary.entityHistoryHasGap && demoNetworkSummary.entityHistoryGapEvents == 0 ? 1u : 0u);
       const char* typeName = recording.label;
       demoSuffix = L" | Demo: " + std::wstring(demoHeader.mapName.begin(), demoHeader.mapName.end())
         + L" " + std::wstring(typeName, typeName + std::strlen(typeName))
@@ -767,6 +883,7 @@
   std::int32_t cachedSceneTextTick = -1;
   bool cachedSceneTextOverlay = false;
   bool cachedSceneTextStack = false;
+  bool cachedSceneTextDamage = false;
   bool cachedSceneTextValid = false;
   std::int32_t cachedWorkspaceRosterTick = -1;
   std::int32_t cachedWorkspaceRosterTarget = -2;
@@ -786,6 +903,13 @@
   traceFmt("gpu: deviceFlags=0x%x capture=%d adapter=%s",
     renderer.deviceCreationFlags(), captureDeviceRequested ? 1 : 0,
     renderer.deviceAdapterName().empty() ? "-" : renderer.deviceAdapterName().c_str());
+  const bool isPovSession = g_recordingClassification.kind == tf2::native::DemoRecordingKind::Pov;
+  tf2::native::setSettingsPanelPovLodLocked(isPovSession);
+  if (isPovSession) {
+    auto povRender = persistent.render;
+    povRender.modelLod = 0;
+    renderer.setSettings(povRender);
+  }
   renderer.setWorldMaterialParams(mapMaterialParams);
   // T54: the scripted panel sequence runs once the renderer and the window are
   // fully alive -- the script pumps messages, and a WM_SIZE delivered to an

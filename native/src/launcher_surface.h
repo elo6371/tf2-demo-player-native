@@ -20,6 +20,7 @@ private:
   Microsoft::WRL::ComPtr<IDXGISwapChain> swapChain_;
   unsigned width_ = 0;
   unsigned height_ = 0;
+  bool tearingSupported_ = false;
 };
 
 }  // namespace tf2::native::main_internal

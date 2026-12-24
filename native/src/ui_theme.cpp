@@ -69,7 +69,17 @@ UiTheme parseUiTheme(const wchar_t* name) {
   return UiTheme::Original;
 }
 
-const wchar_t* uiThemeName(UiTheme theme, bool english) {
+const wchar_t* uiThemeName(UiTheme theme, UiLanguage language) {
+  if (language == UiLanguage::Korean) {
+    switch (theme) {
+      case UiTheme::Morning: return L"모닝";
+      case UiTheme::Night: return L"나이트";
+      case UiTheme::Christmas: return L"크리스마스";
+      case UiTheme::Original:
+      default: return L"원본";
+    }
+  }
+  const bool english = (language == UiLanguage::English);
   switch (theme) {
     case UiTheme::Morning:
       return english ? L"Morning" : L"早上";
@@ -81,6 +91,10 @@ const wchar_t* uiThemeName(UiTheme theme, bool english) {
     default:
       return english ? L"Original" : L"原版";
   }
+}
+
+const wchar_t* uiThemeName(UiTheme theme, bool english) {
+  return uiThemeName(theme, english ? UiLanguage::English : UiLanguage::Chinese);
 }
 
 bool uiThemeIsDark(UiTheme theme) {

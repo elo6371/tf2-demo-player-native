@@ -87,6 +87,9 @@ struct SoundPlaybackEvent {
   // music). The scheduler counts those events as skipped and never resolves or
   // plays them.
   bool skipVoice = true;
+  // True for global non-positional cues (e.g. point capture / uber fallback)
+  // that must not be distance-culled against world origin (0,0,0).
+  bool nonSpatial = false;
   std::int32_t entityIndex = 0;
   std::uint8_t channel = 0;
   bool stop = false;

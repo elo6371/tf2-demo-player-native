@@ -11,18 +11,22 @@ namespace {
 
 const EntityPropertyValue* findNamed(const EntityState& state, const char* key) {
   const std::string token = key;
-  const EntityPropertyValue* exact = nullptr;
-  const EntityPropertyValue* dotted = nullptr;
+  const EntityPropertyValue* best = nullptr;
+  bool bestIsExact = false;
   for (const auto& entry : state.properties) {
-    if (entry.first == token) {
-      exact = &entry.second;
-    } else if (entry.first.size() > token.size()
-        && entry.first[entry.first.size() - token.size() - 1] == '.'
-        && entry.first.compare(entry.first.size() - token.size(), token.size(), token) == 0) {
-      dotted = &entry.second;
+    const bool isExact = (entry.first == token);
+    const bool isDotted = !isExact && entry.first.size() > token.size()
+      && entry.first[entry.first.size() - token.size() - 1] == '.'
+      && entry.first.compare(entry.first.size() - token.size(), token.size(), token) == 0;
+    if (!isExact && !isDotted) continue;
+    if (!best
+        || entry.second.lastWriteTick > best->lastWriteTick
+        || (entry.second.lastWriteTick == best->lastWriteTick && isExact && !bestIsExact)) {
+      best = &entry.second;
+      bestIsExact = isExact;
     }
   }
-  return exact ? exact : dotted;
+  return best;
 }
 
 bool readIntProperty(const EntityState& state, const char* key, std::int32_t& out) {
@@ -37,12 +41,17 @@ bool readIntProperty(const EntityState& state, const char* key, std::int32_t& ou
 } // namespace
 
 std::unordered_map<std::int32_t, MedigunUberEntry> buildMedigunUberMap(
-    const std::vector<EntityState>& states) {
+    const std::vector<EntityState>& states,
+    const std::vector<std::uint8_t>* medigunClassMask) {
   std::unordered_map<std::int32_t, MedigunUberEntry> out;
   constexpr std::uint32_t kEntityHandleIndexMask = 0x7ffu;
   for (std::size_t idx = 1; idx < states.size(); ++idx) {
     const auto& ent = states[idx];
     if (ent.classId < 0) continue;
+    if (medigunClassMask && !medigunClassMask->empty()) {
+      const auto cid = static_cast<std::size_t>(ent.classId);
+      if (cid >= medigunClassMask->size() || (*medigunClassMask)[cid] == 0u) continue;
+    }
     const EntityPropertyValue* charge = findNamed(ent, "m_flChargeLevel");
     if (!charge || charge->type != SendPropType::Float || !std::isfinite(charge->x)) continue;
     std::int32_t ownerHandle = -1;
@@ -82,26 +91,66 @@ PlaybackHudState readPlaybackHud(const std::vector<EntityState>& states, std::in
     if (activeWeapon >= 0 && weaponIndex > 0u && weaponIndex < kEntityHandleIndexMask
         && weaponIndex < states.size() && states[weaponIndex].classId >= 0) {
       const auto& weapon = states[weaponIndex];
-      hud.clipKnown = readIntProperty(weapon, "m_iClip1", hud.clip) && hud.clip >= 0;
+      hud.clipKnown = readIntProperty(weapon, "m_iClip1", hud.clip) && hud.clip >= 0 && hud.clip < 255;
       std::int32_t ammoType = -1;
-      if (readIntProperty(weapon, "m_iPrimaryAmmoType", ammoType) && ammoType > 0 && ammoType < 256) {
+      if (readIntProperty(weapon, "m_iPrimaryAmmoType", ammoType) && ammoType > 0 && ammoType < 32) {
         const auto* ammo = findNamed(state, "m_iAmmo");
+        const std::string digits = std::to_string(ammoType);
+        const std::string element = "m_iAmmo." + std::string(3u - digits.size(), '0') + digits;
+        const auto* dottedAmmo = findNamed(state, element.c_str());
+        bool useArray = false;
+        std::int32_t arrayVal = 0;
+        std::int32_t arrayTick = -1;
         if (ammo && static_cast<std::size_t>(ammoType) < ammo->arrayElements().size()) {
           const auto& count = ammo->arrayElements()[static_cast<std::size_t>(ammoType)];
           if (count.type == SendPropType::Int && count.intValue >= 0 && count.intValue <= INT32_MAX) {
-            hud.reserveAmmoKnown = true;
-            hud.reserveAmmo = static_cast<std::int32_t>(count.intValue);
+            useArray = true;
+            arrayVal = static_cast<std::int32_t>(count.intValue);
+            arrayTick = std::max(ammo->lastWriteTick, count.lastWriteTick);
           }
-        } else {
-          const std::string digits = std::to_string(ammoType);
-          const std::string element = "m_iAmmo." + std::string(3u - digits.size(), '0') + digits;
-          hud.reserveAmmoKnown = readIntProperty(state, element.c_str(), hud.reserveAmmo)
-            && hud.reserveAmmo >= 0;
+        }
+        const bool dottedValid = dottedAmmo && dottedAmmo->type == SendPropType::Int
+          && dottedAmmo->intValue >= 0 && dottedAmmo->intValue <= INT32_MAX;
+        // Prefer whichever representation received the newer delta write so a stale baseline
+        // m_iAmmo array cannot mask newer flat m_iAmmo.00X updates (or vice versa).
+        if (dottedValid && (!useArray || dottedAmmo->lastWriteTick > arrayTick)) {
+          hud.reserveAmmoKnown = true;
+          hud.reserveAmmo = static_cast<std::int32_t>(dottedAmmo->intValue);
+        } else if (useArray) {
+          hud.reserveAmmoKnown = true;
+          hud.reserveAmmo = arrayVal;
         }
       }
     }
   } else {
-    hud.clipKnown = readIntProperty(state, "m_iClip1", hud.clip) && hud.clip >= 0;
+    hud.clipKnown = readIntProperty(state, "m_iClip1", hud.clip) && hud.clip >= 0 && hud.clip < 255;
+  }
+  // Engineer (TF_CLASS_ENGINEER = 9) holding Wrench / PDA / Toolbox has no weapon clip or primary ammo type:
+  // surface Metal (TF_AMMO_METAL = index 3) as reserve ammo so HUD shows live metal count.
+  if (hud.classKnown && hud.playerClass == 9 && !hud.clipKnown && !hud.reserveAmmoKnown) {
+    constexpr std::size_t kEngineerMetalAmmoIndex = 3u;
+    const auto* ammo = findNamed(state, "m_iAmmo");
+    const auto* dottedMetal = findNamed(state, "m_iAmmo.003");
+    bool useArray = false;
+    std::int32_t arrayVal = 0;
+    std::int32_t arrayTick = -1;
+    if (ammo && kEngineerMetalAmmoIndex < ammo->arrayElements().size()) {
+      const auto& count = ammo->arrayElements()[kEngineerMetalAmmoIndex];
+      if (count.type == SendPropType::Int && count.intValue >= 0 && count.intValue <= INT32_MAX) {
+        useArray = true;
+        arrayVal = static_cast<std::int32_t>(count.intValue);
+        arrayTick = std::max(ammo->lastWriteTick, count.lastWriteTick);
+      }
+    }
+    const bool dottedValid = dottedMetal && dottedMetal->type == SendPropType::Int
+      && dottedMetal->intValue >= 0 && dottedMetal->intValue <= INT32_MAX;
+    if (dottedValid && (!useArray || dottedMetal->lastWriteTick > arrayTick)) {
+      hud.reserveAmmoKnown = true;
+      hud.reserveAmmo = static_cast<std::int32_t>(dottedMetal->intValue);
+    } else if (useArray) {
+      hud.reserveAmmoKnown = true;
+      hud.reserveAmmo = arrayVal;
+    }
   }
   if (const EntityPropertyValue* charge = findNamed(state, "m_flChargeLevel")) {
     if (charge->type == SendPropType::Float && std::isfinite(charge->x)) {

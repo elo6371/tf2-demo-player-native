@@ -65,7 +65,7 @@ bool readSounds(MessageBits& bits, DemoNetworkSummary& summary, std::int32_t pac
   raw.payloadBits = static_cast<std::uint16_t>(payloadBits);
   // Decode every bounded message even after the retained raw payload limit.
   const bool decodable = payloadBits < 64u * 1024u;
-  const bool keep = decodable && summary.rawSoundMessages.size() < 4096u;
+  const bool keep = decodable && summary.rawSoundMessages.size() < 65536u;
   if (decodable) {
     if (!keep) recordDroppedSoundMessage(summary, DemoNetworkSummary::SoundDropReason::MessageCap);
     raw.payload.resize((payloadBits + 7u) / 8u);
@@ -168,7 +168,7 @@ bool readSounds(MessageBits& bits, DemoNetworkSummary& summary, std::int32_t pac
       // N21(c): the event budget is a memory guard, not a decoding decision. 16384 was below what
       // one corpus demo declares (matcha: soundEventCount=15942), so the tail was dropped with no
       // reading. Overflow is counted now rather than inferred, and the budget is 64k events.
-      if (summary.decodedSoundEvents.size() < 65536u) summary.decodedSoundEvents.push_back(event);
+      if (summary.decodedSoundEvents.size() < 262144u) summary.decodedSoundEvents.push_back(event);
       else ++summary.decodedSoundEventCapDrops;
     }
   }

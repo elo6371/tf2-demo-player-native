@@ -130,24 +130,41 @@ std::filesystem::path settingsPath() {
   return settingsPathDecision().path;
 }
 
-bool loadUiEnglish() {
+UiLanguage loadUiLanguage() {
   const auto file = settingsPath();
-  if (file.empty()) return true;
+  if (file.empty()) return UiLanguage::English;
   wchar_t language[8]{};
   GetPrivateProfileStringW(L"ui", L"language", L"", language, 8, file.c_str());
-  if (language[0]) return lstrcmpiW(language, L"en") == 0;
-  return GetPrivateProfileIntW(L"display", L"english", 1, file.c_str()) != 0;
+  if (language[0]) {
+    if (lstrcmpiW(language, L"ko") == 0) return UiLanguage::Korean;
+    if (lstrcmpiW(language, L"zh") == 0) return UiLanguage::Chinese;
+    if (lstrcmpiW(language, L"en") == 0) return UiLanguage::English;
+  }
+  return GetPrivateProfileIntW(L"display", L"english", 1, file.c_str()) != 0
+    ? UiLanguage::English : UiLanguage::Chinese;
 }
 
-bool saveUiEnglish(bool english) {
+bool saveUiLanguage(UiLanguage language) {
   const auto file = settingsPath();
   if (file.empty()) return false;
   std::error_code error;
   std::filesystem::create_directories(file.parent_path(), error);
-  if (!WritePrivateProfileStringW(L"ui", L"language", english ? L"en" : L"zh", file.c_str())) return false;
-  setUiEnglish(english);
-  main_internal::traceFmt("ui: language=%s applied surfaces=6", english ? "en" : "zh");
+  const wchar_t* codeW = language == UiLanguage::Korean ? L"ko"
+    : (language == UiLanguage::Chinese ? L"zh" : L"en");
+  const char* codeA = language == UiLanguage::Korean ? "ko"
+    : (language == UiLanguage::Chinese ? "zh" : "en");
+  if (!WritePrivateProfileStringW(L"ui", L"language", codeW, file.c_str())) return false;
+  setUiLanguage(language);
+  main_internal::traceFmt("ui: language=%s applied surfaces=6", codeA);
   return true;
+}
+
+bool loadUiEnglish() {
+  return loadUiLanguage() == UiLanguage::English;
+}
+
+bool saveUiEnglish(bool english) {
+  return saveUiLanguage(english ? UiLanguage::English : UiLanguage::Chinese);
 }
 
 UiTheme loadUiTheme() {
@@ -255,6 +272,10 @@ PersistentSettings loadSettings() {
   // capture's pixels exactly where they were. That is the whole reason the field
   // is read with a false fallback rather than being enabled anywhere.
   result.render.projectileTrajectory = readBool(file, L"projectileTrajectory", false);
+  result.render.playerSightLines = readBool(file, L"playerSightLines", false);
+  result.playerSightLinesGiven = hasKey(file, L"playerSightLines");
+  result.render.ragdolls = readBool(file, L"ragdolls", true);
+  result.ragdollsGiven = hasKey(file, L"ragdolls");
   result.render.workspaceFollowOnlyKills = readBool(file, L"workspaceFollowOnlyKills", true);
   result.render.showDamageNumbers = readBool(file, L"showDamageNumbers", true);
   result.render.burningVignette = readBool(file, L"burningVignette", true);
@@ -415,6 +436,10 @@ bool saveSettings(const PersistentSettings& settings) {
           && !writeBool(temporary, L"cosmetics", settings.features.cosmetics))
       || ((settings.halloweenCosmeticsGiven || hasKey(file, L"halloweenCosmetics"))
           && !writeBool(temporary, L"halloweenCosmetics", settings.features.halloweenCosmetics))
+      || ((settings.playerSightLinesGiven || hasKey(file, L"playerSightLines"))
+          && !writeBool(temporary, L"playerSightLines", render.playerSightLines))
+      || ((settings.ragdollsGiven || hasKey(file, L"ragdolls"))
+          && !writeBool(temporary, L"ragdolls", render.ragdolls))
       // T52: the overlay's two keys, written here so there is ONE ini writer. A
       // second writer racing this one is how a settings file ends up with half of
       // one round's keys.

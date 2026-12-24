@@ -290,12 +290,14 @@ void parseVtxDiagnostics(const Bytes& b, ModelMetadata& out) {
   }
 }
 
-bool parseVtxHierarchyWithStrides(const Bytes& b, ModelMetadata& out, std::size_t stripGroupStride, std::size_t vertexStride) {
+bool parseVtxHierarchyWithStrides(const Bytes& b, ModelMetadata& out, std::size_t vvdVertexCount,
+                                  std::size_t stripGroupStride, std::size_t vertexStride) {
   auto& d = out.vtxDiagnostics;
   if (!d.bodyPartTableInBounds) return false;
   out.indices.clear();
   out.renderIndices.clear();
   out.renderIndicesOriginal.clear();
+  out.vtxLodOids.clear();
   d.vtxDescriptorCount = 0;
   d.vtxIndexCount = 0;
   d.vtxOutOfBoundsCount = 0;
@@ -345,16 +347,12 @@ bool parseVtxHierarchyWithStrides(const Bytes& b, ModelMetadata& out, std::size_
                 out.vtxLodOids.push_back(std::move(fresh));
                 lodOids = &out.vtxLodOids.back();
               }
-              std::vector<std::uint32_t> groupOids;
-              groupOids.reserve(vertexCount);
+              lodOids->oids.reserve(lodOids->oids.size() + vertexCount);
               for (std::uint32_t i = 0; i < vertexCount; ++i) {
                 std::uint16_t slotOid = 0;
                 if (!readAt(b, groupOff + vertexRel + i * vertexStride + 4, slotOid)) break;
-                groupOids.push_back(slotOid);
+                lodOids->oids.push_back(slotOid);
               }
-              lodOids->oids.insert(lodOids->oids.end(), groupOids.begin(), groupOids.end());
-              std::sort(lodOids->oids.begin(), lodOids->oids.end());
-              lodOids->oids.erase(std::unique(lodOids->oids.begin(), lodOids->oids.end()), lodOids->oids.end());
             }
             const auto renderStart = out.renderIndices.size();
             bool conversionOk = true;
@@ -364,7 +362,7 @@ bool parseVtxHierarchyWithStrides(const Bytes& b, ModelMetadata& out, std::size_
                 return false;
               }
               if (!readAt(b, groupOff + vertexRel + localIndex * vertexStride + 4, originalIndex)
-                  || originalIndex >= out.vertices.size()) {
+                  || originalIndex >= vvdVertexCount) {
                 ++d.vtxOutOfBoundsCount;
                 return false;
               }
@@ -446,6 +444,10 @@ bool parseVtxHierarchyWithStrides(const Bytes& b, ModelMetadata& out, std::size_
       }
     }
   }
+  for (auto& lodOids : out.vtxLodOids) {
+    std::sort(lodOids.oids.begin(), lodOids.oids.end());
+    lodOids.oids.erase(std::unique(lodOids.oids.begin(), lodOids.oids.end()), lodOids.oids.end());
+  }
   return !out.indices.empty();
 }
 
@@ -454,6 +456,7 @@ void parseVtxHierarchy(const Bytes& b, ModelMetadata& out) {
   if (!d.bodyPartTableInBounds) return;
   const std::size_t groupStrides[] = { kVtxStripGroupStride, 33u, 29u };
   const std::size_t vertexStrides[] = { kVtxVertexStride, 9u };
+  const std::size_t vvdVertexCount = out.vertices.size();
   std::vector<ModelIndexDescriptor> bestIndices;
   std::vector<std::uint32_t> bestRender;
   std::vector<std::uint32_t> bestRenderOriginal;
@@ -465,9 +468,8 @@ void parseVtxHierarchy(const Bytes& b, ModelMetadata& out) {
   for (const auto groupStride : groupStrides) {
     for (const auto vertexStride : vertexStrides) {
       ModelMetadata trial;
-      trial.vertices = out.vertices;
       trial.vtxDiagnostics = d;
-      if (!parseVtxHierarchyWithStrides(b, trial, groupStride, vertexStride)) continue;
+      if (!parseVtxHierarchyWithStrides(b, trial, vvdVertexCount, groupStride, vertexStride)) continue;
       if (trial.indices.size() > bestDescriptors) {
         bestDescriptors = trial.indices.size();
         bestIndices = std::move(trial.indices);

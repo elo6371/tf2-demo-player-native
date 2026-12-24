@@ -1,3 +1,14 @@
+struct LiveRagdollCapture {
+  const tf2::native::AnimationBinding* binding = nullptr;
+  std::vector<std::array<float, 12>> boneModelMatrices;
+  std::int32_t capturedTick = -1;
+};
+static std::array<LiveRagdollCapture, 34> s_liveRagdollCaptures{};
+static std::uint64_t s_ragdollSessionGen = 0;
+if (s_ragdollSessionGen != g_demoSessionGeneration) {
+  s_ragdollSessionGen = g_demoSessionGeneration;
+  s_liveRagdollCaptures = {};
+}
 // Modularized from main.cpp: Per-frame entity snapshot, player pose/animation/ragdoll/weapons/cosmetics/projectiles
       if (snapshotDrawable) {
         // TEMP DIAGNOSTIC: the last checkpoint before the unhandled 0xE06D7363
@@ -20,7 +31,41 @@
             throw;
           }
         };
-        const auto modelInstances = buildGuarded();
+        static std::vector<tf2::native::ModelInstance> s_cachedModelInstances;
+        static std::uint64_t s_cachedInstSessionGen = 0;
+        static std::int32_t s_cachedInstTick = -2;
+        static std::int32_t s_cachedInstResolvedTick = -2;
+        static std::size_t s_cachedInstReqSize = 0;
+        static std::size_t s_cachedInstPrecacheSize = 0;
+        static bool s_cachedInstValid = false;
+        const bool canReuseSubTickScene = interactivePacing && s_cachedInstValid
+          && g_playback.tick == lastSceneTick && sceneTickKnown
+          && sceneTick == s_cachedInstTick && resolvedSceneTick == s_cachedInstResolvedTick
+          && g_demoSessionGeneration == s_cachedInstSessionGen
+          && entitySnapshotStatus == tf2::native::EntitySnapshotQueryStatus::Available
+          && modelRenderRequests.size() == s_cachedInstReqSize
+          && demoNetworkSummary.modelPrecache.size() == s_cachedInstPrecacheSize
+          && !outlineChanged && !attachLoadReady && !viewModelLoadReady && !observerChanged;
+        if (canReuseSubTickScene) {
+          for (auto& inst : s_cachedModelInstances) {
+            const std::size_t idx = inst.entityIndex;
+            const bool wasInterp = (idx < interpolatedPoseSlots.size() && interpolatedPoseSlots[idx] != 0u)
+                || (idx < packedInterpolatedSlots.size() && packedInterpolatedSlots[idx] != 0u);
+            if (wasInterp && idx < currentEntityStates.size()) {
+              inst.transform = entityFieldCache.transform(idx);
+            }
+          }
+        } else {
+          s_cachedModelInstances = buildGuarded();
+          s_cachedInstSessionGen = g_demoSessionGeneration;
+          s_cachedInstTick = sceneTickKnown ? sceneTick : -2;
+          s_cachedInstResolvedTick = resolvedSceneTick;
+          s_cachedInstReqSize = modelRenderRequests.size();
+          s_cachedInstPrecacheSize = demoNetworkSummary.modelPrecache.size();
+          s_cachedInstValid = sceneTickKnown
+            && entitySnapshotStatus == tf2::native::EntitySnapshotQueryStatus::Available;
+        }
+        const auto& modelInstances = s_cachedModelInstances;
         // Map actors use the current snapshot's model and skin, not a historic
         // asset reference at the same entity slot. Their meshes share the map
         // residency allowance, leaving the player/held-weapon budgets intact.
@@ -95,9 +140,34 @@
         static std::unordered_set<std::size_t> mapNetworkEntities;
         static std::vector<tf2::native::EntityModelDrawInstance> mapNetworkDraws;
         static std::unordered_map<std::size_t, std::size_t> sapperParents;
-        mapNetworkEntities.clear();
-        mapNetworkDraws.clear();
-        sapperParents.clear();
+        static std::uint64_t s_mapNetScratchSessionGen = 0;
+        if (s_mapNetScratchSessionGen != g_demoSessionGeneration) {
+          s_mapNetScratchSessionGen = g_demoSessionGeneration;
+          mapNetworkEntities.clear();
+          mapNetworkDraws.clear();
+          sapperParents.clear();
+          mapNetworkEntities.reserve(128);
+          mapNetworkDraws.reserve(128);
+          sapperParents.reserve(16);
+        }
+        static std::uint64_t s_cachedMapNetTickGen = 0;
+        static std::int32_t s_cachedMapNetTick = -2;
+        static bool s_cachedMapNetIdPass = false;
+        static bool s_cachedMapNetDaLight = false;
+        static bool s_cachedMapNetValid = false;
+        bool mapNetInterpTouched = false;
+        if (canReuseSubTickScene && s_cachedMapNetValid
+            && s_cachedMapNetTickGen == g_demoSessionGeneration
+            && s_cachedMapNetTick == sceneTick
+            && s_cachedMapNetDaLight == g_cliLightingPresetDa) {
+          for (const auto slot : mapNetworkEntities) {
+            if ((slot < interpolatedPoseSlots.size() && interpolatedPoseSlots[slot] != 0u)
+                || (slot < packedInterpolatedSlots.size() && packedInterpolatedSlots[slot] != 0u)) {
+              mapNetInterpTouched = true;
+              break;
+            }
+          }
+        }
         // T62: the entity-id capture pass (view 9) measures bodies by their id
         // colour. Every instance that carries no id -- map models, BSP static
         // props, cosmetics -- is submitted with its OWN palette colour, which for
@@ -124,6 +194,12 @@
             const char* suffix, std::int64_t fallback) {
           return readMapIntFast(state, suffix, fallback);
         };
+        const bool reuseMapNet = canReuseSubTickScene && s_cachedMapNetValid
+          && s_cachedMapNetTickGen == g_demoSessionGeneration
+          && s_cachedMapNetTick == sceneTick
+          && s_cachedMapNetIdPass == idPassWithholdsProps
+          && s_cachedMapNetDaLight == g_cliLightingPresetDa
+          && !mapNetInterpTouched;
         #include "main_frame_map_props.h"
         animationStats.hasObservedTick = true;
         animationStats.lastObservedTick = sceneTick;
@@ -236,21 +312,57 @@
         // decision, not a reading. Everything below is the director's input and
         // output: the snapshot reduced to player rows, the demo's own observer
         // handle, the wall clock, and the focus the renderer must use.
-        spectateSlots.clear();
-        spectateSlots.reserve(currentEntityStates.size());
-        for (std::size_t slotIndex = 0; slotIndex < currentEntityStates.size(); ++slotIndex) {
-          const auto& slotState = currentEntityStates[slotIndex];
-          tf2::native::SpectateSlot slot;
-          slot.entityIndex = static_cast<std::int32_t>(slotIndex);
-          if (slotState.classId >= 0
-              && static_cast<std::size_t>(slotState.classId) < demoNetworkSummary.serverClassSchemas.size()) {
-            slot.isPlayer = demoNetworkSummary.serverClassSchemas[static_cast<std::size_t>(slotState.classId)]
-              .name.find("Player") != std::string::npos;
+        static std::vector<std::uint8_t> s_isPlayerClassId;
+        static std::vector<std::uint8_t> s_isMedigunClassId;
+        static std::uint64_t s_classMaskSessionGen = 0;
+        static std::size_t s_classMaskSchemaSize = 0;
+        if (s_classMaskSessionGen != g_demoSessionGeneration
+            || s_classMaskSchemaSize != demoNetworkSummary.serverClassSchemas.size()) {
+          s_classMaskSessionGen = g_demoSessionGeneration;
+          s_classMaskSchemaSize = demoNetworkSummary.serverClassSchemas.size();
+          s_isPlayerClassId.assign(s_classMaskSchemaSize, 0u);
+          s_isMedigunClassId.assign(s_classMaskSchemaSize, 0u);
+          bool anyMedigun = false;
+          for (std::size_t ci = 0; ci < s_classMaskSchemaSize; ++ci) {
+            const auto& cn = demoNetworkSummary.serverClassSchemas[ci].name;
+            if (cn.find("Player") != std::string::npos) s_isPlayerClassId[ci] = 1u;
+            if (cn.find("Medigun") != std::string::npos || cn.find("medigun") != std::string::npos) {
+              s_isMedigunClassId[ci] = 1u;
+              anyMedigun = true;
+            }
           }
-          if (!slot.isPlayer && g_workspaceCameraEnabled) {
-            spectateSlots.push_back(slot);
+          if (!anyMedigun) s_isMedigunClassId.clear();
+        }
+        static std::uint64_t s_spectateFastGen = 0;
+        const bool spectateInPlace = g_workspaceCameraEnabled
+          && s_spectateFastGen == g_demoSessionGeneration
+          && spectateSlots.size() == currentEntityStates.size();
+        if (!spectateInPlace) {
+          spectateSlots.resize(currentEntityStates.size());
+          for (std::size_t si = 0; si < spectateSlots.size(); ++si) {
+            spectateSlots[si] = tf2::native::SpectateSlot{};
+            spectateSlots[si].entityIndex = static_cast<std::int32_t>(si);
+          }
+          s_spectateFastGen = g_demoSessionGeneration;
+        }
+        const std::size_t spectateLoopLimit = (spectateInPlace && canReuseSubTickScene)
+          ? (std::min)(currentEntityStates.size(), static_cast<std::size_t>(35u))
+          : currentEntityStates.size();
+        for (std::size_t slotIndex = 0; slotIndex < spectateLoopLimit; ++slotIndex) {
+          const auto& slotState = currentEntityStates[slotIndex];
+          const bool isPl = slotState.classId >= 0
+            && static_cast<std::size_t>(slotState.classId) < s_isPlayerClassId.size()
+            && s_isPlayerClassId[static_cast<std::size_t>(slotState.classId)] != 0u;
+          if (!isPl && g_workspaceCameraEnabled) {
+            if (spectateSlots[slotIndex].isPlayer) {
+              spectateSlots[slotIndex] = tf2::native::SpectateSlot{};
+              spectateSlots[slotIndex].entityIndex = static_cast<std::int32_t>(slotIndex);
+            }
             continue;
           }
+          tf2::native::SpectateSlot slot;
+          slot.entityIndex = static_cast<std::int32_t>(slotIndex);
+          slot.isPlayer = isPl;
           // A7: read spectate scalars and transform from the shared packed cache.
           const auto& packedFields = entityFieldCache.fields(slotIndex);
           slot.hasHealth = packedFields.hasSpectateHealth;
@@ -280,7 +392,7 @@
                 demoNetworkSummary, slotIndex, sceneTick, &sceneDormantByIndex, &currentEntityStates)) {
             slot.hasOrigin = false;
           }
-          spectateSlots.push_back(slot);
+          spectateSlots[slotIndex] = slot;
         }
         spectateDirectorHandle = 0;
         if (demoNetworkSummary.lastViewEntity >= 0
@@ -322,9 +434,12 @@
             cachedWorkspaceRosterTick = resolvedSceneTick;
             cachedWorkspaceRosterTarget = curSpecTarget;
             cachedWorkspaceRosterMode = curSpecMode;
+            const std::int32_t rosterServerTick = sceneTickKnown
+              ? sceneTick : (resolvedSceneTick >= 0 ? resolvedSceneTick : g_playback.tick);
             const auto roster = tf2::native::mapOverviewBuildInput(currentEntityStates,
-              demoNetworkSummary, demoHeader.mapName, 0, 0, g_playback.tick, g_playback.tickRate);
-            const auto medigunUbers = tf2::native::buildMedigunUberMap(currentEntityStates);
+              demoNetworkSummary, demoHeader.mapName, 0, 0, rosterServerTick, g_playback.tickRate,
+              &g_recordingClassification);
+            const auto medigunUbers = tf2::native::buildMedigunUberMap(currentEntityStates, s_isMedigunClassId.empty() ? nullptr : &s_isMedigunClassId);
             for (const auto& player : roster.players) {
               tf2::native::D2dPlayerRow row;
               row.entity = player.entity;
@@ -458,7 +573,12 @@
               };
               std::int32_t next = -1;
               if (g_workspaceDeathView == WorkspaceDeathView::Killer && death->attackerKnown) {
-                const auto deathServerTick = death->serverTick + (sceneTick - entryTick);
+                // MatchTimelineKill::serverTick retains demo_header event.tick (entry tick);
+                // map via packetServerTicks so pauses/drops between death and sceneTick don't skew userinfo lookup.
+                std::int32_t deathServerTick = death->serverTick + (sceneTick - entryTick);
+                (void)tf2::native::lookupPacketServerTick(
+                  demoNetworkSummary.packetServerTicks, demoNetworkSummary.packetServerTickKnown,
+                  demoNetworkSummary.firstDataEntryTick, death->serverTick, deathServerTick);
                 for (const auto& info : tf2::native::userInfosAtTick(demoNetworkSummary, deathServerTick)) {
                   if (info.userId == static_cast<std::uint32_t>(death->attackerUserid)
                       && observable(info.entityIndex)) {
@@ -508,9 +628,17 @@
         // not in this frame". Skipping inside the loop could only prove that the
         // instances we skipped were the ones we skipped.
         static std::vector<tf2::native::ModelInstance> drawCandidates;
+        static std::uint64_t s_drawCandSessionGen = 0;
+        if (s_drawCandSessionGen != g_demoSessionGeneration) {
+          s_drawCandSessionGen = g_demoSessionGeneration;
+          drawCandidates.clear();
+          drawCandidates.reserve(256);
+        }
         drawCandidates.clear();
-        std::string corpseSignature;
-        std::string cameraSignature;
+        static std::string corpseSignature;
+        static std::string cameraSignature;
+        corpseSignature.clear();
+        cameraSignature.clear();
         drawCandidates.reserve(modelInstances.size());
         for (const auto& candidate : modelInstances) {
           // T81: the relay camera stands in one player's eye; that player's body
@@ -553,10 +681,21 @@
         // The union hide set's two sources are part of the change key: a pane whose
         // eye moved off a body changes this line even when the instance count it
         // removed happens to be the same as last frame's.
-        const std::string cameraKey = cameraSignature + '|'
-          + std::to_string(g_spectateCameraHiddenEntity) + ','
-          + std::to_string(g_pane1CameraHiddenEntity);
+        static std::string cameraKey;
+        cameraKey.clear();
+        cameraKey.append(cameraSignature);
+        cameraKey.push_back('|');
+        cameraKey.append(std::to_string(g_spectateCameraHiddenEntity));
+        cameraKey.push_back(',');
+        cameraKey.append(std::to_string(g_pane1CameraHiddenEntity));
         static std::string lastCameraKey;
+        static std::string lastCorpseSignature;
+        static std::uint64_t lastFilterSessionGen = 0;
+        if (lastFilterSessionGen != g_demoSessionGeneration) {
+          lastFilterSessionGen = g_demoSessionGeneration;
+          lastCameraKey.clear();
+          lastCorpseSignature.clear();
+        }
         if (cameraKey != lastCameraKey) {
           lastCameraKey = cameraKey;
           traceFmt("scene: cameraFilter removed=%zu indices=%s candidates=%zu submitted=%zu hidden0=%d hidden1=%d",
@@ -566,7 +705,6 @@
             static_cast<int>(g_spectateCameraHiddenEntity),
             static_cast<int>(g_pane1CameraHiddenEntity));
         }
-        static std::string lastCorpseSignature;
         if (corpseSignature != lastCorpseSignature) {
           lastCorpseSignature = corpseSignature;
           traceFmt("scene: corpseFilter removed=%zu indices=%s candidates=%zu submitted=%zu",
@@ -754,8 +892,37 @@
         };
         static std::unordered_map<std::int32_t, HeldWeapon> heldByPlayer;
         static std::unordered_set<std::int32_t> heldWeaponEntities;
-        heldByPlayer.clear();
-        heldWeaponEntities.clear();
+        static std::uint64_t s_heldScratchSessionGen = 0;
+        if (s_heldScratchSessionGen != g_demoSessionGeneration) {
+          s_heldScratchSessionGen = g_demoSessionGeneration;
+          heldByPlayer.clear();
+          heldWeaponEntities.clear();
+          heldByPlayer.reserve(48);
+          heldWeaponEntities.reserve(64);
+        }
+        static std::uint64_t s_attachReuseGen = 0;
+        static std::int32_t s_attachReuseTick = -2;
+        static bool s_attachReuseWeaponOn = false;
+        static bool s_attachReuseCosmOn = false;
+        static bool s_attachReuseValid = false;
+        static std::size_t s_attachReuseCosmExamined = 0;
+        static std::size_t s_attachReuseCosmRenderable = 0;
+        static std::size_t s_attachReuseCosmWorldRenderable = 0;
+        static std::size_t s_attachReuseCosmNoOwnerBody = 0;
+        static std::size_t s_attachReuseCosmNoMesh = 0;
+        static std::size_t s_attachReuseCosmDemand = 0;
+        static std::size_t s_attachReuseCosmTemplateRefused = 0;
+        static std::size_t s_attachReuseCosmBudget = 0;
+        const bool canReuseSubTickAttach = canReuseSubTickScene && s_attachReuseValid
+          && !attachLoadReady && pendingSceneAttach.empty()
+          && s_attachReuseGen == g_demoSessionGeneration
+          && s_attachReuseTick == resolvedSceneTick
+          && s_attachReuseWeaponOn == playerWeaponAttachEnabled
+          && s_attachReuseCosmOn == tf2::native::main_internal::g_cliCosmetics;
+        if (!canReuseSubTickAttach) {
+          heldByPlayer.clear();
+          heldWeaponEntities.clear();
+        }
         std::size_t attachRefused = 0;
         std::size_t attachNoHoldPoint = 0;
         std::size_t attachNoWorldMesh = 0;
@@ -828,6 +995,13 @@
         static std::int32_t cachedWeaponLookupTick = -2;
         static std::size_t cachedWeaponLookupPrecacheCount = 0;
         static std::unordered_map<int, tf2::native::PlayerWeaponLookup> cachedWeaponLookups;
+        static std::uint64_t cachedWeaponLookupSessionGen = 0;
+        if (cachedWeaponLookupSessionGen != g_demoSessionGeneration) {
+          cachedWeaponLookupSessionGen = g_demoSessionGeneration;
+          cachedWeaponLookupTick = -2;
+          cachedWeaponLookupPrecacheCount = 0;
+          cachedWeaponLookups.clear();
+        }
         if (cachedWeaponLookupTick != resolvedSceneTick
             || cachedWeaponLookupPrecacheCount != demoNetworkSummary.modelPrecache.size()) {
           cachedWeaponLookups.clear();
@@ -842,7 +1016,7 @@
               demoNetworkSummary.serverClassSchemas, playerIdx, demoNetworkSummary.modelPrecache));
           return res.first->second;
         };
-        if (playerWeaponAttachEnabled) {
+        if (playerWeaponAttachEnabled && !canReuseSubTickAttach) {
           auto& rankedHolders = scratchRankedHolders;
           rankedHolders.clear();
           for (std::size_t idx = 0; idx < drawCandidates.size(); ++idx) {
@@ -990,9 +1164,11 @@
         auto& cosmeticsByOwner = scratchCosmeticsByOwner;
         auto& cosmeticItemsByOwner = scratchCosmeticItemsByOwner;
         auto& cosmeticOwnedEntities = scratchCosmeticOwnedEntities;
-        cosmeticsByOwner.clear();
-        cosmeticItemsByOwner.clear();
-        cosmeticOwnedEntities.clear();
+        if (!canReuseSubTickAttach) {
+          cosmeticsByOwner.clear();
+          cosmeticItemsByOwner.clear();
+          cosmeticOwnedEntities.clear();
+        }
         std::size_t cosmeticExamined = 0;
         // renderable is the TABLE's count and includes rows task-40 routes to the
         // view-model pass; worldRenderable is the subset this stage may touch. The
@@ -1036,11 +1212,170 @@
           return value.find("%s") != std::string::npos
             || value.find('%') != std::string::npos;
         };
-        #include "main_frame_cosmetics.h"
+        if (canReuseSubTickAttach) {
+          cosmeticExamined = s_attachReuseCosmExamined;
+          cosmeticRenderable = s_attachReuseCosmRenderable;
+          cosmeticWorldRenderable = s_attachReuseCosmWorldRenderable;
+          cosmeticNoOwnerBody = s_attachReuseCosmNoOwnerBody;
+          cosmeticNoMesh = s_attachReuseCosmNoMesh;
+          cosmeticDemand = s_attachReuseCosmDemand;
+          cosmeticTemplateRefused = s_attachReuseCosmTemplateRefused;
+          cosmeticBudget = s_attachReuseCosmBudget;
+          propBudget = (propBudget > cosmeticBudget) ? (propBudget - cosmeticBudget) : 0;
+        } else {
+          #include "main_frame_cosmetics.h"
+          s_attachReuseGen = g_demoSessionGeneration;
+          s_attachReuseTick = resolvedSceneTick;
+          s_attachReuseWeaponOn = playerWeaponAttachEnabled;
+          s_attachReuseCosmOn = tf2::native::main_internal::g_cliCosmetics;
+          s_attachReuseCosmExamined = cosmeticExamined;
+          s_attachReuseCosmRenderable = cosmeticRenderable;
+          s_attachReuseCosmWorldRenderable = cosmeticWorldRenderable;
+          s_attachReuseCosmNoOwnerBody = cosmeticNoOwnerBody;
+          s_attachReuseCosmNoMesh = cosmeticNoMesh;
+          s_attachReuseCosmDemand = cosmeticDemand;
+          s_attachReuseCosmTemplateRefused = cosmeticTemplateRefused;
+          s_attachReuseCosmBudget = cosmeticBudget;
+          s_attachReuseValid = pendingSceneAttach.empty() && sceneTickResolved;
+        }
         const double sm5T3 = pacingNowMs();
         sm5AttachMs = sm5T3 - sm5T2;
+        // Map-placed ammo/health pack respawn tracker (TF2 game time: 10.0s, reset on round start).
+        struct MapPickupEventRow {
+          std::int32_t tick = -1;
+          std::int32_t userId = -1;
+          bool isAmmo = false;
+          bool isHealth = false;
+        };
+        static const void* cachedPickupDemoPtr = nullptr;
+        static std::size_t cachedPickupEventCount = static_cast<std::size_t>(-1);
+        static std::uint64_t cachedPickupSessionGen = 0;
+        static std::vector<MapPickupEventRow> cachedPickupEvents;
+        static std::vector<std::int32_t> cachedRoundStartTicks;
+        struct PickupHideWindow {
+          std::int32_t startTick = -1;
+          std::int32_t endTick = -1;
+        };
+        static std::unordered_map<std::uint16_t, PickupHideWindow> mapPickupHideWindows;
+        static std::int32_t lastPickupTrackerTick = -1;
+        const void* pickupDemoPtr = demoNetworkSummary.gameEvents.empty()
+          ? nullptr : static_cast<const void*>(demoNetworkSummary.gameEvents.data());
+        if (cachedPickupSessionGen != g_demoSessionGeneration
+            || cachedPickupDemoPtr != pickupDemoPtr
+            || cachedPickupEventCount != demoNetworkSummary.gameEvents.size()) {
+          cachedPickupSessionGen = g_demoSessionGeneration;
+          cachedPickupDemoPtr = pickupDemoPtr;
+          cachedPickupEventCount = demoNetworkSummary.gameEvents.size();
+          cachedPickupEvents.clear();
+          cachedRoundStartTicks.clear();
+          mapPickupHideWindows.clear();
+          lastPickupTrackerTick = -1;
+          for (const auto& ev : demoNetworkSummary.gameEvents) {
+            if (ev.name == "teamplay_round_start") {
+              cachedRoundStartTicks.push_back(ev.tick);
+            } else if (ev.name == "item_pickup") {
+              std::string itemName;
+              std::int32_t uid = -1;
+              for (const auto& f : ev.fields) {
+                if (f.first == "item") itemName = f.second;
+                else if (f.first == "userid") uid = static_cast<std::int32_t>(std::strtol(f.second.c_str(), nullptr, 10));
+              }
+              const bool isAmmo = itemName.rfind("ammopack_", 0) == 0;
+              const bool isHealth = itemName.rfind("medkit_", 0) == 0 || itemName == "tf_health_pack";
+              if ((isAmmo || isHealth) && uid > 0) {
+                cachedPickupEvents.push_back(MapPickupEventRow{ev.tick, uid, isAmmo, isHealth});
+              }
+            }
+          }
+        }
+        if (sceneTickKnown) {
+          if (lastPickupTrackerTick >= 0 && sceneTick < lastPickupTrackerTick) {
+            mapPickupHideWindows.clear();
+          }
+          lastPickupTrackerTick = sceneTick;
+          const double pickupTickRate = g_playback.tickRate > 0.0 ? g_playback.tickRate : 66.6666667;
+          const std::int32_t respawnTicks = static_cast<std::int32_t>(std::lround(10.0 * pickupTickRate));
+          // Latest round start at or before sceneTick resets all map pickups.
+          std::int32_t latestRoundStart = -1;
+          for (const std::int32_t rs : cachedRoundStartTicks) {
+            if (rs <= sceneTick && rs > latestRoundStart) latestRoundStart = rs;
+          }
+          // Record newly observed item_pickup events whose player is near a map pickup entity.
+          const std::int32_t matchWindowTicks = static_cast<std::int32_t>(std::lround(0.45 * pickupTickRate));
+          auto itEv = std::lower_bound(cachedPickupEvents.begin(), cachedPickupEvents.end(),
+            sceneTick - matchWindowTicks,
+            [](const MapPickupEventRow& row, std::int32_t t) { return row.tick < t; });
+          for (; itEv != cachedPickupEvents.end() && itEv->tick <= sceneTick; ++itEv) {
+            if (itEv->tick < latestRoundStart) continue;
+            std::int32_t pickerEntity = -1;
+            for (const auto& info : tf2::native::userInfosAtTick(demoNetworkSummary, itEv->tick)) {
+              if (info.userId == static_cast<std::uint32_t>(itEv->userId)) {
+                pickerEntity = info.entityIndex;
+                break;
+              }
+            }
+            if (pickerEntity <= 0 || static_cast<std::size_t>(pickerEntity) >= spectateSlots.size()
+                || !spectateSlots[static_cast<std::size_t>(pickerEntity)].hasOrigin) {
+              continue;
+            }
+            const auto& pOrig = spectateSlots[static_cast<std::size_t>(pickerEntity)].origin;
+            std::uint16_t bestEnt = 0;
+            float bestDist2 = 140.0f * 140.0f;
+            bool foundBest = false;
+            for (const auto& cand : drawCandidates) {
+              if (!cand.transform.hasOrigin) continue;
+              const bool candAmmo = cand.className.rfind("CItemAmmoPack", 0) == 0;
+              const bool candHealth = cand.className.rfind("CItemHealthKit", 0) == 0;
+              if ((itEv->isAmmo && !candAmmo) || (itEv->isHealth && !candHealth)) continue;
+              const float dx = cand.transform.origin[0] - pOrig[0];
+              const float dy = cand.transform.origin[1] - pOrig[1];
+              const float dz = cand.transform.origin[2] - pOrig[2];
+              const float d2 = dx * dx + dy * dy + dz * dz;
+              if (d2 < bestDist2) {
+                bestDist2 = d2;
+                bestEnt = cand.entityIndex;
+                foundBest = true;
+              }
+            }
+            if (foundBest) {
+              auto& win = mapPickupHideWindows[bestEnt];
+              if (itEv->tick > win.startTick) {
+                win.startTick = itEv->tick;
+                win.endTick = itEv->tick + respawnTicks;
+              }
+            }
+          }
+          // Prune expired or pre-round-start windows.
+          for (auto itW = mapPickupHideWindows.begin(); itW != mapPickupHideWindows.end(); ) {
+            if (sceneTick < itW->second.startTick || sceneTick >= itW->second.endTick
+                || itW->second.startTick < latestRoundStart) {
+              itW = mapPickupHideWindows.erase(itW);
+            } else {
+              ++itW;
+            }
+          }
+          if (!mapPickupHideWindows.empty() && !mapNetworkDraws.empty()) {
+            const auto removedBegin = std::remove_if(mapNetworkDraws.begin(), mapNetworkDraws.end(),
+              [&](const tf2::native::EntityModelDrawInstance& d) {
+                return d.entityIndex >= 0
+                  && mapPickupHideWindows.count(static_cast<std::uint16_t>(d.entityIndex)) != 0;
+              });
+            mapNetworkDraws.erase(removedBegin, mapNetworkDraws.end());
+            mapNetworkSubmitted = std::min(mapNetworkSubmitted, mapNetworkDraws.size());
+          }
+        }
         for (const auto& instance : drawCandidates) {
           if (mapNetworkEntities.count(instance.entityIndex)) continue;
+          const bool isMapRespawnPickup = instance.className.rfind("CItemAmmoPack", 0) == 0
+            || instance.className.rfind("CItemHealthKit", 0) == 0;
+          if (isMapRespawnPickup) {
+            if (!tf2::native::entityDormantShouldDraw(sceneDormantByIndex, instance.entityIndex)) {
+              continue;
+            }
+            if (mapPickupHideWindows.count(instance.entityIndex) != 0) {
+              continue;
+            }
+          }
           if (tf2::native::main_internal::g_cliProjectileModels
               && tf2::native::isProjectileTrackClass(instance.className)) continue;
           if (!instance.transform.hasOrigin) continue;
@@ -1315,7 +1650,56 @@
             // T105/task-37 Half B: the player's own leaf bake. The origin is the
             // entity's, not the eye's -- a model is lit where it stands, and the
             // eye can be a view-height above the floor in a different leaf.
-            resolveLeafCube(draw.origin[0], draw.origin[1], draw.origin[2], draw);
+            {
+              struct EntityLeafCache {
+                std::uint64_t gen = 0;
+                bool daLight = false;
+                bool valid = false;
+                float x = 0.0f, y = 0.0f, z = 0.0f;
+                bool hasLeafCube = false;
+                int leafCubeIndex = -1;
+                bool daSunVisible = false;
+                tf2::native::EntityLeafCubeAbsence absence{};
+                float color[6][3] = {};
+              };
+              static std::array<EntityLeafCache, 2048> s_entityLeafCache{};
+              const std::size_t eIdx = static_cast<std::size_t>(instance.entityIndex);
+              bool leafHit = false;
+              if (eIdx < s_entityLeafCache.size()) {
+                const auto& lc = s_entityLeafCache[eIdx];
+                if (lc.valid && lc.gen == g_demoSessionGeneration && lc.daLight == g_cliLightingPresetDa) {
+                  const float ldx = draw.origin[0] - lc.x;
+                  const float ldy = draw.origin[1] - lc.y;
+                  const float ldz = draw.origin[2] - lc.z;
+                  if (ldx * ldx + ldy * ldy + ldz * ldz <= 1.0f) {
+                    draw.hasLeafCube = lc.hasLeafCube;
+                    draw.leafCubeIndex = lc.leafCubeIndex;
+                    draw.leafCubePoint[0] = draw.origin[0];
+                    draw.leafCubePoint[1] = draw.origin[1];
+                    draw.leafCubePoint[2] = draw.origin[2];
+                    draw.daSunVisible = lc.daSunVisible;
+                    draw.leafCubeAbsence = lc.absence;
+                    if (lc.hasLeafCube) std::memcpy(draw.leafCubeColor, lc.color, sizeof(draw.leafCubeColor));
+                    leafHit = true;
+                  }
+                }
+              }
+              if (!leafHit) {
+                resolveLeafCube(draw.origin[0], draw.origin[1], draw.origin[2], draw);
+                if (eIdx < s_entityLeafCache.size()) {
+                  auto& lc = s_entityLeafCache[eIdx];
+                  lc.gen = g_demoSessionGeneration;
+                  lc.daLight = g_cliLightingPresetDa;
+                  lc.x = draw.origin[0]; lc.y = draw.origin[1]; lc.z = draw.origin[2];
+                  lc.hasLeafCube = draw.hasLeafCube;
+                  lc.leafCubeIndex = draw.leafCubeIndex;
+                  lc.daSunVisible = draw.daSunVisible;
+                  lc.absence = draw.leafCubeAbsence;
+                  if (draw.hasLeafCube) std::memcpy(lc.color, draw.leafCubeColor, sizeof(lc.color));
+                  lc.valid = true;
+                }
+              }
+            }
             // N17 item 3: the player's bodygroup selector. m_nBody picks which
             // model of each bodypart group to draw; it was read only for map
             // models, so every subgroup of a player body drew at once. The model's
@@ -1364,6 +1748,11 @@
                   std::vector<int> items;
                 };
                 static std::unordered_map<int, CachedOwnedWeapons> s_ownedWeaponCache;
+                static std::uint64_t s_ownedWeaponSessionGen = 0;
+                if (s_ownedWeaponSessionGen != g_demoSessionGeneration) {
+                  s_ownedWeaponSessionGen = g_demoSessionGeneration;
+                  s_ownedWeaponCache.clear();
+                }
                 auto& cachedOwned = s_ownedWeaponCache[entity];
                 if (cachedOwned.tick != resolvedSceneTick || cachedOwned.weaponEnt != weapon.weaponEntityIndex) {
                   cachedOwned.tick = resolvedSceneTick;
@@ -1477,19 +1866,37 @@
             //   Mini-Crit / Jarate (16,19,24) -> golden-yellow tint
             if (player && !budgetDeferred && instance.entityIndex > 0
                 && static_cast<std::size_t>(instance.entityIndex) < currentEntityStates.size()) {
+              struct CachedPlayerCond {
+                std::uint64_t gen = 0;
+                std::int32_t tick = -2;
+                std::uint32_t bits[4] = {0u, 0u, 0u, 0u};
+              };
+              static std::array<CachedPlayerCond, 64> s_playerCondCache{};
               std::uint32_t pCond[4] = {0u, 0u, 0u, 0u};
-              const auto& pProps = currentEntityStates[static_cast<std::size_t>(instance.entityIndex)].properties;
-              for (const auto& [pk, pv] : pProps) {
-                if (pv.type != tf2::native::SendPropType::Int) continue;
-                const std::uint32_t bits = static_cast<std::uint32_t>(pv.intValue & 0xFFFFFFFFll);
-                const auto hasSuffix = [&](const char* suf, std::size_t len) {
-                  return pk == suf || (pk.size() > len + 1 && pk[pk.size() - len - 1] == '.'
-                    && pk.compare(pk.size() - len, len, suf) == 0);
-                };
-                if (hasSuffix("m_nPlayerCond", 13) || hasSuffix("_condition_bits", 15)) pCond[0] |= bits;
-                else if (hasSuffix("m_nPlayerCondEx", 15)) pCond[1] |= bits;
-                else if (hasSuffix("m_nPlayerCondEx2", 16)) pCond[2] |= bits;
-                else if (hasSuffix("m_nPlayerCondEx3", 16)) pCond[3] |= bits;
+              const std::size_t pSlot = static_cast<std::size_t>(instance.entityIndex);
+              if (pSlot < s_playerCondCache.size()
+                  && s_playerCondCache[pSlot].gen == g_demoSessionGeneration
+                  && s_playerCondCache[pSlot].tick == resolvedSceneTick) {
+                std::memcpy(pCond, s_playerCondCache[pSlot].bits, sizeof(pCond));
+              } else {
+                const auto& pProps = currentEntityStates[pSlot].properties;
+                for (const auto& [pk, pv] : pProps) {
+                  if (pv.type != tf2::native::SendPropType::Int) continue;
+                  const std::uint32_t bits = static_cast<std::uint32_t>(pv.intValue & 0xFFFFFFFFll);
+                  const auto hasSuffix = [&](const char* suf, std::size_t len) {
+                    return pk == suf || (pk.size() > len + 1 && pk[pk.size() - len - 1] == '.'
+                      && pk.compare(pk.size() - len, len, suf) == 0);
+                  };
+                  if (hasSuffix("m_nPlayerCond", 13) || hasSuffix("_condition_bits", 15)) pCond[0] |= bits;
+                  else if (hasSuffix("m_nPlayerCondEx", 15)) pCond[1] |= bits;
+                  else if (hasSuffix("m_nPlayerCondEx2", 16)) pCond[2] |= bits;
+                  else if (hasSuffix("m_nPlayerCondEx3", 16)) pCond[3] |= bits;
+                }
+                if (pSlot < s_playerCondCache.size()) {
+                  s_playerCondCache[pSlot].gen = g_demoSessionGeneration;
+                  s_playerCondCache[pSlot].tick = resolvedSceneTick;
+                  std::memcpy(s_playerCondCache[pSlot].bits, pCond, sizeof(pCond));
+                }
               }
               const auto hasCondBit = [&](std::uint32_t b) {
                 return b < 128u && ((pCond[b / 32u] >> (b % 32u)) & 1u) != 0u;
@@ -1689,6 +2096,15 @@
               }
               weaponPoseFamily = tf2::native::resolveWeaponPoseFamily(
                 instance.modelPath, poseWeapon.weaponClassName, weaponPoseFamily);
+              // Hauling a built Sentry/Dispenser/Teleporter switches Engineer onto BUILDING_DEPLOYED.
+              if (instance.modelPath == "models/player/engineer.mdl"
+                  && static_cast<std::size_t>(instance.entityIndex) < currentEntityStates.size()) {
+                const auto* carrying = tf2::native::findPropertyCandidate(
+                  currentEntityStates[static_cast<std::size_t>(instance.entityIndex)], "m_bCarryingObject");
+                if (carrying && carrying->type == tf2::native::SendPropType::Int && carrying->intValue != 0) {
+                  weaponPoseFamily = "building_deployed";
+                }
+              }
               const bool demoGrenadeReload = instance.modelPath == "models/player/demo.mdl"
                 && (poseWeapon.weaponClassName == "CTFGrenadeLauncher"
                   || poseWeapon.weaponClassName == "CTFCannon");
@@ -1697,13 +2113,29 @@
               const bool scoutPistolReload = instance.modelPath == "models/player/scout.mdl"
                 && (poseWeapon.weaponClassName == "CTFPistol_Scout"
                   || poseWeapon.weaponClassName == "CTFPistol_ScoutSecondary");
+              const bool engineerShotgunReload = instance.modelPath == "models/player/engineer.mdl"
+                && weaponPoseFamily == "primary";
+              const bool engineerPistolReload = instance.modelPath == "models/player/engineer.mdl"
+                && poseWeapon.weaponClassName.rfind("CTFPistol", 0) == 0;
               const bool soldierRocketReload = instance.modelPath == "models/player/soldier.mdl"
                 && (poseWeapon.weaponClassName.rfind("CTFRocketLauncher", 0) == 0
                   || poseWeapon.weaponClassName == "CTFParticleCannon");
+              const bool familyHasNoReload = weaponPoseFamily == "melee"
+                || weaponPoseFamily == "melee_allclass"
+                || weaponPoseFamily == "pda"
+                || weaponPoseFamily == "building"
+                || weaponPoseFamily == "building_deployed"
+                || (instance.modelPath == "models/player/engineer.mdl"
+                    && (weaponPoseFamily == "item1" || weaponPoseFamily == "item2"));
+              const bool engineerNoAttackFallback = instance.modelPath == "models/player/engineer.mdl"
+                && (weaponPoseFamily == "item1" || weaponPoseFamily == "building"
+                    || weaponPoseFamily == "building_deployed");
               PlayerSequenceChoice& choice = playerSequenceChoices[
                 instance.modelPath + weaponPoseFamily + (soldierRocketReload ? ":rocket" : "")
                 + (demoGrenadeReload ? ":grenade" : "")
-                + (stickyReload ? ":sticky" : "") + (scoutPistolReload ? ":pistol" : "")];
+                + (stickyReload ? ":sticky" : "") + (scoutPistolReload ? ":pistol" : "")
+                + (engineerShotgunReload ? ":engshotgun" : "")
+                + (engineerPistolReload ? ":engpistol" : "")];
               if (!choice.resolved) {
                 choice.resolved = true;
                 choice.idle = choosePlayerAnimationSequence(*binding, false, &choice.idleLabel);
@@ -1838,6 +2270,13 @@
                   usePose("crouch_walk_" + family, choice.crouchMoving, choice.crouchMovingLabel);
                   usePose(family + "_aimmatrix_idle", choice.aimIdle, choice.aimIdleLabel);
                   usePose(family + "_aimmatrix_run", choice.aimMoving, choice.aimMovingLabel);
+                  // engineer.mdl ships BUILDING_DEPLOYED_aimmatrix_idle without _run; avoid PRIMARY_aimmatrix_run bleed.
+                  if (family == "building_deployed" && choice.aimIdle >= 0
+                      && choice.aimMovingLabel.rfind("BUILDING_DEPLOYED_", 0) != 0
+                      && choice.aimMovingLabel.rfind("building_deployed_", 0) != 0) {
+                    choice.aimMoving = choice.aimIdle;
+                    choice.aimMovingLabel = choice.aimIdleLabel;
+                  }
                 }
                 choice.attackPrimary = tf2::native::choosePlayerActionSequence(
                   binding->anims.sequences.size(), labelAt, frameCountAt,
@@ -1851,20 +2290,25 @@
                   if (famAttack >= 0) {
                     choice.attackPrimary = famAttack;
                     choice.attackPrimaryLabel = famAttackLabel;
+                  } else if (engineerNoAttackFallback) {
+                    choice.attackPrimary = -1;
+                    choice.attackPrimaryLabel.clear();
                   }
                 }
-                choice.reloadStart = tf2::native::choosePlayerActionSequence(
-                  binding->anims.sequences.size(), labelAt, frameCountAt,
-                  tf2::native::PlayerActionKind::ReloadStart, usableActionAt,
-                  &choice.reloadStartLabel);
-                choice.reloadLoop = tf2::native::choosePlayerActionSequence(
-                  binding->anims.sequences.size(), labelAt, frameCountAt,
-                  tf2::native::PlayerActionKind::ReloadLoop, usableActionAt,
-                  &choice.reloadLoopLabel);
-                choice.reloadEnd = tf2::native::choosePlayerActionSequence(
-                  binding->anims.sequences.size(), labelAt, frameCountAt,
-                  tf2::native::PlayerActionKind::ReloadEnd, usableActionAt,
-                  &choice.reloadEndLabel);
+                if (!familyHasNoReload) {
+                  choice.reloadStart = tf2::native::choosePlayerActionSequence(
+                    binding->anims.sequences.size(), labelAt, frameCountAt,
+                    tf2::native::PlayerActionKind::ReloadStart, usableActionAt,
+                    &choice.reloadStartLabel);
+                  choice.reloadLoop = tf2::native::choosePlayerActionSequence(
+                    binding->anims.sequences.size(), labelAt, frameCountAt,
+                    tf2::native::PlayerActionKind::ReloadLoop, usableActionAt,
+                    &choice.reloadLoopLabel);
+                  choice.reloadEnd = tf2::native::choosePlayerActionSequence(
+                    binding->anims.sequences.size(), labelAt, frameCountAt,
+                    tf2::native::PlayerActionKind::ReloadEnd, usableActionAt,
+                    &choice.reloadEndLabel);
+                }
                 // §19.1: the stance-aware picks, made once per model beside the
                 // standing ones. The source state machine commits to a stance
                 // family before it consults any clip ([S] tf_playeranimstate.cpp:
@@ -1885,9 +2329,11 @@
                   choice.swimAttackDeployed = swimAction(ActionKind::AttackPrimary, swimFamily, true);
                   choice.swimMelee = swimAction(ActionKind::AttackMelee,
                     tf2::native::sequenceLabelHasToken(swimFamily, "melee") ? swimFamily : "melee");
-                  choice.swimReloadStart = swimAction(ActionKind::ReloadStart, swimFamily);
-                  choice.swimReloadLoop = swimAction(ActionKind::ReloadLoop, swimFamily);
-                  choice.swimReloadEnd = swimAction(ActionKind::ReloadEnd, swimFamily);
+                  if (!familyHasNoReload) {
+                    choice.swimReloadStart = swimAction(ActionKind::ReloadStart, swimFamily);
+                    choice.swimReloadLoop = swimAction(ActionKind::ReloadLoop, swimFamily);
+                    choice.swimReloadEnd = swimAction(ActionKind::ReloadEnd, swimFamily);
+                  }
                   if (instance.modelPath == "models/player/scout.mdl") {
                     choice.scoutBallThrow = tf2::native::chooseExactPlayerSequence(
                       binding->anims.sequences.size(), labelAt, frameCountAt, "throw_fire", nullptr);
@@ -1922,20 +2368,25 @@
                     if (famCrouch >= 0) {
                       choice.attackPrimaryCrouched = famCrouch;
                       choice.attackPrimaryCrouchedLabel = famCrouchLabel;
+                    } else if (engineerNoAttackFallback) {
+                      choice.attackPrimaryCrouched = -1;
+                      choice.attackPrimaryCrouchedLabel.clear();
                     }
                   }
-                  choice.reloadStartCrouched = tf2::native::choosePlayerActionSequence(
-                    binding->anims.sequences.size(), labelAt, frameCountAt,
-                    tf2::native::PlayerActionKind::ReloadStart, usableActionAt,
-                    &choice.reloadStartCrouchedLabel, true);
-                  choice.reloadLoopCrouched = tf2::native::choosePlayerActionSequence(
-                    binding->anims.sequences.size(), labelAt, frameCountAt,
-                    tf2::native::PlayerActionKind::ReloadLoop, usableActionAt,
-                    &choice.reloadLoopCrouchedLabel, true);
-                  choice.reloadEndCrouched = tf2::native::choosePlayerActionSequence(
-                    binding->anims.sequences.size(), labelAt, frameCountAt,
-                    tf2::native::PlayerActionKind::ReloadEnd, usableActionAt,
-                    &choice.reloadEndCrouchedLabel, true);
+                  if (!familyHasNoReload) {
+                    choice.reloadStartCrouched = tf2::native::choosePlayerActionSequence(
+                      binding->anims.sequences.size(), labelAt, frameCountAt,
+                      tf2::native::PlayerActionKind::ReloadStart, usableActionAt,
+                      &choice.reloadStartCrouchedLabel, true);
+                    choice.reloadLoopCrouched = tf2::native::choosePlayerActionSequence(
+                      binding->anims.sequences.size(), labelAt, frameCountAt,
+                      tf2::native::PlayerActionKind::ReloadLoop, usableActionAt,
+                      &choice.reloadLoopCrouchedLabel, true);
+                    choice.reloadEndCrouched = tf2::native::choosePlayerActionSequence(
+                      binding->anims.sequences.size(), labelAt, frameCountAt,
+                      tf2::native::PlayerActionKind::ReloadEnd, usableActionAt,
+                      &choice.reloadEndCrouchedLabel, true);
+                  }
                   if (soldierRocketReload) {
                     const auto rocketReload = [&](const char* label, std::string& selectedLabel) {
                       const auto sequence = tf2::native::chooseExactPlayerSequence(
@@ -1951,7 +2402,8 @@
                     choice.reloadLoopAirborne = rocketReload("ReloadAirwalk_PRIMARY_loop", choice.reloadLoopAirborneLabel);
                     choice.reloadEndAirborne = rocketReload("ReloadAirwalk_PRIMARY_end", choice.reloadEndAirborneLabel);
                   }
-                  if (demoGrenadeReload || stickyReload || scoutPistolReload) {
+                  if (demoGrenadeReload || stickyReload || scoutPistolReload
+                      || engineerShotgunReload || engineerPistolReload) {
                     const auto pickReload = [&](const char* wanted, std::string& selectedLabel) {
                       const auto sequence = tf2::native::chooseExactPlayerSequence(
                         binding->anims.sequences.size(), labelAt, frameCountAt, wanted, nullptr);
@@ -1959,7 +2411,44 @@
                       selectedLabel = usable ? labelAt(static_cast<std::size_t>(sequence)) : "";
                       return usable ? sequence : -1;
                     };
-                    if (scoutPistolReload) {
+                    if (engineerShotgunReload) {
+                      choice.reloadStart = pickReload("ReloadStand_PRIMARY", choice.reloadStartLabel);
+                      if (choice.reloadStart < 0) choice.reloadStart = pickReload("layer_reload_arms_PRIMARY", choice.reloadStartLabel);
+                      choice.reloadLoop = pickReload("a_PRIMARY_reload_loop", choice.reloadLoopLabel);
+                      if (choice.reloadLoop < 0) choice.reloadLoop = pickReload("layer_reload_arms_PRIMARY_loop", choice.reloadLoopLabel);
+                      choice.reloadEnd = pickReload("PRIMARY_reload_end", choice.reloadEndLabel);
+                      if (choice.reloadEnd < 0) choice.reloadEnd = pickReload("layer_reload_arms_PRIMARY_end", choice.reloadEndLabel);
+                      choice.reloadStartCrouched = pickReload("ReloadCrouch_PRIMARY", choice.reloadStartCrouchedLabel);
+                      if (choice.reloadStartCrouched < 0) choice.reloadStartCrouched = pickReload("PRIMARY_reloadcrouch", choice.reloadStartCrouchedLabel);
+                      choice.reloadLoopCrouched = pickReload("a_PRIMARY_reloadcrouch_loop", choice.reloadLoopCrouchedLabel);
+                      if (choice.reloadLoopCrouched < 0) choice.reloadLoopCrouched = pickReload("b_PRIMARY_reloadcrouch_loop", choice.reloadLoopCrouchedLabel);
+                      choice.reloadEndCrouched = pickReload("reloadcrouch_PRIMARY_end", choice.reloadEndCrouchedLabel);
+                      choice.reloadStartAirborne = pickReload("PRIMARY_reload_airwalk", choice.reloadStartAirborneLabel);
+                      choice.reloadLoopAirborne = pickReload("PRIMARY_reload_airwalk_loop", choice.reloadLoopAirborneLabel);
+                      choice.reloadEndAirborne = pickReload("PRIMARY_reload_airwalk_end", choice.reloadEndAirborneLabel);
+                      std::string swimLabel;
+                      choice.swimReloadStart = pickReload("ReloadSwim_PRIMARY", swimLabel);
+                      if (choice.swimReloadStart < 0) choice.swimReloadStart = pickReload("PRIMARY_reload_swim", swimLabel);
+                      choice.swimReloadLoop = pickReload("PRIMARY_reload_swim_loop", swimLabel);
+                      choice.swimReloadEnd = pickReload("PRIMARY_reload_swim_end", swimLabel);
+                    } else if (engineerPistolReload) {
+                      choice.reloadStart = pickReload("layer_reload_standing_arms_SECONDARY", choice.reloadStartLabel);
+                      if (choice.reloadStart < 0) choice.reloadStart = pickReload("ReloadStand_SECONDARY", choice.reloadStartLabel);
+                      choice.reloadStartCrouched = pickReload("layer_reload_crouch_arms_SECONDARY", choice.reloadStartCrouchedLabel);
+                      if (choice.reloadStartCrouched < 0) choice.reloadStartCrouched = pickReload("ReloadCrouch_SECONDARY", choice.reloadStartCrouchedLabel);
+                      choice.reloadStartAirborne = pickReload("layer_reload_airwalk_arms_SECONDARY", choice.reloadStartAirborneLabel);
+                      if (choice.reloadStartAirborne < 0) choice.reloadStartAirborne = pickReload("ReloadAirwalk_SECONDARY", choice.reloadStartAirborneLabel);
+                      std::string swimLabel;
+                      choice.swimReloadStart = pickReload("ReloadSwim_SECONDARY", swimLabel);
+                      choice.reloadLoop = choice.reloadLoopCrouched = choice.reloadLoopAirborne = choice.swimReloadLoop = -1;
+                      choice.reloadEnd = choice.reloadEndCrouched = choice.reloadEndAirborne = choice.swimReloadEnd = -1;
+                      choice.reloadLoopLabel.clear();
+                      choice.reloadLoopCrouchedLabel.clear();
+                      choice.reloadLoopAirborneLabel.clear();
+                      choice.reloadEndLabel.clear();
+                      choice.reloadEndCrouchedLabel.clear();
+                      choice.reloadEndAirborneLabel.clear();
+                    } else if (scoutPistolReload) {
                       choice.reloadStart = pickReload("layer_reload_standing_arms_secondary", choice.reloadStartLabel);
                       if (choice.reloadStart < 0) {
                         choice.reloadStart = pickReload("ReloadStand_SECONDARY", choice.reloadStartLabel);
@@ -2003,7 +2492,7 @@
                       choice.swimReloadLoop = pickReload("a_PRIMARY_swim_reload_loop", swimLabel);
                       choice.swimReloadEnd = pickReload("a_PRIMARY_swim_reload_end", swimLabel);
                     }
-                  } else if (!weaponPoseFamily.empty()) {
+                  } else if (!weaponPoseFamily.empty() && !familyHasNoReload) {
                     const auto famReload = tf2::native::pickFamilyReloadSequences(
                       binding->anims.sequences.size(), labelAt, frameCountAt, usableActionAt, weaponPoseFamily);
                     if (famReload.standStart >= 0) {
@@ -2048,10 +2537,12 @@
                   // made once per model, guarded by the same layer flag, and -1
                   // when the model ships no deployed attack clip, in which case
                   // gestureClipFor keeps the standing pick.
-                  choice.attackPrimaryDeployed = tf2::native::choosePlayerActionSequence(
-                    binding->anims.sequences.size(), labelAt, frameCountAt,
-                    tf2::native::PlayerActionKind::AttackPrimary, usableActionAt,
-                    &choice.attackPrimaryDeployedLabel, false, true);
+                  if (instance.modelPath != "models/player/engineer.mdl") {
+                    choice.attackPrimaryDeployed = tf2::native::choosePlayerActionSequence(
+                      binding->anims.sequences.size(), labelAt, frameCountAt,
+                      tf2::native::PlayerActionKind::AttackPrimary, usableActionAt,
+                      &choice.attackPrimaryDeployedLabel, false, true);
+                  }
                   // T122: the windup family, picked by needle because the table
                   // spells the windup per stance (heavy-sequences.txt:139-149) and
                   // the needle is the only token they share. The count is derived
@@ -2117,22 +2608,24 @@
               // resolved yet -- which is why a standing body stayed at cycle 0.
               const float tickRate = static_cast<float>(g_playback.tickRate);
               const auto animationSlot = static_cast<std::size_t>(instance.entityIndex);
+              const bool isPovRecording =
+                  g_recordingClassification.kind == tf2::native::DemoRecordingKind::Pov;
               const bool usesInterpolatedOrigin = animationSlot < interpolatedPoseSlots.size()
                   && (interpolatedPoseSlots[animationSlot] & kInterpolatedOrigin) != 0;
               // The position sampled at the scene tick and its locomotion clock
               // must advance together, even while other properties use a checkpoint.
               const std::int32_t locomotionTick = usesInterpolatedOrigin ? sceneTick : resolvedSceneTick;
               const bool useSpeedWindow = usesInterpolatedOrigin && animationClockSample.known;
-              const double animationTick = useSpeedWindow
+              const double animationTick = animationClockSample.known
                 ? animationClockSample.tick : static_cast<double>(locomotionTick);
-              const bool interpolationChanged = runtime.hasLastOrigin
+              const bool interpolationChanged = !isPovRecording && runtime.hasLastOrigin
                   && usesInterpolatedOrigin != runtime.lastOriginInterpolated;
               if (!useSequenceTransitions || sceneRequestId != 0 || interpolationChanged) {
                 runtime.sequenceTransition = {};
               }
-              const bool speedTimebaseChanged = runtime.hasLastOrigin
+              const bool speedTimebaseChanged = !isPovRecording && runtime.hasLastOrigin
                   && useSpeedWindow != runtime.lastOriginFractional;
-              const bool motionJump = useSpeedWindow && sceneRequestId != 0;
+              const bool motionJump = sceneRequestId != 0;
               const bool continuousMotion = runtime.hasLastOrigin && !interpolationChanged
                   && !speedTimebaseChanged && !motionJump;
               float speed = 0.0f;
@@ -2150,9 +2643,9 @@
                 const double distance = usesInterpolatedOrigin
                     ? std::hypot(dx, dy) : std::sqrt(dx * dx + dy * dy + dz * dz);
                 speed = static_cast<float>(distance * static_cast<double>(tickRate) / elapsedTicks);
-                const bool invalidMotion = usesInterpolatedOrigin
-                    && (!std::isfinite(speed) || speed > g_entityInterpLimits.playerSpeedLimit
-                        || elapsedTicks > g_entityInterpLimits.maxGapTicks);
+                const bool invalidMotion = !std::isfinite(speed)
+                    || (usesInterpolatedOrigin && (speed > g_entityInterpLimits.playerSpeedLimit
+                        || elapsedTicks > g_entityInterpLimits.maxGapTicks));
                 if (invalidMotion) {
                   speed = 0.0f;
                   runtime.clock.hasPrevious = false;
@@ -2170,12 +2663,12 @@
                   runtime.hasHeading = true;
                   runtime.headingDegrees = static_cast<float>(bodyHeadingDegrees);
                 }
-                if (useSpeedWindow && !invalidMotion && tickRate > 0.0f) {
+                if ((useSpeedWindow || isPovRecording) && !invalidMotion && tickRate > 0.0f) {
                   speed = runtime.speedWindow.advance(distance, elapsedTicks / tickRate);
                 }
               } else {
                 const bool sameSample = continuousMotion && animationTick == runtime.lastOriginTick;
-                if (!sameSample && (useSpeedWindow || runtime.lastOriginFractional)) {
+                if (!sameSample && (motionJump || useSpeedWindow || runtime.lastOriginFractional || isPovRecording)) {
                   runtime.speedWindow.clear();
                 }
                 // Redrawing the same sample or pausing without a seek retains its speed.
@@ -2708,6 +3201,11 @@
                   // answers "did this entity's layered state change since it was
                   // last reported".
                   static std::unordered_map<std::uint16_t, std::string> lastTracedDriveState;
+                  static std::uint64_t lastTracedDriveSessionGen = 0;
+                  if (lastTracedDriveSessionGen != g_demoSessionGeneration) {
+                    lastTracedDriveSessionGen = g_demoSessionGeneration;
+                    lastTracedDriveState.clear();
+                  }
                   const std::uint16_t traceEntity = instance.entityIndex;
                   const auto traced = lastTracedDriveState.find(traceEntity);
                   if (traced == lastTracedDriveState.end() || traced->second != layerName) {
@@ -2746,7 +3244,8 @@
               if (playerAirAnimationEnabled) {
                 using Phase = tf2::native::PlayerAirPhase;
                 const Phase previous = runtime.air.phase;
-                const Phase phase = runtime.air.update(resolvedSceneTick,
+                const std::int32_t airUpdateTick = isPovRecording ? locomotionTick : resolvedSceneTick;
+                const Phase phase = runtime.air.update(airUpdateTick,
                   signals.hasFlags && alive && sceneTickResolved && !swimming, (signals.flags & 1) != 0,
                   sceneRequestId != 0 || interpolationChanged, tickRate);
                 std::int32_t airSequence = -1;
@@ -2976,8 +3475,9 @@
                 const auto playerEvents = playerAnimationEvents.find(instance.entityIndex);
                 if (!tf2::native::main_internal::g_cliGestureLayer
                     && playerEvents != playerAnimationEvents.end()) {
+                  const std::int32_t actionSampleTick = isPovRecording ? locomotionTick : resolvedSceneTick;
                   const auto eventAfterTick = std::upper_bound(playerEvents->second.begin(),
-                    playerEvents->second.end(), resolvedSceneTick,
+                    playerEvents->second.end(), actionSampleTick,
                     [](std::int32_t tick, const tf2::native::PlayerAnimEventSample* event) {
                       return tick < event->tick;
                     });
@@ -3011,7 +3511,7 @@
                         const double durationTicks = actionAnim.fps > 0.0f
                           ? static_cast<double>(actionAnim.frameCount) / actionAnim.fps * tickRate : 0.0;
                         const double elapsedTicks = std::max(0,
-                          resolvedSceneTick - event.tick);
+                          actionSampleTick - event.tick);
                         if (durationTicks > 0.0 && std::isfinite(durationTicks)
                             && (action == tf2::native::PlayerActionKind::ReloadLoop
                                 || elapsedTicks < durationTicks)) {
@@ -3122,6 +3622,17 @@
                         instance.modelPath, weaponPoseFamily, tickRate,
                         playerIsAirborne);
                     };
+                    // Fast-forward ancient gesture events when entering view or jumping forward so old
+                    // weapon events do not replay against whatever weapon the player holds now.
+                    if (!runtime.gestureHasLastTick || resolvedSceneTick > runtime.gestureLastTick + 128) {
+                      const std::int32_t minGestureTick = resolvedSceneTick - 128;
+                      while (runtime.gestureEventCursor
+                          < static_cast<std::int32_t>(gestureEvents->second.size())
+                          && gestureEvents->second[static_cast<std::size_t>(
+                               runtime.gestureEventCursor)]->tick < minGestureTick) {
+                        ++runtime.gestureEventCursor;
+                      }
+                    }
                     while (runtime.gestureEventCursor
                         < static_cast<std::int32_t>(gestureEvents->second.size())
                         && gestureEvents->second[static_cast<std::size_t>(
@@ -3255,21 +3766,33 @@
                       const auto& weapState = currentEntityStates[static_cast<std::size_t>(poseWeapon.weaponEntityIndex)];
                       std::int32_t reloadMode = 0;
                       bool inReload = false;
+                      bool hasReloadStateNet = false;
                       std::int32_t clip1 = -1;
+                      float nextPrimaryAttack = -1.0f;
                       if (const auto* rmProp = tf2::native::findPropertyCandidate(weapState, "m_iReloadMode")) {
-                        if (rmProp->type == tf2::native::SendPropType::Int) reloadMode = static_cast<std::int32_t>(rmProp->intValue);
+                        if (rmProp->type == tf2::native::SendPropType::Int) {
+                          reloadMode = static_cast<std::int32_t>(rmProp->intValue);
+                          hasReloadStateNet = true;
+                        }
                       }
                       if (const auto* irProp = tf2::native::findPropertyCandidate(weapState, "m_bInReload")) {
-                        if (irProp->type == tf2::native::SendPropType::Int) inReload = irProp->intValue != 0;
+                        if (irProp->type == tf2::native::SendPropType::Int) {
+                          inReload = irProp->intValue != 0;
+                          hasReloadStateNet = true;
+                        }
                       }
                       if (const auto* clProp = tf2::native::findPropertyCandidate(weapState, "m_iClip1")) {
                         if (clProp->type == tf2::native::SendPropType::Int) clip1 = static_cast<std::int32_t>(clProp->intValue);
+                      }
+                      if (const auto* npaProp = tf2::native::findPropertyCandidate(weapState, "m_flNextPrimaryAttack")) {
+                        if (npaProp->type == tf2::native::SendPropType::Float) nextPrimaryAttack = npaProp->x;
                       }
                       if (poseWeapon.weaponEntityIndex != runtime.reloadSyncWeapon) {
                         runtime.reloadSyncWeapon = poseWeapon.weaponEntityIndex;
                         runtime.reloadSyncMode = 0;
                         runtime.reloadSyncInReload = false;
                         runtime.reloadSyncClip = clip1;
+                        runtime.reloadSyncNextPrimaryAttack = nextPrimaryAttack;
                       }
                       const bool slotActive = tf2::native::gestureSlotActive(
                         runtime.gesture, tf2::native::GestureSlot::AttackAndReload, resolvedSceneTick);
@@ -3283,33 +3806,44 @@
                         && clip1 < runtime.reloadSyncClip
                         && !(slotActive && currentAct == tf2::native::GestureActivity::AttackPrimary
                              && runtime.gesture.slots[static_cast<std::size_t>(tf2::native::GestureSlot::AttackAndReload)].startTick >= resolvedSceneTick - 2);
-                      if (firedByClipDrop) {
+                      const bool isMeleePoseWeapon = tf2::native::isMeleeWeaponClassName(poseWeapon.weaponClassName);
+                      const bool firedByMeleeNextAttack = isMeleePoseWeapon
+                        && nextPrimaryAttack > 0.0f
+                        && runtime.reloadSyncNextPrimaryAttack > 0.0f
+                        && nextPrimaryAttack > runtime.reloadSyncNextPrimaryAttack + 0.05f
+                        && !(slotActive && currentAct == tf2::native::GestureActivity::AttackPrimary
+                             && runtime.gesture.slots[static_cast<std::size_t>(tf2::native::GestureSlot::AttackAndReload)].startTick >= resolvedSceneTick - 3);
+                      if (firedByClipDrop || firedByMeleeNextAttack) {
+                        if (firedByMeleeNextAttack) gestureMeleeWeapon = true;
                         tf2::native::applyGestureEvent(runtime.gesture, resolvedSceneTick,
                           tf2::native::kAnimEventAttackPrimary, gestureContext,
                           gestureClipFor(tf2::native::GestureActivity::AttackPrimary, gestureContext.stance()));
                       }
-                      if (reloadMode == 1 && runtime.reloadSyncMode != 1 && !inReloadAct) {
-                        tf2::native::applyGestureEvent(runtime.gesture, resolvedSceneTick,
-                          tf2::native::kAnimEventReload, gestureContext,
-                          gestureClipFor(tf2::native::GestureActivity::Reload, gestureContext.stance()));
-                      } else if ((reloadMode == 2 || inReload)
-                          && (!inReloadAct || (clip1 > runtime.reloadSyncClip && runtime.reloadSyncClip >= 0 && !slotActive))) {
-                        tf2::native::applyGestureEvent(runtime.gesture, resolvedSceneTick,
-                          tf2::native::kAnimEventReloadLoop, gestureContext,
-                          gestureClipFor(tf2::native::GestureActivity::ReloadLoop, gestureContext.stance()));
-                      } else if (reloadMode == 3 && runtime.reloadSyncMode != 3 && currentAct != tf2::native::GestureActivity::ReloadEnd) {
-                        tf2::native::applyGestureEvent(runtime.gesture, resolvedSceneTick,
-                          tf2::native::kAnimEventReloadEnd, gestureContext,
-                          gestureClipFor(tf2::native::GestureActivity::ReloadEnd, gestureContext.stance()));
-                      } else if (reloadMode == 0 && !inReload && slotActive
-                          && (currentAct == tf2::native::GestureActivity::Reload
-                            || currentAct == tf2::native::GestureActivity::ReloadLoop)
-                          && resolvedSceneTick - runtime.gesture.slots[static_cast<std::size_t>(tf2::native::GestureSlot::AttackAndReload)].startTick >= 3) {
-                        tf2::native::resetGestureSlot(runtime.gesture, tf2::native::GestureSlot::AttackAndReload);
+                      if (hasReloadStateNet) {
+                        if (reloadMode == 1 && runtime.reloadSyncMode != 1 && !inReloadAct) {
+                          tf2::native::applyGestureEvent(runtime.gesture, resolvedSceneTick,
+                            tf2::native::kAnimEventReload, gestureContext,
+                            gestureClipFor(tf2::native::GestureActivity::Reload, gestureContext.stance()));
+                        } else if ((reloadMode == 2 || inReload)
+                            && (!inReloadAct || (clip1 > runtime.reloadSyncClip && runtime.reloadSyncClip >= 0 && !slotActive))) {
+                          tf2::native::applyGestureEvent(runtime.gesture, resolvedSceneTick,
+                            tf2::native::kAnimEventReloadLoop, gestureContext,
+                            gestureClipFor(tf2::native::GestureActivity::ReloadLoop, gestureContext.stance()));
+                        } else if (reloadMode == 3 && runtime.reloadSyncMode != 3 && currentAct != tf2::native::GestureActivity::ReloadEnd) {
+                          tf2::native::applyGestureEvent(runtime.gesture, resolvedSceneTick,
+                            tf2::native::kAnimEventReloadEnd, gestureContext,
+                            gestureClipFor(tf2::native::GestureActivity::ReloadEnd, gestureContext.stance()));
+                        } else if (reloadMode == 0 && !inReload && slotActive
+                            && (currentAct == tf2::native::GestureActivity::Reload
+                              || currentAct == tf2::native::GestureActivity::ReloadLoop)
+                            && resolvedSceneTick - runtime.gesture.slots[static_cast<std::size_t>(tf2::native::GestureSlot::AttackAndReload)].startTick >= 3) {
+                          tf2::native::resetGestureSlot(runtime.gesture, tf2::native::GestureSlot::AttackAndReload);
+                        }
                       }
                       runtime.reloadSyncMode = reloadMode;
                       runtime.reloadSyncInReload = inReload;
                       if (clip1 >= 0) runtime.reloadSyncClip = clip1;
+                      if (nextPrimaryAttack > 0.0f) runtime.reloadSyncNextPrimaryAttack = nextPrimaryAttack;
                     }
                     runtime.gestureLastTick = resolvedSceneTick;
                     runtime.gestureHasLastTick = true;
@@ -3317,7 +3851,7 @@
                   const tf2::native::GestureFrame gestureFrame =
                     tf2::native::advanceGestureLayer(runtime.gesture, resolvedSceneTick,
                       smoothStvAnimation ? static_cast<float>(std::clamp(
-                        animationClockSample.tick - resolvedSceneTick, 0.0, 1.0)) : 0.0f);
+                        animationClockSample.tick - resolvedSceneTick, 0.0, 4.0)) : 0.0f);
                   using GestureSlot = tf2::native::GestureSlot;
                   const auto& jump = gestureFrame.slots[static_cast<std::size_t>(GestureSlot::Jump)];
                   if (jump.active && jump.activity == tf2::native::GestureActivity::DoubleJump
@@ -3389,6 +3923,11 @@
                       request.action.interpolateCycle = smoothStvAnimation;
                     }
                     static std::unordered_map<std::uint16_t, std::string> lastGestureTrace;
+                    static std::uint64_t lastGestureTraceSessionGen = 0;
+                    if (lastGestureTraceSessionGen != g_demoSessionGeneration) {
+                      lastGestureTraceSessionGen = g_demoSessionGeneration;
+                      lastGestureTrace.clear();
+                    }
                     std::string gestureKey = std::string(
                       tf2::native::gestureSlotName(top)) + ":"
                       + tf2::native::gestureActivityName(topSlot.activity) + ":"
@@ -3461,11 +4000,13 @@
               && heldByPlayer.count(static_cast<std::int32_t>(instance.entityIndex)) != 0;
             bool attachReady = false;
             tf2::native::EntityModelDrawInstance attachDraw;
-            std::vector<std::array<float, 12>> ownerBoneModelMatrices;
+            static thread_local std::vector<std::array<float, 12>> ownerBoneModelMatrices;
+            ownerBoneModelMatrices.clear();
             // task-41: the cosmetic instances this body carries, built inside the
             // pose block (they need the body's sampled bone frames) and pushed
             // after the body's own draw below.
-            std::vector<tf2::native::EntityModelDrawInstance> cosmeticDraws;
+            static thread_local std::vector<tf2::native::EntityModelDrawInstance> cosmeticDraws;
+            cosmeticDraws.clear();
             // task-41: a body can be DRAWN and still have no bone table this
             // instance may ride -- no animation binding at all, bind pose, or the
             // mutation control that samples the pose and withholds the matrices.
@@ -3487,23 +4028,56 @@
               // PERF-2: throttle bone pose evaluation to every 2nd tick for distant non-observed 3P players (>1600 HU).
               const auto perfRtIt = playerAnimationRuntimes.find(static_cast<std::int32_t>(instance.entityIndex));
               bool perfReuseSample = false;
-              if (!poseCheckTrace && !captureAirAnimation && !tickPhasePure
-                  && perfRtIt != playerAnimationRuntimes.end()
+              if (perfRtIt != playerAnimationRuntimes.end()
                   && !perfRtIt->second.cachedSample.skinMatrices.empty()
-                  && perfRtIt->second.cachedSampleSequence == request.sequence
-                  && ((static_cast<std::uint64_t>(resolvedSceneTick) + instance.entityIndex) & 1u) != 0u) {
-                const float pdx = instance.transform.origin[0] - worldVisCameraEye[0]; const float pdy = instance.transform.origin[1] - worldVisCameraEye[1]; const float pdz = instance.transform.origin[2] - worldVisCameraEye[2];
-                if ((pdx * pdx + pdy * pdy + pdz * pdz) > 1600.0f * 1600.0f) perfReuseSample = true;
+                  && perfRtIt->second.cachedSampleBinding == binding
+                  && perfRtIt->second.cachedSampleSequence == request.sequence) {
+                if (canReuseSubTickScene
+                    && (!sequenceTransition || sequenceTransition->outgoing.empty())
+                    && perfRtIt->second.cachedSampleTick == resolvedSceneTick
+                    && std::fabs(perfRtIt->second.cachedSampleCycle - request.cycle) < 1e-6f
+                    && request.action.sequence < 0
+                    && request.jumpAction.sequence < 0
+                    && perfRtIt->second.cachedSampleActionSeq == request.action.sequence
+                    && perfRtIt->second.cachedSampleJumpSeq == request.jumpAction.sequence
+                    && perfRtIt->second.cachedSampleWeaponHandle == request.weaponHandle
+                    && perfRtIt->second.cachedSampleBlendCount == request.blendLayerCount
+                    && std::memcmp(&perfRtIt->second.cachedSamplePose, &request.pose, sizeof(request.pose)) == 0) {
+                  perfReuseSample = true;
+                } else if (!poseCheckTrace && !captureAirAnimation && !tickPhasePure
+                    && g_playback.speed >= 0.99
+                    && ((static_cast<std::uint64_t>(resolvedSceneTick) + instance.entityIndex) & 1u) != 0u) {
+                  const float pdx = instance.transform.origin[0] - worldVisCameraEye[0]; const float pdy = instance.transform.origin[1] - worldVisCameraEye[1]; const float pdz = instance.transform.origin[2] - worldVisCameraEye[2];
+                  if ((pdx * pdx + pdy * pdy + pdz * pdz) > 1600.0f * 1600.0f) perfReuseSample = true;
+                }
               }
               tf2::native::AnimationSampleResult freshSample;
+              bool storedInRuntimeCache = false;
               if (!perfReuseSample) {
                 freshSample = tf2::native::buildAnimationSkinMatrices(binding, request, sequenceTransition, sequenceTransitionSeconds);
                 if (perfRtIt != playerAnimationRuntimes.end() && !freshSample.bindPose && !freshSample.skinMatrices.empty()) {
-                  perfRtIt->second.cachedSample = freshSample;
+                  perfRtIt->second.cachedSample = std::move(freshSample);
                   perfRtIt->second.cachedSampleSequence = request.sequence;
+                  perfRtIt->second.cachedSampleTick = resolvedSceneTick;
+                  perfRtIt->second.cachedSampleBinding = binding;
+                  perfRtIt->second.cachedSampleCycle = request.cycle;
+                  perfRtIt->second.cachedSampleActionSeq = request.action.sequence;
+                  perfRtIt->second.cachedSampleJumpSeq = request.jumpAction.sequence;
+                  perfRtIt->second.cachedSampleWeaponHandle = request.weaponHandle;
+                  perfRtIt->second.cachedSampleBlendCount = request.blendLayerCount;
+                  perfRtIt->second.cachedSamplePose = request.pose;
+                  storedInRuntimeCache = true;
                 }
               }
-              const auto& sampled = perfReuseSample ? perfRtIt->second.cachedSample : freshSample;
+              const auto& sampled = (perfReuseSample || storedInRuntimeCache) ? perfRtIt->second.cachedSample : freshSample;
+              if (instance.entityIndex > 0 && instance.entityIndex <= 33
+                  && binding != nullptr && !sampled.boneModelMatrices.empty()
+                  && s_liveRagdollCaptures[instance.entityIndex].capturedTick != sceneTick) {
+                auto& cap = s_liveRagdollCaptures[instance.entityIndex];
+                cap.binding = binding;
+                cap.boneModelMatrices = sampled.boneModelMatrices;
+                cap.capturedTick = sceneTick;
+              }
               if (poseCheckTrace && sampled.outgoingSequenceWeight > 0.0f) {
                 traceFmt("anim: transition tick=%d ent=%d seq=%d oldWeight=%.6f",
                   static_cast<int>(resolvedSceneTick), static_cast<int>(instance.entityIndex),
@@ -3511,6 +4085,11 @@
               }
               if (request.jumpAction.sequence >= 0) {
                 static std::unordered_map<std::uint16_t, int> lastJumpTrace;
+                static std::uint64_t lastJumpTraceSessionGen = 0;
+                if (lastJumpTraceSessionGen != g_demoSessionGeneration) {
+                  lastJumpTraceSessionGen = g_demoSessionGeneration;
+                  lastJumpTrace.clear();
+                }
                 const auto previous = lastJumpTrace.find(instance.entityIndex);
                 if (previous == lastJumpTrace.end() || previous->second != request.jumpAction.eventTick) {
                   lastJumpTrace[instance.entityIndex] = request.jumpAction.eventTick;
@@ -3521,6 +4100,11 @@
               }
               if (request.action.sequence >= 0) {
                 static std::unordered_map<std::int32_t, std::int64_t> lastActionTrace;
+                static std::uint64_t lastActionTraceSessionGen = 0;
+                if (lastActionTraceSessionGen != g_demoSessionGeneration) {
+                  lastActionTraceSessionGen = g_demoSessionGeneration;
+                  lastActionTrace.clear();
+                }
                 const std::int64_t signature = static_cast<std::int64_t>(request.action.eventTick) * 8
                   + request.action.event;
                 if ((poseCheckTrace && request.action.interpolateCycle)
@@ -3884,11 +4468,13 @@
                 }
 
                 std::uint64_t poseHash = 1469598103934665603ull;
-                for (const auto& matrix : sampled.skinMatrices) {
-                  for (const float value : matrix) {
-                    std::uint32_t bits = 0;
-                    std::memcpy(&bits, &value, sizeof(bits));
-                    poseHash = (poseHash ^ bits) * 1099511628211ull;
+                if (tf2::native::main_internal::traceActive()) {
+                  for (const auto& matrix : sampled.skinMatrices) {
+                    for (const float value : matrix) {
+                      std::uint32_t bits = 0;
+                      std::memcpy(&bits, &value, sizeof(bits));
+                      poseHash = (poseHash ^ bits) * 1099511628211ull;
+                    }
                   }
                 }
                 // D84-1: one digest line per drawn animated instance, only for the
@@ -4527,8 +5113,10 @@
         lastStaticPropEyeCluster = eyeCluster;
         const bool gatherStaticProps = staticPropBudget > 0 && displayMap.staticPropsAvailable;
         const std::vector<VisibleStaticProp> noStaticProps;
+        const int propQueryCluster =
+          g_recordingClassification.kind == tf2::native::DemoRecordingKind::Pov ? -1 : eyeCluster;
         const auto& visibleStaticProps = gatherStaticProps
-          ? staticPropVisibility.rank(eyeCluster, staticPropEye) : noStaticProps;
+          ? staticPropVisibility.rank(propQueryCluster, staticPropEye) : noStaticProps;
         const auto staticPropPvsRejected = gatherStaticProps
           ? displayMap.staticProps.size() - visibleStaticProps.size() : 0u;
         std::size_t staticPropDrawn = 0;
@@ -4651,65 +5239,602 @@
         traceFmt("scene: setInstances draws=%zu markers=%zu playerDraws=%zu propDraws=%zu playerBudget=%zu propBudget=%zu",
           draws.size(), fallbackMarkers.size(), playerDraws, propDraws, playerBudget, propBudget);
         {
-          // Freeze dying players at their last alive pose and fade alpha 1->0 over 0.12s.
+          // Real articulated 16-joint Verlet ragdoll physics when persistent.render.ragdolls is enabled:
+          // limbs go limp under gravity, collide per-bone with BSP floors/walls and displacement terrain,
+          // and conform naturally to the ground for 6 seconds before fading out.
+          struct RagdollJoint {
+            int renderBone = -1;
+            int childJoint = -1;
+            int parentJoint = -1;
+            float radius = 5.0f;
+            float curPos[3] = {0.0f, 0.0f, 0.0f};
+            float prevPos[3] = {0.0f, 0.0f, 0.0f};
+            float groundZ = 0.0f;
+            float groundProbeXY[2] = {0.0f, 0.0f};
+            bool hasGroundZ = false;
+            float restDir[3] = {0.0f, 0.0f, 1.0f};
+            float deathWorldRot[9] = {1,0,0, 0,1,0, 0,0,1};
+            float lastDeltaRot[9] = {1,0,0, 0,1,0, 0,0,1};
+          };
+          struct RagdollConstraint {
+            int a = -1;
+            int b = -1;
+            float restLen = 0.0f;
+            bool minOnly = false;
+          };
           struct DeadPlayerFadeEntry {
             tf2::native::EntityModelDrawInstance draw;
             std::vector<std::array<float, 16>> bones;
+            const tf2::native::AnimationBinding* binding = nullptr;
+            std::vector<std::array<float, 12>> deathBoneModelMatrices;
+            std::vector<std::array<float, 12>> localRest;
+            std::array<RagdollJoint, 16> joints{};
+            std::vector<RagdollConstraint> constraints;
+            bool articulated = false;
+            float prevOrigin[3] = {0.0f, 0.0f, 0.0f};
+            float velocity[3] = {0.0f, 0.0f, 0.0f};
+            float pos[3] = {0.0f, 0.0f, 0.0f};
+            float groundZ = 0.0f;
+            float groundProbeXY[2] = {0.0f, 0.0f};
+            float fallPitch = 0.0f;
+            float fallDir = 1.0f;
+            float calmSec = 0.0f;
             std::int32_t lastAliveTick = -1;
-            std::int32_t deathStartTick = -1;
+            double deathStartTickF = -1.0;
+            double lastSimTickF = -1.0;
+            bool hasPrevOrigin = false;
+            bool hasGroundZ = false;
             bool dying = false;
+            bool settled = false;
           };
           static std::unordered_map<std::int32_t, DeadPlayerFadeEntry> s_deadPlayerFades;
           static std::int32_t s_lastFadeTick = -1;
+          static std::uint64_t s_fadeSessionGen = 0;
+          if (s_fadeSessionGen != g_demoSessionGeneration) {
+            s_fadeSessionGen = g_demoSessionGeneration;
+            s_deadPlayerFades.clear();
+            s_lastFadeTick = -1;
+          }
           if (s_lastFadeTick >= 0 && (sceneTick < s_lastFadeTick || sceneTick - s_lastFadeTick > 66)) {
             s_deadPlayerFades.clear();
           }
           s_lastFadeTick = sceneTick;
-          std::unordered_set<std::int32_t> aliveDrawnEntities;
+          const double fadeTickRate = g_playback.tickRate > 0.0 ? g_playback.tickRate : 66.6667;
+          bool aliveDrawnEntities[34]{};
           for (const auto& d : draws) {
             if (d.entityIndex <= 0 || d.entityIndex > 33) continue;
             if (d.mapStaticProp || g_spectateDirector.hidesModel(d.entityIndex)) continue;
-            aliveDrawnEntities.insert(d.entityIndex);
+            if (aliveDrawnEntities[d.entityIndex]) continue;
+            aliveDrawnEntities[d.entityIndex] = true;
             auto& entry = s_deadPlayerFades[d.entityIndex];
-            entry.draw = d;
-            entry.bones.clear();
-            if (d.skinningEnabled && d.boneCount > 0 && d.boneOffset + d.boneCount <= entityBoneMatrices.size()) {
-              entry.bones.assign(entityBoneMatrices.begin() + d.boneOffset,
-                entityBoneMatrices.begin() + d.boneOffset + d.boneCount);
+            const bool sameTick = (entry.lastAliveTick == sceneTick && !entry.dying);
+            if (!sameTick && entry.hasPrevOrigin && entry.lastAliveTick >= 0 && sceneTick > entry.lastAliveTick) {
+              const float dt = std::max(1.0f / static_cast<float>(fadeTickRate),
+                static_cast<float>(sceneTick - entry.lastAliveTick) / static_cast<float>(fadeTickRate));
+              if (dt <= 0.35f) {
+                for (int k = 0; k < 3; ++k) {
+                  entry.velocity[k] = std::clamp((d.origin[k] - entry.prevOrigin[k]) / dt, -650.0f, 650.0f);
+                }
+              }
             }
-            entry.lastAliveTick = sceneTick;
+            for (int k = 0; k < 3; ++k) entry.prevOrigin[k] = d.origin[k];
+            entry.hasPrevOrigin = true;
+            if (!sameTick) {
+              entry.draw = d;
+              if (d.skinningEnabled && d.boneCount > 0 && d.boneOffset + d.boneCount <= entityBoneMatrices.size()) {
+                entry.bones.assign(entityBoneMatrices.begin() + d.boneOffset,
+                  entityBoneMatrices.begin() + d.boneOffset + d.boneCount);
+              } else {
+                entry.bones.clear();
+              }
+              entry.lastAliveTick = sceneTick;
+            }
             entry.dying = false;
-            entry.deathStartTick = -1;
+            entry.settled = false;
+            entry.articulated = false;
+            entry.hasGroundZ = false;
+            entry.deathStartTickF = -1.0;
+            entry.lastSimTickF = -1.0;
+            entry.fallPitch = 0.0f;
+            entry.calmSec = 0.0f;
           }
-          const double fadeTickRate = g_playback.tickRate > 0.0 ? g_playback.tickRate : 66.6667;
-          const double fadeDurationSec = 0.12;
+          const bool ragdollsEnabled = persistent.render.ragdolls;
+          const double ragdollLifeSec = ragdollsEnabled ? 6.0 : 0.12;
+          const double fadeTailSec = ragdollsEnabled ? 0.65 : 0.12;
+          constexpr int kMaxActiveRagdolls = 12;
+          const double currentRagdollTickF = animationClockSample.known
+            ? animationClockSample.tick : static_cast<double>(sceneTick);
+
+          auto probeRagdollFloorZ = [&](float px, float py, float startZ, float fallbackZ) -> float {
+            float bestZ = -1e9f;
+            bool found = false;
+            if (displayMap.valid && !displayMap.nodes.empty() && !displayMap.leaves.empty()) {
+              float z = startZ + 18.0f;
+              const float minZ = startZ - 512.0f;
+              bool wasAir = !tf2::native::bspPointIsSolid(displayMap, px, py, z);
+              for (int step = 0; step < 96 && z >= minZ; ++step) {
+                z -= 6.0f;
+                const bool solid = tf2::native::bspPointIsSolid(displayMap, px, py, z);
+                if (solid && wasAir) {
+                  float lo = z, hi = z + 6.0f;
+                  for (int bi = 0; bi < 4; ++bi) {
+                    const float mid = 0.5f * (lo + hi);
+                    if (tf2::native::bspPointIsSolid(displayMap, px, py, mid)) lo = mid;
+                    else hi = mid;
+                  }
+                  bestZ = hi;
+                  found = true;
+                  break;
+                }
+                wasAir = !solid;
+              }
+            }
+            if (displayMap.valid && !displayMap.triangles.empty()) {
+              const float topLimit = startZ + 20.0f;
+              const float botLimit = found ? (bestZ - 2.0f) : (startZ - 512.0f);
+              for (const auto& tri : displayMap.triangles) {
+                const float minX = std::min({tri.a.x, tri.b.x, tri.c.x});
+                const float maxX = std::max({tri.a.x, tri.b.x, tri.c.x});
+                if (px < minX || px > maxX) continue;
+                const float minY = std::min({tri.a.y, tri.b.y, tri.c.y});
+                const float maxY = std::max({tri.a.y, tri.b.y, tri.c.y});
+                if (py < minY || py > maxY) continue;
+                const float maxZ = std::max({tri.a.z, tri.b.z, tri.c.z});
+                if (maxZ < botLimit || std::min({tri.a.z, tri.b.z, tri.c.z}) > topLimit) continue;
+                const float v0x = tri.c.x - tri.a.x, v0y = tri.c.y - tri.a.y;
+                const float v1x = tri.b.x - tri.a.x, v1y = tri.b.y - tri.a.y;
+                const float v2x = px - tri.a.x, v2y = py - tri.a.y;
+                const float denom = v0x * v1y - v1x * v0y;
+                if (std::fabs(denom) < 1e-5f) continue;
+                const float v0z = tri.c.z - tri.a.z, v1z = tri.b.z - tri.a.z;
+                const float nx = v0y * v1z - v0z * v1y;
+                const float ny = v0z * v1x - v0x * v1z;
+                const float nLenSq = nx * nx + ny * ny + denom * denom;
+                if (nLenSq < 1e-8f || (denom * denom) < 0.20f * nLenSq) continue;
+                const float u = (v2x * v1y - v1x * v2y) / denom;
+                const float v = (v0x * v2y - v2x * v0y) / denom;
+                if (u >= -1e-4f && v >= -1e-4f && (u + v) <= 1.0001f) {
+                  const float hitZ = tri.a.z + u * (tri.c.z - tri.a.z) + v * (tri.b.z - tri.a.z);
+                  if (hitZ <= topLimit && hitZ > bestZ) {
+                    bestZ = hitZ;
+                    found = true;
+                  }
+                }
+              }
+            }
+            return found ? bestZ : fallbackZ;
+          };
+
+          auto mul3x4 = [](const std::array<float, 12>& a, const std::array<float, 12>& b) -> std::array<float, 12> {
+            std::array<float, 12> r{};
+            for (int row = 0; row < 3; ++row) {
+              const float a0 = a[row * 4 + 0], a1 = a[row * 4 + 1], a2 = a[row * 4 + 2], a3 = a[row * 4 + 3];
+              r[row * 4 + 0] = a0 * b[0] + a1 * b[4] + a2 * b[8];
+              r[row * 4 + 1] = a0 * b[1] + a1 * b[5] + a2 * b[9];
+              r[row * 4 + 2] = a0 * b[2] + a1 * b[6] + a2 * b[10];
+              r[row * 4 + 3] = a0 * b[3] + a1 * b[7] + a2 * b[11] + a3;
+            }
+            return r;
+          };
+          auto invRigid3x4 = [](const std::array<float, 12>& m) -> std::array<float, 12> {
+            std::array<float, 12> r{};
+            r[0] = m[0]; r[1] = m[4]; r[2]  = m[8];
+            r[4] = m[1]; r[5] = m[5]; r[6]  = m[9];
+            r[8] = m[2]; r[9] = m[6]; r[10] = m[10];
+            r[3]  = -(r[0] * m[3] + r[1] * m[7] + r[2]  * m[11]);
+            r[7]  = -(r[4] * m[3] + r[5] * m[7] + r[6]  * m[11]);
+            r[11] = -(r[8] * m[3] + r[9] * m[7] + r[10] * m[11]);
+            return r;
+          };
+          auto rotFromTo = [](const float a[3], const float b[3], float out[9]) {
+            const float dot = std::clamp(a[0] * b[0] + a[1] * b[1] + a[2] * b[2], -1.0f, 1.0f);
+            if (dot > 0.9999f) {
+              out[0]=1; out[1]=0; out[2]=0; out[3]=0; out[4]=1; out[5]=0; out[6]=0; out[7]=0; out[8]=1;
+              return;
+            }
+            float vx = a[1] * b[2] - a[2] * b[1];
+            float vy = a[2] * b[0] - a[0] * b[2];
+            float vz = a[0] * b[1] - a[1] * b[0];
+            const float sLen = std::sqrt(vx * vx + vy * vy + vz * vz);
+            if (sLen < 1e-5f) {
+              const float ax = std::fabs(a[0]) < 0.9f ? 1.0f : 0.0f;
+              const float ay = std::fabs(a[0]) < 0.9f ? 0.0f : 1.0f;
+              vx = a[1] * 0.0f - a[2] * ay;
+              vy = a[2] * ax - a[0] * 0.0f;
+              vz = a[0] * ay - a[1] * ax;
+              const float l = std::sqrt(vx * vx + vy * vy + vz * vz);
+              if (l > 1e-5f) { vx /= l; vy /= l; vz /= l; }
+              out[0] = 2*vx*vx - 1; out[1] = 2*vx*vy;     out[2] = 2*vx*vz;
+              out[3] = 2*vy*vx;     out[4] = 2*vy*vy - 1; out[5] = 2*vy*vz;
+              out[6] = 2*vz*vx;     out[7] = 2*vz*vy;     out[8] = 2*vz*vz - 1;
+              return;
+            }
+            const float k = (1.0f - dot) / (sLen * sLen);
+            out[0] = 1.0f + k * (-(vy*vy + vz*vz));
+            out[1] = -vz  + k * (vx * vy);
+            out[2] =  vy  + k * (vx * vz);
+            out[3] =  vz  + k * (vy * vx);
+            out[4] = 1.0f + k * (-(vx*vx + vz*vz));
+            out[5] = -vx  + k * (vy * vz);
+            out[6] = -vy  + k * (vz * vx);
+            out[7] =  vx  + k * (vz * vy);
+            out[8] = 1.0f + k * (-(vx*vx + vy*vy));
+          };
+          auto mul3x3 = [](const float a[9], const float b[9], float out[9]) {
+            for (int r = 0; r < 3; ++r) {
+              for (int c = 0; c < 3; ++c) {
+                out[r * 3 + c] = a[r * 3 + 0] * b[0 * 3 + c]
+                               + a[r * 3 + 1] * b[1 * 3 + c]
+                               + a[r * 3 + 2] * b[2 * 3 + c];
+              }
+            }
+          };
+
+          int activeRagdollCount = 0;
           for (auto it = s_deadPlayerFades.begin(); it != s_deadPlayerFades.end();) {
             const std::int32_t entIdx = it->first;
-            if (aliveDrawnEntities.count(entIdx) != 0) { ++it; continue; }
+            if (entIdx > 0 && entIdx <= 33 && aliveDrawnEntities[entIdx]) { ++it; continue; }
             const bool hiddenByCam = (g_spectateCameraHiddenEntity >= 0 && entIdx == g_spectateCameraHiddenEntity)
               || (g_paneSplit && g_pane1CameraHiddenEntity >= 0 && entIdx == g_pane1CameraHiddenEntity);
             if (hiddenByCam || !g_spectateDirector.hidesModel(entIdx)) {
               it = s_deadPlayerFades.erase(it);
               continue;
             }
-            if (!it->second.dying) {
-              it->second.dying = true;
-              it->second.deathStartTick = sceneTick;
+            auto& entry = it->second;
+            if (!entry.dying) {
+              entry.dying = true;
+              entry.settled = false;
+              entry.articulated = false;
+              entry.calmSec = 0.0f;
+              entry.deathStartTickF = currentRagdollTickF;
+              entry.lastSimTickF = currentRagdollTickF;
+              for (int k = 0; k < 3; ++k) entry.pos[k] = entry.draw.origin[k];
+              if (ragdollsEnabled) {
+                entry.groundZ = probeRagdollFloorZ(entry.pos[0], entry.pos[1], entry.pos[2], entry.pos[2]);
+                entry.groundProbeXY[0] = entry.pos[0];
+                entry.groundProbeXY[1] = entry.pos[1];
+                entry.hasGroundZ = true;
+                entry.velocity[2] = std::clamp(entry.velocity[2] + 70.0f, -450.0f, 280.0f);
+                entry.fallDir = ((entIdx + sceneTick) & 1) ? 1.0f : -1.0f;
+                entry.fallPitch = 0.0f;
+
+                const auto& cap = (entIdx > 0 && entIdx <= 33) ? s_liveRagdollCaptures[entIdx] : s_liveRagdollCaptures[0];
+                if (cap.binding != nullptr && !cap.boneModelMatrices.empty()
+                    && cap.boneModelMatrices.size() == cap.binding->poseToBone.size()
+                    && cap.boneModelMatrices.size() == entry.bones.size()) {
+                  const auto* bnd = cap.binding;
+                  auto findBone = [&](const char* primary, const char* fallback = nullptr) -> int {
+                    int idx = tf2::native::pose_upright_detail::renderBone(*bnd, primary);
+                    if (idx < 0 && fallback) idx = tf2::native::pose_upright_detail::renderBone(*bnd, fallback);
+                    return idx;
+                  };
+                  const int bIdx[16] = {
+                    findBone("bip_pelvis"),
+                    findBone("bip_spine_1", "bip_spine_0"),
+                    findBone("bip_spine_3", "bip_spine_2"),
+                    findBone("bip_head", "bip_neck"),
+                    findBone("bip_upperArm_L"), findBone("bip_lowerArm_L"), findBone("bip_hand_L"),
+                    findBone("bip_upperArm_R"), findBone("bip_lowerArm_R"), findBone("bip_hand_R"),
+                    findBone("bip_hip_L"), findBone("bip_knee_L"), findBone("bip_foot_L"),
+                    findBone("bip_hip_R"), findBone("bip_knee_R"), findBone("bip_foot_R"),
+                  };
+                  if (bIdx[0] >= 0 && bIdx[2] >= 0 && bIdx[3] >= 0 && bIdx[4] >= 0 && bIdx[7] >= 0 && bIdx[10] >= 0 && bIdx[13] >= 0) {
+                    static constexpr int kParentJ[16] = { -1, 0, 1, 2,  2, 4, 5,  2, 7, 8,  0, 10, 11,  0, 13, 14 };
+                    static constexpr int kChildJ[16]  = {  1, 2, 3,-1,  5, 6,-1,  8, 9,-1, 11, 12, -1, 14, 15, -1 };
+                    static constexpr float kRadius[16] = { 9.0f, 8.5f, 8.5f, 6.8f,  5.0f, 4.0f, 3.2f,  5.0f, 4.0f, 3.2f,  5.8f, 4.5f, 3.5f,  5.8f, 4.5f, 3.5f };
+
+                    entry.binding = bnd;
+                    entry.deathBoneModelMatrices = cap.boneModelMatrices;
+                    const std::size_t nBones = bnd->boneParent.size();
+                    entry.localRest.resize(nBones);
+                    for (std::size_t bi = 0; bi < nBones; ++bi) {
+                      const int p = bnd->boneParent[bi];
+                      if (p >= 0 && static_cast<std::size_t>(p) < nBones) {
+                        entry.localRest[bi] = mul3x4(invRigid3x4(entry.deathBoneModelMatrices[p]), entry.deathBoneModelMatrices[bi]);
+                      } else {
+                        entry.localRest[bi] = entry.deathBoneModelMatrices[bi];
+                      }
+                    }
+
+                    const float yawRad = (entry.draw.hasAngles ? entry.draw.angles[1] : 0.0f) * (3.14159265358979323846f / 180.0f);
+                    const float cy = std::cos(yawRad), sy = std::sin(yawRad);
+                    const float yawRot[9] = { cy, -sy, 0.0f, sy, cy, 0.0f, 0.0f, 0.0f, 1.0f };
+                    const float initDt = 1.0f / 60.0f;
+                    const float dirAng = yawRad + (entry.fallDir > 0.0f ? 3.14159265f : 0.0f) + ((entIdx % 5) - 2) * 0.25f;
+                    const float fx = std::cos(dirAng), fy = std::sin(dirAng);
+
+                    for (int j = 0; j < 16; ++j) {
+                      auto& jt = entry.joints[j];
+                      jt.renderBone = bIdx[j];
+                      jt.parentJoint = kParentJ[j];
+                      jt.childJoint = kChildJ[j];
+                      jt.radius = kRadius[j];
+                      jt.hasGroundZ = false;
+                      if (bIdx[j] < 0) continue;
+                      const auto& bm = entry.deathBoneModelMatrices[static_cast<std::size_t>(bIdx[j])];
+                      jt.curPos[0] = entry.draw.origin[0] + cy * bm[3] - sy * bm[7];
+                      jt.curPos[1] = entry.draw.origin[1] + sy * bm[3] + cy * bm[7];
+                      jt.curPos[2] = entry.draw.origin[2] + bm[11];
+                      float vx = entry.velocity[0];
+                      float vy = entry.velocity[1];
+                      float vz = entry.velocity[2];
+                      if (j == 2 || j == 3) { vx += fx * 65.0f; vy += fy * 65.0f; }
+                      else if (j >= 4 && j <= 6) { vx += (-fy * 45.0f + fx * 35.0f); vy += (fx * 45.0f + fy * 35.0f); vz -= 25.0f; }
+                      else if (j >= 7 && j <= 9) { vx += ( fy * 45.0f + fx * 35.0f); vy += (-fx * 45.0f + fy * 35.0f); vz -= 25.0f; }
+                      else if (j >= 10) { vx -= fx * 25.0f; vy -= fy * 25.0f; }
+                      jt.prevPos[0] = jt.curPos[0] - vx * initDt;
+                      jt.prevPos[1] = jt.curPos[1] - vy * initDt;
+                      jt.prevPos[2] = jt.curPos[2] - vz * initDt;
+                      jt.groundZ = entry.groundZ;
+                      jt.groundProbeXY[0] = jt.curPos[0];
+                      jt.groundProbeXY[1] = jt.curPos[1];
+                      jt.hasGroundZ = true;
+                      const float bRot[9] = { bm[0], bm[1], bm[2], bm[4], bm[5], bm[6], bm[8], bm[9], bm[10] };
+                      mul3x3(yawRot, bRot, jt.deathWorldRot);
+                      jt.lastDeltaRot[0]=1; jt.lastDeltaRot[1]=0; jt.lastDeltaRot[2]=0;
+                      jt.lastDeltaRot[3]=0; jt.lastDeltaRot[4]=1; jt.lastDeltaRot[5]=0;
+                      jt.lastDeltaRot[6]=0; jt.lastDeltaRot[7]=0; jt.lastDeltaRot[8]=1;
+                    }
+                    entry.constraints.clear();
+                    auto addLink = [&](int a, int b, float scale, bool minOnly) {
+                      if (a < 0 || b < 0 || entry.joints[a].renderBone < 0 || entry.joints[b].renderBone < 0) return;
+                      const float dx = entry.joints[b].curPos[0] - entry.joints[a].curPos[0];
+                      const float dy = entry.joints[b].curPos[1] - entry.joints[a].curPos[1];
+                      const float dz = entry.joints[b].curPos[2] - entry.joints[a].curPos[2];
+                      const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+                      if (len > 0.5f) entry.constraints.push_back({a, b, len * scale, minOnly});
+                    };
+                    for (int j = 1; j < 16; ++j) {
+                      addLink(kParentJ[j], j, 1.0f, false);
+                    }
+                    addLink(4, 7, 0.92f, true);
+                    addLink(10, 13, 0.92f, true);
+                    addLink(0, 2, 0.85f, true);
+                    addLink(1, 3, 0.80f, true);
+                    addLink(4, 10, 0.72f, true);
+                    addLink(7, 13, 0.72f, true);
+
+                    for (int j = 0; j < 16; ++j) {
+                      const int c = entry.joints[j].childJoint;
+                      if (entry.joints[j].renderBone >= 0 && c >= 0 && entry.joints[c].renderBone >= 0) {
+                        const float dx = entry.joints[c].curPos[0] - entry.joints[j].curPos[0];
+                        const float dy = entry.joints[c].curPos[1] - entry.joints[j].curPos[1];
+                        const float dz = entry.joints[c].curPos[2] - entry.joints[j].curPos[2];
+                        const float l = std::sqrt(dx * dx + dy * dy + dz * dz);
+                        if (l > 1e-4f) {
+                          entry.joints[j].restDir[0] = dx / l;
+                          entry.joints[j].restDir[1] = dy / l;
+                          entry.joints[j].restDir[2] = dz / l;
+                        }
+                      }
+                    }
+                    entry.articulated = true;
+                  }
+                }
+              }
             }
-            const double elapsedSec = static_cast<double>(sceneTick - it->second.deathStartTick) / fadeTickRate;
-            if (elapsedSec < 0.0 || elapsedSec >= fadeDurationSec) {
+            const double elapsedSec = (currentRagdollTickF - entry.deathStartTickF) / fadeTickRate;
+            if (elapsedSec < -0.05 || elapsedSec >= ragdollLifeSec || activeRagdollCount >= kMaxActiveRagdolls) {
               it = s_deadPlayerFades.erase(it);
               continue;
             }
-            const float alpha = std::clamp(static_cast<float>(1.0 - elapsedSec / fadeDurationSec), 0.0f, 1.0f);
+            ++activeRagdollCount;
+
+            if (ragdollsEnabled && !entry.settled && currentRagdollTickF > entry.lastSimTickF + 1e-4) {
+              double totalDt = std::min(0.10, (currentRagdollTickF - entry.lastSimTickF) / fadeTickRate);
+              entry.lastSimTickF = currentRagdollTickF;
+              if (entry.articulated) {
+                while (totalDt > 1e-5 && !entry.settled) {
+                  const float stepDt = static_cast<float>(std::min(totalDt, 1.0 / 60.0));
+                  totalDt -= stepDt;
+                  const float gravStep = 800.0f * stepDt * stepDt;
+                  float maxMoveSq = 0.0f;
+                  for (int j = 0; j < 16; ++j) {
+                    auto& jt = entry.joints[j];
+                    if (jt.renderBone < 0) continue;
+                    const float vx = (jt.curPos[0] - jt.prevPos[0]) * 0.990f;
+                    const float vy = (jt.curPos[1] - jt.prevPos[1]) * 0.990f;
+                    const float vz = (jt.curPos[2] - jt.prevPos[2]) * 0.990f;
+                    jt.prevPos[0] = jt.curPos[0];
+                    jt.prevPos[1] = jt.curPos[1];
+                    jt.prevPos[2] = jt.curPos[2];
+                    jt.curPos[0] += vx;
+                    jt.curPos[1] += vy;
+                    jt.curPos[2] += vz - gravStep;
+
+                    if (displayMap.valid && !displayMap.nodes.empty() && !displayMap.leaves.empty()
+                        && tf2::native::bspPointIsSolid(displayMap, jt.curPos[0], jt.curPos[1], jt.curPos[2])) {
+                      jt.curPos[0] = jt.prevPos[0];
+                      jt.curPos[1] = jt.prevPos[1];
+                      jt.prevPos[0] = jt.curPos[0] + vx * 0.25f;
+                      jt.prevPos[1] = jt.curPos[1] + vy * 0.25f;
+                    }
+                    const float dxP = jt.curPos[0] - jt.groundProbeXY[0];
+                    const float dyP = jt.curPos[1] - jt.groundProbeXY[1];
+                    if (!jt.hasGroundZ || (dxP * dxP + dyP * dyP) > (12.0f * 12.0f)) {
+                      jt.groundZ = probeRagdollFloorZ(jt.curPos[0], jt.curPos[1], std::max(jt.prevPos[2], jt.curPos[2]), jt.groundZ);
+                      jt.groundProbeXY[0] = jt.curPos[0];
+                      jt.groundProbeXY[1] = jt.curPos[1];
+                      jt.hasGroundZ = true;
+                    }
+                    const float minAllowedZ = jt.groundZ + jt.radius;
+                    if (jt.curPos[2] < minAllowedZ) {
+                      const float dzBefore = jt.curPos[2] - jt.prevPos[2];
+                      jt.curPos[2] = minAllowedZ;
+                      const float fxD = (jt.curPos[0] - jt.prevPos[0]) * 0.68f;
+                      const float fyD = (jt.curPos[1] - jt.prevPos[1]) * 0.68f;
+                      jt.prevPos[0] = jt.curPos[0] - fxD;
+                      jt.prevPos[1] = jt.curPos[1] - fyD;
+                      jt.prevPos[2] = jt.curPos[2] + (dzBefore < -1.5f ? dzBefore * 0.16f : 0.0f);
+                    }
+                  }
+                  for (int iter = 0; iter < 6; ++iter) {
+                    for (const auto& c : entry.constraints) {
+                      auto& ja = entry.joints[c.a];
+                      auto& jb = entry.joints[c.b];
+                      const float dx = jb.curPos[0] - ja.curPos[0];
+                      const float dy = jb.curPos[1] - ja.curPos[1];
+                      const float dz = jb.curPos[2] - ja.curPos[2];
+                      const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                      if (dist < 1e-4f) continue;
+                      if (c.minOnly && dist >= c.restLen) continue;
+                      const float diff = (dist - c.restLen) / dist;
+                      const float corr = 0.5f * diff;
+                      ja.curPos[0] += dx * corr; ja.curPos[1] += dy * corr; ja.curPos[2] += dz * corr;
+                      jb.curPos[0] -= dx * corr; jb.curPos[1] -= dy * corr; jb.curPos[2] -= dz * corr;
+                    }
+                    for (int j = 0; j < 16; ++j) {
+                      auto& jt = entry.joints[j];
+                      if (jt.renderBone < 0 || !jt.hasGroundZ) continue;
+                      const float minAllowedZ = jt.groundZ + jt.radius;
+                      if (jt.curPos[2] < minAllowedZ) jt.curPos[2] = minAllowedZ;
+                    }
+                  }
+                  for (int j = 0; j < 16; ++j) {
+                    const auto& jt = entry.joints[j];
+                    if (jt.renderBone < 0) continue;
+                    const float d0 = jt.curPos[0] - jt.prevPos[0];
+                    const float d1 = jt.curPos[1] - jt.prevPos[1];
+                    const float d2 = jt.curPos[2] - jt.prevPos[2];
+                    const float mSq = d0 * d0 + d1 * d1 + d2 * d2;
+                    if (mSq > maxMoveSq) maxMoveSq = mSq;
+                  }
+                  if (maxMoveSq < 0.015f) {
+                    entry.calmSec += stepDt;
+                    if (entry.calmSec > 0.35f) entry.settled = true;
+                  } else {
+                    entry.calmSec = 0.0f;
+                  }
+                }
+                if (entry.binding != nullptr && !entry.deathBoneModelMatrices.empty()) {
+                  const auto* bnd = entry.binding;
+                  const std::size_t nBones = entry.deathBoneModelMatrices.size();
+                  static thread_local std::vector<std::array<float, 12>> worldBones;
+                  static thread_local std::vector<std::uint8_t> simBoneSet;
+                  worldBones.resize(nBones);
+                  simBoneSet.assign(nBones, 0u);
+                  const float originRef[3] = {
+                    entry.joints[0].curPos[0], entry.joints[0].curPos[1], entry.joints[0].curPos[2]
+                  };
+                  for (int j = 0; j < 16; ++j) {
+                    auto& jt = entry.joints[j];
+                    if (jt.renderBone < 0 || static_cast<std::size_t>(jt.renderBone) >= nBones) continue;
+                    const int c = jt.childJoint;
+                    float dR[9] = {1,0,0, 0,1,0, 0,0,1};
+                    if (c >= 0 && entry.joints[c].renderBone >= 0) {
+                      const float dx = entry.joints[c].curPos[0] - jt.curPos[0];
+                      const float dy = entry.joints[c].curPos[1] - jt.curPos[1];
+                      const float dz = entry.joints[c].curPos[2] - jt.curPos[2];
+                      const float l = std::sqrt(dx * dx + dy * dy + dz * dz);
+                      if (l > 1e-4f) {
+                        const float curDir[3] = {dx / l, dy / l, dz / l};
+                        rotFromTo(jt.restDir, curDir, dR);
+                      }
+                    } else if (jt.parentJoint >= 0) {
+                      std::copy(entry.joints[jt.parentJoint].lastDeltaRot,
+                        entry.joints[jt.parentJoint].lastDeltaRot + 9, dR);
+                    }
+                    std::copy(dR, dR + 9, jt.lastDeltaRot);
+                    float newRot[9];
+                    mul3x3(dR, jt.deathWorldRot, newRot);
+                    auto& wb = worldBones[static_cast<std::size_t>(jt.renderBone)];
+                    wb[0] = newRot[0]; wb[1] = newRot[1]; wb[2]  = newRot[2]; wb[3]  = jt.curPos[0] - originRef[0];
+                    wb[4] = newRot[3]; wb[5] = newRot[4]; wb[6]  = newRot[5]; wb[7]  = jt.curPos[1] - originRef[1];
+                    wb[8] = newRot[6]; wb[9] = newRot[7]; wb[10] = newRot[8]; wb[11] = jt.curPos[2] - originRef[2];
+                    simBoneSet[static_cast<std::size_t>(jt.renderBone)] = 1u;
+                  }
+                  for (std::size_t bi = 0; bi < nBones; ++bi) {
+                    if (simBoneSet[bi]) continue;
+                    const int p = bnd->boneParent[bi];
+                    if (p >= 0 && static_cast<std::size_t>(p) < nBones) {
+                      worldBones[bi] = mul3x4(worldBones[static_cast<std::size_t>(p)], entry.localRest[bi]);
+                    } else {
+                      worldBones[bi] = entry.deathBoneModelMatrices[bi];
+                    }
+                    simBoneSet[bi] = 1u;
+                  }
+                  for (std::size_t bi = 0; bi < nBones && bi < entry.bones.size(); ++bi) {
+                    if (!bnd->poseToBoneValid[bi]) continue;
+                    const auto skin = mul3x4(worldBones[bi], bnd->poseToBone[bi]);
+                    entry.bones[bi] = {
+                      skin[0], skin[4], skin[8],  0.0f,
+                      skin[1], skin[5], skin[9],  0.0f,
+                      skin[2], skin[6], skin[10], 0.0f,
+                      skin[3], skin[7], skin[11], 1.0f
+                    };
+                  }
+                }
+              } else {
+                while (totalDt > 1e-5 && !entry.settled) {
+                  const float stepDt = static_cast<float>(std::min(totalDt, 1.0 / 60.0));
+                  totalDt -= stepDt;
+                  entry.velocity[2] -= 800.0f * stepDt;
+                  float nextPos[3] = {
+                    entry.pos[0] + entry.velocity[0] * stepDt,
+                    entry.pos[1] + entry.velocity[1] * stepDt,
+                    entry.pos[2] + entry.velocity[2] * stepDt
+                  };
+                  if (displayMap.valid && !displayMap.nodes.empty() && !displayMap.leaves.empty()
+                      && tf2::native::bspPointIsSolid(displayMap, nextPos[0], nextPos[1], entry.pos[2] + 24.0f)) {
+                    nextPos[0] = entry.pos[0];
+                    nextPos[1] = entry.pos[1];
+                    entry.velocity[0] *= -0.25f;
+                    entry.velocity[1] *= -0.25f;
+                  }
+                  const float dxProbe = nextPos[0] - entry.groundProbeXY[0];
+                  const float dyProbe = nextPos[1] - entry.groundProbeXY[1];
+                  if (!entry.hasGroundZ || (dxProbe * dxProbe + dyProbe * dyProbe) > (24.0f * 24.0f)) {
+                    entry.groundZ = probeRagdollFloorZ(nextPos[0], nextPos[1], std::max(entry.pos[2], nextPos[2]), entry.groundZ);
+                    entry.groundProbeXY[0] = nextPos[0];
+                    entry.groundProbeXY[1] = nextPos[1];
+                    entry.hasGroundZ = true;
+                  }
+                  bool hitFloor = false;
+                  if (nextPos[2] <= entry.groundZ) { nextPos[2] = entry.groundZ; hitFloor = true; }
+                  entry.pos[0] = nextPos[0]; entry.pos[1] = nextPos[1]; entry.pos[2] = nextPos[2];
+                  if (hitFloor) {
+                    entry.velocity[2] = entry.velocity[2] < -45.0f ? (-entry.velocity[2] * 0.22f) : 0.0f;
+                    const float drag = std::exp(-8.5f * stepDt);
+                    entry.velocity[0] *= drag; entry.velocity[1] *= drag;
+                    const float speedSq = entry.velocity[0]*entry.velocity[0] + entry.velocity[1]*entry.velocity[1] + entry.velocity[2]*entry.velocity[2];
+                    if (speedSq < 12.0f && std::fabs(entry.fallPitch) >= 86.5f) entry.settled = true;
+                  }
+                  const float targetPitch = entry.fallDir * 88.0f;
+                  entry.fallPitch += (targetPitch - entry.fallPitch) * (1.0f - std::exp(-7.0f * stepDt));
+                }
+              }
+            }
+            float alpha = 1.0f;
+            if (elapsedSec > ragdollLifeSec - fadeTailSec) {
+              alpha = std::clamp(static_cast<float>((ragdollLifeSec - elapsedSec) / fadeTailSec), 0.0f, 1.0f);
+            }
             if (alpha > 0.02f) {
-              auto faded = it->second.draw;
+              auto faded = entry.draw;
+              if (ragdollsEnabled) {
+                if (entry.articulated) {
+                  faded.origin[0] = entry.joints[0].curPos[0];
+                  faded.origin[1] = entry.joints[0].curPos[1];
+                  faded.origin[2] = entry.joints[0].curPos[2];
+                  faded.angles[0] = 0.0f;
+                  faded.angles[1] = 0.0f;
+                  faded.angles[2] = 0.0f;
+                  faded.hasAngles = true;
+                  faded.hasLocalMatrix = false;
+                } else {
+                  const float lieFrac = std::clamp(std::fabs(entry.fallPitch) / 88.0f, 0.0f, 1.0f);
+                  faded.origin[0] = entry.pos[0];
+                  faded.origin[1] = entry.pos[1];
+                  faded.origin[2] = entry.pos[2] + 12.0f * lieFrac;
+                  faded.angles[0] = entry.fallPitch;
+                  faded.hasLocalMatrix = false;
+                }
+              }
               faded.color[3] = alpha;
               faded.cloakOpacity = alpha;
-              if (faded.skinningEnabled && !it->second.bones.empty()) {
+              if (faded.skinningEnabled && !entry.bones.empty()) {
                 faded.boneOffset = static_cast<std::uint32_t>(entityBoneMatrices.size());
-                faded.boneCount = static_cast<std::uint16_t>(it->second.bones.size());
-                entityBoneMatrices.insert(entityBoneMatrices.end(), it->second.bones.begin(), it->second.bones.end());
+                faded.boneCount = static_cast<std::uint16_t>(entry.bones.size());
+                entityBoneMatrices.insert(entityBoneMatrices.end(), entry.bones.begin(), entry.bones.end());
               }
               draws.push_back(std::move(faded));
             }
@@ -4832,6 +5957,14 @@
         // networked sequence and cycle. Its origin and yaw remain in the map matrix.
         static std::unordered_map<std::size_t, std::array<float, 12>> sapperWorld;
         static std::vector<tf2::native::EntityModelDrawInstance> sentryShields;
+        static std::uint64_t s_sapperScratchSessionGen = 0;
+        if (s_sapperScratchSessionGen != g_demoSessionGeneration) {
+          s_sapperScratchSessionGen = g_demoSessionGeneration;
+          sapperWorld.clear();
+          sentryShields.clear();
+          sapperWorld.reserve(16);
+          sentryShields.reserve(16);
+        }
         sapperWorld.clear();
         sentryShields.clear();
         for (std::size_t index = 0; index < mapNetworkSubmitted; ++index) {
@@ -4848,11 +5981,10 @@
           const auto classIndex = static_cast<std::size_t>(state.classId);
           const bool sentry = building && classIndex < demoNetworkSummary.serverClassSchemas.size()
             && demoNetworkSummary.serverClassSchemas[classIndex].name == "CObjectSentrygun";
-          const bool animatedDoor = path.find("door_slide") != std::string::npos
-            || path.find("main_entrance_door") != std::string::npos
-            || path.find("_dynamic.mdl") != std::string::npos;
-          if (path != "models/props_gameplay/resupply_locker.mdl"
-              && !building && !animatedDoor) continue;
+          const std::uint8_t propFlags = tf2::native::main_internal::lookupPropPathFlags(path);
+          const bool animatedDoor = (propFlags & tf2::native::main_internal::kPropPathFlagAnimatedDoor) != 0u;
+          const bool resupplyLocker = (propFlags & tf2::native::main_internal::kPropPathFlagResupplyLocker) != 0u;
+          if (!resupplyLocker && !building && !animatedDoor) continue;
           tf2::native::AnimationSampleRequest request;
           std::string reason;
           readPlaybackState(static_cast<std::uint16_t>(prop.entityIndex), request, reason);
@@ -4898,7 +6030,7 @@
             continue;
           }
           if (!request.hasCycle) {
-            if (request.sequence == 0 && !(sentry && path.find("_heavy.mdl") != std::string::npos)) {
+            if (request.sequence == 0 && !(sentry && (propFlags & tf2::native::main_internal::kPropPathFlagHeavySentry) != 0u)) {
               request.hasCycle = true;
             } else {
               std::int32_t startTick = -1;
@@ -5069,6 +6201,14 @@
               || pose.skinMatrices.size() > tf2::native::kMaxSkinningBones) {
             traceFmt("map: locker pose refused entity=%d sequence=%d reason=%s",
               prop.entityIndex, request.sequence, pose.reason.c_str());
+            if (path == "models/props_well/main_entrance_door.mdl"
+                || path == "models/props_gameplay/door_slide_large_dynamic.mdl"
+                || path == "models/props_gameplay/door_slide_small_dynamic.mdl") {
+              for (std::size_t row = 0; row < 3; ++row) {
+                auto* basis = prop.localPositionRows + 4 * row;
+                std::rotate(basis, basis + 1, basis + 3);
+              }
+            }
             continue;
           }
           prop.boneOffset = static_cast<std::uint32_t>(entityBoneMatrices.size());

@@ -36,6 +36,8 @@ struct TempEffectEvent {
   bool hasRadius = false;
   bool hasPosition = false;
   bool hasDirection = false;
+  std::int8_t shooterTeam = 0;
+  std::int8_t shooterCritState = -1;
   std::string particleName;
 };
 

@@ -18,6 +18,7 @@ namespace {
 
 // 1 second at 66.6667 ticks/s rounds to 67 ticks (DESIGN: 1s = 67).
 constexpr std::int32_t kSecondStepTicks = 67;
+constexpr std::size_t kMaxStoredRecentDemos = 32;
 
 bool isDemoPath(const std::filesystem::path& path) {
   if (path.empty() || !path.has_filename()) return false;
@@ -73,7 +74,7 @@ void loadUiSettings(UiSettings& settings) {
   GetPrivateProfileStringW(L"ui", L"tfRoot", L"", buffer.data(),
     static_cast<DWORD>(buffer.size()), path.c_str());
   if (buffer[0] != L'\0') settings.tfRoot = buffer.c_str();
-  for (std::size_t index = 0; index < 8; ++index) {
+  for (std::size_t index = 0; index < kMaxStoredRecentDemos; ++index) {
     const std::wstring key = L"recentDemo" + std::to_wstring(index);
     buffer[0] = L'\0';
     GetPrivateProfileStringW(L"ui", key.c_str(), L"", buffer.data(),
@@ -143,7 +144,7 @@ bool NativeUiController::saveSettings() const {
   // and then loses the process still leaves the value on disk.
   writeUiInt(path, L"muted", muted_ ? 1 : 0);
   WritePrivateProfileStringW(L"ui", L"tfRoot", settings_.tfRoot.wstring().c_str(), path.c_str());
-  for (std::size_t index = 0; index < 8; ++index) {
+  for (std::size_t index = 0; index < kMaxStoredRecentDemos; ++index) {
     const std::wstring key = L"recentDemo" + std::to_wstring(index);
     const std::wstring value = index < settings_.recentDemos.size()
       ? settings_.recentDemos[index].wstring() : L"";
@@ -392,9 +393,14 @@ void NativeUiController::clearError() {
 void NativeUiController::rememberDemo(const std::filesystem::path& path) {
   if (path.empty()) return;
   const auto normalized = path.lexically_normal();
+  // Preserve existing list order when selecting or re-opening a demo already in
+  // the recent list so clicking item #2 never jumps it to #1 under the cursor.
+  for (const auto& recent : settings_.recentDemos) {
+    if (recent.lexically_normal() == normalized) return;
+  }
   std::vector<std::filesystem::path> updated{normalized};
   for (const auto& recent : settings_.recentDemos) {
-    if (recent.lexically_normal() != normalized && updated.size() < 8) updated.push_back(recent);
+    if (updated.size() < kMaxStoredRecentDemos) updated.push_back(recent);
   }
   settings_.recentDemos = std::move(updated);
 }
@@ -806,6 +812,15 @@ const char* uiMotionAnomalyKindName(int kind) {
     case 7: return "triggerbot";
     case 8: return "bhop-warp";
     case 9: return "wall-pre-aim";
+    case 10: return "crit-hack";
+    case 11: return "fake-lag";
+    case 12: return "anti-backstab";
+    case 13: return "spinbot";
+    case 14: return "multi-kill";
+    case 15: return "airshot-hit";
+    case 16: return "airshot-kill";
+    case 17: return "airshot-fall-kill";
+    case 18: return "airshot-assist-kill";
     default: return "unknown";
   }
 }

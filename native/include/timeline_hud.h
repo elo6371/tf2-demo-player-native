@@ -89,8 +89,26 @@ struct TimelineHudAnomaly {
   std::int32_t entity = -1;
   double metric = 0.0;
   int severity = 2;  // 0=Low(Yellow), 1=Medium(Orange), 2=High(Red)
+  int associatedKills = 0;  // For MultiKill highlights (3K/4K/5K...)
   std::string summary;
 };
+
+inline bool isHighlightTimelineKind(int kind) {
+  return kind >= 14 && kind <= 20;
+}
+
+inline bool highlightTimelineColour(int kind, float out[4]) {
+  switch (kind) {
+    case 14: out[0] = 0.74f; out[1] = 0.42f; out[2] = 0.98f; out[3] = 1.0f; return true; // MultiKill (violet)
+    case 15: out[0] = 0.30f; out[1] = 0.88f; out[2] = 0.45f; out[3] = 1.0f; return true; // AirshotHit (emerald)
+    case 16: out[0] = 1.00f; out[1] = 0.84f; out[2] = 0.16f; out[3] = 1.0f; return true; // AirshotKill (gold)
+    case 17: out[0] = 0.18f; out[1] = 0.85f; out[2] = 0.72f; out[3] = 1.0f; return true; // AirshotFallKill (teal)
+    case 18: out[0] = 0.35f; out[1] = 0.72f; out[2] = 1.00f; out[3] = 1.0f; return true; // AirshotAssistKill (sky)
+    case 19: out[0] = 1.00f; out[1] = 0.30f; out[2] = 0.24f; out[3] = 1.0f; return true; // UberDrop (crimson)
+    case 20: out[0] = 1.00f; out[1] = 0.36f; out[2] = 0.68f; out[3] = 1.0f; return true; // AirHeadshot (magenta)
+    default: return false;
+  }
+}
 
 // Where one anomaly landed on the axis: a block's width is its duration in ticks
 // (section 9: the red block's width is the number of ticks it lasted).

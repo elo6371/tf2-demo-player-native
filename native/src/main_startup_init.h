@@ -1,5 +1,15 @@
 // Extracted from main.cpp: wWinMain DPI/window registration, settings pre-scan, D3D/D2D init & diagnostic switches.
   openTrace();
+  struct ComApartmentGuard {
+    bool initialized = false;
+    ComApartmentGuard() {
+      const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+      initialized = SUCCEEDED(hr);
+    }
+    ~ComApartmentGuard() {
+      if (initialized) CoUninitialize();
+    }
+  } comApartmentGuard;
   // Keep the render surface in physical pixels on mixed-DPI desktop setups.
   if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
     SetProcessDPIAware();
@@ -249,7 +259,7 @@
       return selftestResult;
     }
   }
-  tf2::native::setUiEnglish(tf2::native::loadUiEnglish());
+  tf2::native::setUiLanguage(tf2::native::loadUiLanguage());
   tf2::native::setUiTheme(tf2::native::loadUiTheme());
   tf2::native::applyWindowThemeChrome(window, tf2::native::uiTheme());
   auto persistent = tf2::native::loadSettings();
@@ -299,12 +309,16 @@
     callbacks.openRecent = &d2dOpenRecentCallback;
     callbacks.selectRecent = &d2dSelectRecentCallback;
     callbacks.analyzeDemo = &d2dAnalyzeDemoCallback;
+    callbacks.clearDemoCache = &d2dClearDemoCacheCallback;
     callbacks.toggleMatchAnalysis = [](void*) {
-      if (g_launcherImport.load == LauncherLoad::Preparing) return;
+      if (g_launcherImport.load == LauncherLoad::Analyzing
+          || g_launcherImport.load == LauncherLoad::Preparing) return;
       g_launcherImport.analyzeMatch = !g_launcherImport.analyzeMatch;
       if (g_launcherImport.load == LauncherLoad::Results) {
         g_launcherImport.matchStats = g_launcherImport.analyzeMatch && g_d2dDemoSession
-          ? tf2::native::buildDemoMatchStats(g_d2dDemoSession->networkSummary)
+          ? (g_d2dDemoSession->cachedMatchStats.valid
+              ? g_d2dDemoSession->cachedMatchStats
+              : tf2::native::buildDemoMatchStats(g_d2dDemoSession->networkSummary))
           : tf2::native::DemoMatchStats{};
       }
     };
@@ -337,6 +351,7 @@
     callbacks.toggleReview = &d2dToggleReviewCallback;
     callbacks.togglePlayback = &d2dTogglePlaybackCallback;
     callbacks.returnToPlayer = [](HWND playerWindow) {
+      g_returnToLauncherRequested = true;
       if (g_windowSizePinned) return;
       if (IsZoomed(playerWindow)) ShowWindow(playerWindow, SW_RESTORE);
       applyD2dStartupWindowSize(playerWindow);
@@ -370,17 +385,23 @@
       return hudActionForKey(key) == "ui.matchStats";
     };
     callbacks.openWorkspaceSettings = [](void*, HWND owner) {
-      tf2::native::openShortcutSettings(owner, g_keybinds, g_keyBinds, g_renderer, g_nativeUi);
+      tf2::native::openShortcutSettings(owner, g_keybinds, g_keyBinds, g_renderer, g_nativeUi, &g_stackDamageNumbers);
     };
     callbacks.activateAnomaly = &d2dActivateWorkspaceAnomaly;
     callbacks.getEnglish = [](void*) {
       return tf2::native::uiEnglish();
+    };
+    callbacks.getLanguage = [](void*) {
+      return tf2::native::uiLanguage();
     };
     callbacks.backToPov = [](void*) {
       followQueuePush(tf2::native::FollowAction::BackToPov, -1, g_activePane);
     };
     callbacks.setEnglish = [](void*, bool english) {
       tf2::native::saveUiEnglish(english);
+    };
+    callbacks.setLanguage = [](void*, tf2::native::UiLanguage lang) {
+      tf2::native::saveUiLanguage(lang);
     };
     callbacks.getTheme = [](void*) {
       return tf2::native::uiTheme();
@@ -397,11 +418,11 @@
       HMENU menu = CreatePopupMenu();
       if (!menu) return;
       const auto current = tf2::native::uiTheme();
-      const bool en = tf2::native::uiEnglish();
+      const auto lang = tf2::native::uiLanguage();
       for (int i = 0; i < static_cast<int>(tf2::native::UiTheme::Count); ++i) {
         const auto t = static_cast<tf2::native::UiTheme>(i);
         UINT flags = MF_STRING | (t == current ? MF_CHECKED : 0u);
-        AppendMenuW(menu, flags, static_cast<UINT_PTR>(100 + i), tf2::native::uiThemeName(t, en));
+        AppendMenuW(menu, flags, static_cast<UINT_PTR>(100 + i), tf2::native::uiThemeName(t, lang));
       }
       POINT pt{};
       GetCursorPos(&pt);

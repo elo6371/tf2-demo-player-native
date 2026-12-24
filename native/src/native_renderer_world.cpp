@@ -195,16 +195,21 @@ bool Renderer::uploadWorldGeometry(const BspMap& map, const std::string& texture
   }
   worldVertexBuffer_ = std::move(buffer);
   worldVertexCount_ = static_cast<UINT>(vertices.size());
-  // N05: keep what the shader will receive. All three vertices of a triangle are
-  // built with the same r,g,b,a, so the first one is the whole answer.
-  worldTriangleColour_.assign(vertices.size() / 3u, {0.0f, 0.0f, 0.0f, 0.0f});
-  worldTrianglePosition_.assign(vertices.size() / 3u, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
-  for (std::size_t at = 0; at + 2 < vertices.size(); at += 3u) {
-    const WorldVertex& v = vertices[at];
-    worldTriangleColour_[at / 3u] = {v.r, v.g, v.b, v.a};
-    const WorldVertex& vb = vertices[at + 1];
-    const WorldVertex& vc = vertices[at + 2];
-    worldTrianglePosition_[at / 3u] = {v.x, v.y, v.z, vb.x, vb.y, vb.z, vc.x, vc.y, vc.z};
+  // N05: keep what the shader will receive when face-trace or clip-capture is
+  // active; skip on normal playback to avoid retaining ~15-25 MB of debug copies.
+  if (retainWorldTriangleDebugData_) {
+    worldTriangleColour_.assign(vertices.size() / 3u, {0.0f, 0.0f, 0.0f, 0.0f});
+    worldTrianglePosition_.assign(vertices.size() / 3u, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+    for (std::size_t at = 0; at + 2 < vertices.size(); at += 3u) {
+      const WorldVertex& v = vertices[at];
+      worldTriangleColour_[at / 3u] = {v.r, v.g, v.b, v.a};
+      const WorldVertex& vb = vertices[at + 1];
+      const WorldVertex& vc = vertices[at + 2];
+      worldTrianglePosition_[at / 3u] = {v.x, v.y, v.z, vb.x, vb.y, vb.z, vc.x, vc.y, vc.z};
+    }
+  } else {
+    std::vector<std::array<float, 4>>{}.swap(worldTriangleColour_);
+    std::vector<std::array<float, 9>>{}.swap(worldTrianglePosition_);
   }
   worldLightmappedVertexCount_ = static_cast<UINT>(lightmappedVertices);
   {
@@ -326,7 +331,7 @@ bool Renderer::uploadWorldGeometry(const BspMap& map, const std::vector<WorldTex
     request.material = source.material;
     // I-23: carried into the plan so the rescue pass can name the materials whose
     // alpha path has no tile, rather than guessing from the VMT a second time.
-    request.translucent = source.translucent;
+    request.translucent = source.translucent || source.additive;
     request.width = source.width;
     request.height = source.height;
     request.sourceWidth = source.sourceWidth > 0 ? source.sourceWidth : source.width;
@@ -425,15 +430,18 @@ bool Renderer::uploadWorldGeometry(const BspMap& map, const std::vector<WorldTex
       reading.alphaMode = (reading.translucent || reading.alphaTest) ? "refused" : "opaque";
       reading.alphaReason = reading.translucent || reading.alphaTest
         ? "the material declares an alpha key but got no atlas tile" : "no alpha key";
+    } else if (reading.alphaTest) {
+      reading.alphaMode = "cutout";
+      reading.alphaReason = "$alphatest";
     } else if (reading.translucent && !worldAlphaBlendState_) {
       reading.alphaMode = "refused";
       reading.alphaReason = "the world pass has no alpha blend state";
     } else if (reading.translucent) {
       reading.alphaMode = "blended";
       reading.alphaReason = "$translucent";
-    } else if (reading.alphaTest) {
-      reading.alphaMode = "cutout";
-      reading.alphaReason = "$alphatest";
+    } else if (textures[index].additive) {
+      reading.alphaMode = "blended";
+      reading.alphaReason = "$additive";
     } else {
       reading.alphaMode = "opaque";
       reading.alphaReason = "no alpha key";
@@ -1014,15 +1022,24 @@ bool Renderer::uploadWorldGeometry(const BspMap& map, const std::vector<WorldTex
         // because no texture rectangle holds its pixels. With
         // `--world-atlas-no-translucent-rescue` they stay refused and
         // `translucentRefused` counts exactly them.
-        const bool alphaBlended = material.translucent;
-        // --world-no-alpha-test clears worldAlphaTest_: the cutout bit is never
-        // raised, so every texel is drawn as if it passed the alpha test. Pixels
-        // that then turn from sky to something are pixels the shader cut; pixels
-        // that stay sky are pixels the pass never rasterised. task-9 used this to
-        // show that all 313 missing pr600 pixels were cutouts of METALTRUSS001
-        // and none were lost winding (see the arm in .scratch/n30-disp).
-        const bool alphaCutout = material.alphaTest && worldAlphaTest_;
-        if (alphaBlended) mask |= 8;
+        const bool isWorldGrate = (material.translucent || material.alphaTest) && !material.decal
+          && (triangle.material.find("GRATE") != std::string::npos
+              || triangle.material.find("grate") != std::string::npos);
+        const bool alphaCutout = (material.alphaTest || isWorldGrate) && worldAlphaTest_;
+        // Source prioritizes $alphatest over $translucent when both are declared
+        // (e.g. sultry/fix/grate_nomipmaps), and metal grates (e.g. metalgrate013a2)
+        // must write depth so static props behind them cannot overwrite the mesh.
+        const bool alphaBlended = (material.translucent || material.additive) && !material.alphaTest && !isWorldGrate;
+        if (alphaBlended) {
+          mask |= 8;
+          if (!material.decal
+              && (triangle.material.find("GLASS") != std::string::npos
+                  || triangle.material.find("glass") != std::string::npos
+                  || triangle.material.find("WINDOW") != std::string::npos
+                  || triangle.material.find("window") != std::string::npos)) {
+            mask |= 2048;
+          }
+        }
         if (alphaCutout) {
           mask |= 16;
           // task-34: the material's own `$alphatestreference` rides the vertex:
@@ -1088,13 +1105,28 @@ bool Renderer::uploadWorldGeometry(const BspMap& map, const std::vector<WorldTex
           detailVertexMaterials.insert(triangle.material);
         }
       }
-      // T96 / T6.5: the value encodes (atlas batch * 3 + subMode), where
-      // subMode is 0 = opaque, 1 = translucent, 2 = $decal.
+      // T96 / T6.5: the value encodes (atlas batch * 8 + subMode), where
+      // subMode = alphaMode * 2 + noCull, and alphaMode is
+      // 0 = opaque, 1 = translucent, 2 = $decal, 3 = $additive.
+      constexpr int kWorldSubModes = 8;
+      const bool isTileGrate = (textures[tile->second].translucent || textures[tile->second].alphaTest)
+        && !textures[tile->second].decal
+        && (triangle.material.find("GRATE") != std::string::npos
+            || triangle.material.find("grate") != std::string::npos);
+      const bool isTileGlass = (textures[tile->second].translucent || textures[tile->second].additive)
+        && !textures[tile->second].decal
+        && (triangle.material.find("GLASS") != std::string::npos
+            || triangle.material.find("glass") != std::string::npos
+            || triangle.material.find("WINDOW") != std::string::npos
+            || triangle.material.find("window") != std::string::npos);
       const int alphaMode = textures[tile->second].decal
-        ? 2 : (textures[tile->second].translucent ? 1 : 0);
-      const int subMode = alphaMode * 2 + (textures[tile->second].noCull ? 1 : 0);
+        ? 2
+        : ((textures[tile->second].additive && !textures[tile->second].alphaTest && !isTileGrate)
+            ? 3
+            : ((textures[tile->second].translucent && !textures[tile->second].alphaTest && !isTileGrate) ? 1 : 0));
+      const int subMode = alphaMode * 2 + ((textures[tile->second].noCull || isTileGrate || isTileGlass) ? 1 : 0);
       worldTriangleBatch_[uploadedTriangle] = static_cast<std::int16_t>(
-        static_cast<int>(t.batch) * 6 + subMode);
+        static_cast<int>(t.batch) * kWorldSubModes + subMode);
     } else {
       const std::uint32_t hash = static_cast<std::uint32_t>(std::hash<std::string>{}(triangle.material));
       const float shade = 0.78f + static_cast<float>(hash % 23) / 100.0f;
@@ -1171,7 +1203,7 @@ bool Renderer::uploadWorldGeometry(const BspMap& map, const std::vector<WorldTex
       sky3dVertices.push_back(c);
       const int encoded = static_cast<int>(worldTriangleBatch_[uploadedTriangle]);
       const int subBatch = encoded >= 0
-        ? (encoded % 6) * static_cast<int>(plan.batches.size()) + (encoded / 6)
+        ? (encoded % 8) * static_cast<int>(plan.batches.size()) + (encoded / 8)
         : -1;
       sky3dBatchForTriangle.push_back(subBatch);
     }
@@ -1295,17 +1327,21 @@ bool Renderer::uploadWorldGeometry(const BspMap& map, const std::vector<WorldTex
     }
     worldSky3dIndexBuffer_ = std::move(skyIndexBuffer);
   }
-  // N05: same table as the first upload path -- this one runs on the pvs-clipped
-  // re-upload, which is the path a real capture takes, so leaving it out made the
-  // face-trace report vertexColourKnown=0 on every point.
-  worldTriangleColour_.assign(vertices.size() / 3u, {0.0f, 0.0f, 0.0f, 0.0f});
-  worldTrianglePosition_.assign(vertices.size() / 3u, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
-  for (std::size_t at = 0; at + 2 < vertices.size(); at += 3u) {
-    const WorldVertex& v = vertices[at];
-    worldTriangleColour_[at / 3u] = {v.r, v.g, v.b, v.a};
-    const WorldVertex& vb = vertices[at + 1];
-    const WorldVertex& vc = vertices[at + 2];
-    worldTrianglePosition_[at / 3u] = {v.x, v.y, v.z, vb.x, vb.y, vb.z, vc.x, vc.y, vc.z};
+  // N05: same table as the first upload path -- only populated when face-trace
+  // or clip-capture diagnostics are active, saving ~15-25 MB on normal playback.
+  if (retainWorldTriangleDebugData_) {
+    worldTriangleColour_.assign(vertices.size() / 3u, {0.0f, 0.0f, 0.0f, 0.0f});
+    worldTrianglePosition_.assign(vertices.size() / 3u, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+    for (std::size_t at = 0; at + 2 < vertices.size(); at += 3u) {
+      const WorldVertex& v = vertices[at];
+      worldTriangleColour_[at / 3u] = {v.r, v.g, v.b, v.a};
+      const WorldVertex& vb = vertices[at + 1];
+      const WorldVertex& vc = vertices[at + 2];
+      worldTrianglePosition_[at / 3u] = {v.x, v.y, v.z, vb.x, vb.y, vb.z, vc.x, vc.y, vc.z};
+    }
+  } else {
+    std::vector<std::array<float, 4>>{}.swap(worldTriangleColour_);
+    std::vector<std::array<float, 9>>{}.swap(worldTrianglePosition_);
   }
   worldLightmappedVertexCount_ = static_cast<UINT>(lightmappedVertices);
   // ---- T19: the index buffer, grouped by batch -----------------------------
@@ -1330,9 +1366,10 @@ bool Renderer::uploadWorldGeometry(const BspMap& map, const std::vector<WorldTex
   // draws with no clip at all, which is why it is built here rather than in
   // setWorldVisDrawList.
   {
-    // T96 / T6.5: three sub-batches per atlas batch -- opaque (mode 0),
-    // blended (mode 1), and decal (mode 2).
-    std::vector<std::vector<std::uint32_t>> perBatch(plan.batches.size() * 6u);
+    // T96 / T6.5: four alpha sub-batches per atlas batch -- opaque (0),
+    // blended (1), decal (2), and additive (3), each split by noCull.
+    constexpr std::size_t kWorldSubModes = 8u;
+    std::vector<std::vector<std::uint32_t>> perBatch(plan.batches.size() * kWorldSubModes);
     for (std::size_t triangle = 0; triangle < worldTriangleBatch_.size(); ++triangle) {
       // N05 step 2: one triangle, nothing else. This is the default index path --
       // the filter in setWorldVisDrawList only covers the pvs-clipped one, and
@@ -1355,11 +1392,11 @@ bool Renderer::uploadWorldGeometry(const BspMap& map, const std::vector<WorldTex
     // every blended range is drawn after every opaque one. Per-triangle
     // back-to-front sorting is NOT done here (the pass has no per-triangle sort)
     // and that limit is stated in docs/T96-ALPHA-PLAN.md.
-    for (int subMode = 0; subMode < 6; ++subMode) {
+    for (int subMode = 0; subMode < static_cast<int>(kWorldSubModes); ++subMode) {
       const int alphaMode = subMode / 2;
       const bool noCull = (subMode % 2) != 0;
       for (std::size_t batch = 0; batch < plan.batches.size(); ++batch) {
-        const std::size_t sub = batch * 6u + static_cast<std::size_t>(subMode);
+        const std::size_t sub = batch * kWorldSubModes + static_cast<std::size_t>(subMode);
         if (sub >= perBatch.size()) continue;
         WorldDrawBatch draw;
         draw.alphaMode = alphaMode;
@@ -1393,7 +1430,7 @@ bool Renderer::uploadWorldGeometry(const BspMap& map, const std::vector<WorldTex
         // --world-albedo frame collapsed to a single colour, 88,88,88).
         // The draw loop skips a zero-length range anyway.
         worldDrawBatches_.push_back(draw);
-        if ((alphaMode == 1 || alphaMode == 2) && draw.indexCount > 0) ++worldBlendedBatchCount_;
+        if ((alphaMode == 1 || alphaMode == 2 || alphaMode == 3) && draw.indexCount > 0) ++worldBlendedBatchCount_;
         if (!perBatch[sub].empty()) {
           grouped.insert(grouped.end(), perBatch[sub].begin(), perBatch[sub].end());
         }
@@ -1411,7 +1448,7 @@ bool Renderer::uploadWorldGeometry(const BspMap& map, const std::vector<WorldTex
         return false;
       }
       D3D11_MAPPED_SUBRESOURCE mapped{};
-      if (FAILED(context_->Map(indexBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+      if (FAILED(context_->Map(indexBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData) {
         lastError_ = E_FAIL;
         return false;
       }
@@ -1715,9 +1752,10 @@ bool Renderer::setWorldVisDrawList(const WorldVisClipReading& reading,
     worldVisDrawnTriangles_ = worldVertexCount_ / 3u;
     return true;
   }
-  // The draw table stores opaque, blended, then decal entries.
+  // The draw table stores opaque, blended, decal, then additive entries.
+  constexpr std::size_t kWorldSubModes = 8u;
   const std::size_t entryCount = worldDrawBatches_.size();
-  const std::size_t atlasBatches = entryCount / 6u;
+  const std::size_t atlasBatches = entryCount / kWorldSubModes;
   const auto entryFor = [&](std::size_t triangle) -> std::size_t {
     if (worldIsolatedTriangle_ >= 0 && triangle != static_cast<std::size_t>(worldIsolatedTriangle_)) {
       return entryCount;
@@ -1725,7 +1763,7 @@ bool Renderer::setWorldVisDrawList(const WorldVisClipReading& reading,
     const int sub = triangle < worldTriangleBatch_.size() ? worldTriangleBatch_[triangle] : 0;
     if (sub < 0) return entryCount;
     const auto at = static_cast<std::size_t>(sub);
-    return (at % 6u) * atlasBatches + at / 6u;
+    return (at % kWorldSubModes) * atlasBatches + at / kWorldSubModes;
   };
   std::vector<UINT> cursors(entryCount);
   worldTriangleDrawn_.assign(worldTriangleBatch_.size(), 0);
@@ -1765,8 +1803,9 @@ bool Renderer::setWorldVisDrawList(const WorldVisClipReading& reading,
     worldIndexBuffer_ = std::move(buffer);
     worldIndexCapacity_ = needed;
   }
+  if (!worldIndexBuffer_) { worldVisClipApplied_ = false; worldVisClipReason_ = "world index buffer unavailable"; worldVisDrawnTriangles_ = worldVertexCount_ / 3u; return false; }
   D3D11_MAPPED_SUBRESOURCE mapped{};
-  if (FAILED(context_->Map(worldIndexBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+  if (FAILED(context_->Map(worldIndexBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData) {
     worldVisClipApplied_ = false;
     worldVisClipReason_ = "Map refused the pvs index buffer";
     worldVisDrawnTriangles_ = worldVertexCount_ / 3u;

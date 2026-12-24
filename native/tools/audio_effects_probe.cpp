@@ -449,21 +449,21 @@ int runPlayerFaultSelfTest() {
     AudioEventScheduler scheduler;
     scheduler.setResolver([](const std::string&, WavPcmData& out) { out = tinyWav(); return true; });
     SoundEventTimeline timeline;
-    for (std::int32_t tick = 1; tick <= 10; ++tick) {
+    for (std::int32_t tick = 1; tick <= 34; ++tick) {
       scheduleGameplaySound(timeline, soundAt(tick, "weapons/rocket_shoot.wav", 0.0f), 10.0);
     }
     timeline.sortByTick();
     scheduler.reset(0);
-    scheduler.advance(timeline, 8);
+    scheduler.advance(timeline, 32);
     g_fake.close.results = {WAVERR_STILLPLAYING};
-    scheduler.reset(8);
-    checks.check(scheduler.stuckVoiceCount() == 8, "pool-all-voices-stuck");
+    scheduler.reset(32);
+    checks.check(scheduler.stuckVoiceCount() == 32, "pool-all-voices-stuck");
     g_fake.close.results.clear();
-    scheduler.advance(timeline, 9);
-    checks.check(scheduler.stats().eventsPlayed == 1 && scheduler.stuckVoiceCount() == 7,
+    scheduler.advance(timeline, 33);
+    checks.check(scheduler.stats().eventsPlayed == 1 && scheduler.stuckVoiceCount() == 31,
       "pool-recovers-next-sound");
     const auto closes = g_fake.closes;
-    scheduler.advance(timeline, 10);
+    scheduler.advance(timeline, 34);
     checks.check(scheduler.stats().eventsPlayed == 2 && g_fake.closes == closes + 1,
       "pool-reuses-recovered-voice");
     scheduler.stop();

@@ -144,6 +144,7 @@ inline bool parseDynamicBrushModelToken(const std::string& path, std::int32_t& o
 inline bool serverClassMatchesDynamicBrush(const std::string& bspClass, const std::string& serverClass) {
   struct Pair { const char* bsp; const char* server; };
   static const Pair kPairs[] = {
+    {"func_brush", "CFuncBrush"},
     {"func_wall_toggle", "CFuncWallToggle"},
     {"func_door", "CBaseDoor"},
     {"func_door_rotating", "CRotDoor"},

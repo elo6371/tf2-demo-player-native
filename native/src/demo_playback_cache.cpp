@@ -24,8 +24,8 @@ extern const char kSourceContent[];
 namespace tf2::native {
 namespace {
 
-constexpr std::uint32_t kVersion = 0x37435044;  // DPC7 (delta/varint/interned + compact archives + parallel XPRESS_HUFF)
-constexpr std::uint32_t kContainerMagic = 0x37435044;  // DPC7
+constexpr std::uint32_t kVersion = 0x39435044;  // DPC9 (+ PlayerAnimEventSample.weaponEntity)
+constexpr std::uint32_t kContainerMagic = 0x39435044;  // DPC9
 constexpr std::size_t kChunkBytes = 1024u * 1024u;
 constexpr std::uint64_t kMaxDecompressedBytes = 1024ull * 1024ull * 1024ull;
 constexpr std::uint64_t kCacheMaxTotalBytes = 512ull * 1024ull * 1024ull;
@@ -246,24 +246,28 @@ void pruneDemoCacheDirectory(const std::filesystem::path& dir, const std::filesy
   };
   std::vector<Entry> entries;
   std::uint64_t total = 0;
-  const std::string keepName = keepPath.filename().string();
-  const std::string keepSha = keepName.size() >= 64 ? keepName.substr(0, 64) : keepName;
-  for (const auto& it : std::filesystem::directory_iterator(dir, ec)) {
-    if (ec || !it.is_regular_file(ec)) continue;
-    const auto ext = it.path().extension().string();
-    if (ext == ".playback") {
+  const std::wstring keepName = keepPath.filename().wstring();
+  const std::wstring keepSha = keepName.size() >= 64 ? keepName.substr(0, 64) : keepName;
+  std::filesystem::directory_iterator it(dir, ec);
+  const std::filesystem::directory_iterator end;
+  for (; !ec && it != end; it.increment(ec)) {
+    std::error_code entryEc;
+    if (!it->is_regular_file(entryEc) || entryEc) continue;
+    const std::wstring ext = it->path().extension().wstring();
+    if (ext == L".playback") {
       std::error_code rmEc;
-      std::filesystem::remove(it.path(), rmEc);
+      std::filesystem::remove(it->path(), rmEc);
       continue;
     }
-    if (ext != ".analysis") continue;
-    const auto sz = it.file_size(ec);
-    if (ec) continue;
-    const auto mt = it.last_write_time(ec);
+    if (ext != L".analysis") continue;
+    const auto sz = it->file_size(entryEc);
+    if (entryEc) continue;
+    const auto mt = it->last_write_time(entryEc);
+    if (entryEc) continue;
     total += sz;
-    const std::string itName = it.path().filename().string();
-    if (it.path() == keepPath || (!keepSha.empty() && itName.rfind(keepSha, 0) == 0)) continue;
-    entries.push_back({it.path(), sz, mt});
+    const std::wstring itName = it->path().filename().wstring();
+    if (it->path() == keepPath || (!keepSha.empty() && itName.rfind(keepSha, 0) == 0)) continue;
+    entries.push_back({it->path(), sz, mt});
   }
   if (total <= kCacheMaxTotalBytes) return;
   std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
@@ -297,6 +301,113 @@ bool fields(Archive& archive, Value& v) {
 #include "demo_playback_cache_fields.inc"
 }
 
+struct ChunkDesc {
+  std::size_t inOffset = 0;
+  std::size_t outOffset = 0;
+  std::uint32_t rawLen = 0;
+  std::uint32_t compLen = 0;
+};
+
+// Sliding 8-chunk parallel decompressor so loading a large playback cache keeps
+// peak memory at ~8 MB instead of pre-allocating up to 1 GB contiguously.
+class ChunkStreamReader {
+public:
+  static constexpr std::size_t kBatchChunks = 8u;
+  ChunkStreamReader(std::shared_ptr<const void> mapped, const std::uint8_t* src,
+      std::vector<ChunkDesc> chunks, std::uint64_t totalRaw)
+      : owner_(std::move(mapped)), src_(src), chunks_(std::move(chunks)), totalRaw_(totalRaw) {}
+
+  std::size_t remaining() const {
+    return totalRaw_ >= consumed_ ? static_cast<std::size_t>(totalRaw_ - consumed_) : 0u;
+  }
+
+  bool readInto(void* dst, std::size_t length) {
+    if (length == 0u) return true;
+    if (length > remaining()) return false;
+    auto* out = static_cast<std::uint8_t*>(dst);
+    while (length > 0u) {
+      if (!ensureCurrentChunk()) return false;
+      const auto& cur = batchBufs_[curInBatch_];
+      const std::size_t avail = cur.size() - curOffset_;
+      const std::size_t copyN = (std::min)(avail, length);
+      std::memcpy(out, cur.data() + curOffset_, copyN);
+      out += copyN;
+      length -= copyN;
+      curOffset_ += copyN;
+      consumed_ += copyN;
+      if (curOffset_ == cur.size()) {
+        ++curInBatch_;
+        curOffset_ = 0u;
+      }
+    }
+    return true;
+  }
+
+private:
+  bool ensureCurrentChunk() {
+    if (curInBatch_ < batchCount_) return true;
+    if (nextChunkIdx_ >= chunks_.size()) return false;
+    const std::size_t count = (std::min)(kBatchChunks, chunks_.size() - nextChunkIdx_);
+    batchBufs_.resize(count);
+    const unsigned hw = std::thread::hardware_concurrency();
+    const std::size_t workerCount = (std::max)(std::size_t{1},
+        (std::min)(count, static_cast<std::size_t>(hw > 0 ? (std::min)(hw, 8u) : 4u)));
+    std::atomic<std::size_t> localNext{0};
+    std::atomic<bool> ok{true};
+    const std::size_t baseIdx = nextChunkIdx_;
+    auto workerFn = [&]() {
+      DECOMPRESSOR_HANDLE h = nullptr;
+      if (!CreateDecompressor(COMPRESS_ALGORITHM_XPRESS_HUFF, nullptr, &h) || !h) {
+        ok.store(false, std::memory_order_relaxed);
+        return;
+      }
+      while (ok.load(std::memory_order_relaxed)) {
+        const std::size_t local = localNext.fetch_add(1, std::memory_order_relaxed);
+        if (local >= count) break;
+        const auto& c = chunks_[baseIdx + local];
+        auto& dst = batchBufs_[local];
+        dst.resize(c.rawLen);
+        if (c.compLen == 0u) {
+          std::memcpy(dst.data(), src_ + c.inOffset, c.rawLen);
+        } else {
+          SIZE_T written = 0;
+          if (!Decompress(h, src_ + c.inOffset, c.compLen, dst.data(), c.rawLen, &written)
+              || written != c.rawLen) {
+            ok.store(false, std::memory_order_relaxed);
+            break;
+          }
+        }
+      }
+      CloseDecompressor(h);
+    };
+    if (workerCount == 1u) {
+      workerFn();
+    } else {
+      std::vector<std::thread> workers;
+      workers.reserve(workerCount);
+      for (std::size_t i = 0; i < workerCount; ++i) workers.emplace_back(workerFn);
+      for (auto& w : workers) w.join();
+    }
+    if (!ok.load(std::memory_order_relaxed)) return false;
+    nextChunkIdx_ += count;
+    batchCount_ = count;
+    curInBatch_ = 0u;
+    curOffset_ = 0u;
+    return true;
+  }
+
+  std::shared_ptr<const void> owner_;
+  const std::uint8_t* src_ = nullptr;
+  std::vector<ChunkDesc> chunks_;
+  std::uint64_t totalRaw_ = 0u;
+  std::uint64_t consumed_ = 0u;
+  std::vector<std::vector<std::uint8_t>> batchBufs_;
+  std::size_t nextChunkIdx_ = 0u;
+  std::size_t batchCount_ = 0u;
+  std::size_t curInBatch_ = 0u;
+  std::size_t curOffset_ = 0u;
+};
+
 template<bool Reading>
 class CacheArchive {
   template<class T> static constexpr bool scalar =
@@ -304,19 +415,16 @@ class CacheArchive {
 
 public:
   explicit CacheArchive(CompressedChunkWriter& output) : out_(&output) {}
-  CacheArchive(std::shared_ptr<const void> mapped, std::size_t length)
-      : owner_(std::move(mapped)), cursor_(static_cast<const std::uint8_t*>(owner_.get())),
-        remaining_(length), allocationLimit_(std::clamp<std::size_t>(
-          length * 4ull, 1024ull * 1024ull * 1024ull, 8ull * 1024ull * 1024ull * 1024ull)) {}
+  explicit CacheArchive(ChunkStreamReader& stream)
+      : stream_(&stream), allocationLimit_(std::clamp<std::size_t>(
+          stream.remaining() * 4ull, 1024ull * 1024ull * 1024ull, 8ull * 1024ull * 1024ull * 1024ull)) {}
 
   template<class... T> bool operator()(T&... values) { return (field(values) && ...); }
-  std::size_t remaining() const { return remaining_; }
+  std::size_t remaining() const { return stream_ ? stream_->remaining() : 0u; }
 
 private:
   CompressedChunkWriter* out_ = nullptr;
-  std::shared_ptr<const void> owner_;
-  const std::uint8_t* cursor_ = nullptr;
-  std::size_t remaining_ = 0;
+  ChunkStreamReader* stream_ = nullptr;
   std::size_t allocationLimit_ = 0;
   std::size_t allocation_ = 0;
   unsigned depth_ = 0;
@@ -390,19 +498,20 @@ public:
   }
 private:
 
-  bool take(std::size_t length, const std::uint8_t*& data) {
-    if (length > remaining_) return false;
-    data = cursor_;
-    cursor_ += length;
-    remaining_ -= length;
-    return true;
+  bool readAppend(std::vector<std::uint8_t>& out, std::size_t length) {
+    if (length == 0u) return true;
+    if (!stream_ || length > stream_->remaining()) return false;
+    const std::size_t prev = out.size();
+    out.resize(prev + length);
+    return stream_->readInto(out.data() + prev, length);
   }
 
   bool charge(std::size_t count, std::size_t element) {
     // The in-memory maps and strings have per-entry overhead absent from the file.
-    if (count > kMaxElements || count > remaining_ || count > (allocationLimit_ - allocation_) / element) {
+    const std::size_t rem = remaining();
+    if (count > kMaxElements || count > rem || count > (allocationLimit_ - allocation_) / element) {
       std::fprintf(stderr, "playback-cache: allocation rejected count=%zu element=%zu used=%zu remaining=%zu\n",
-        count, element, allocation_, remaining_);
+        count, element, allocation_, rem);
       return false;
     }
     allocation_ += count * element;
@@ -412,10 +521,7 @@ private:
   template<class T> bool bytes(T* data, std::size_t length) {
     if (length == 0) return true;
     if constexpr (Reading) {
-      const std::uint8_t* source = nullptr;
-      if (!take(length, source)) return false;
-      std::memcpy(data, source, length);
-      return true;
+      return stream_ && stream_->readInto(data, length);
     } else {
       return out_->write(data, length);
     }
@@ -479,7 +585,7 @@ private:
     std::uint32_t count = 0;
     if (!field(count) || !charge(count, sizeof(T))) return false;
     if constexpr (scalar<T> && !std::is_same_v<T, bool>) {
-      if (count > remaining_ / sizeof(T)) return false;
+      if (count > remaining() / sizeof(T)) return false;
       value.resize(count);
       return bytes(value.data(), count * sizeof(T));
     } else {
@@ -659,16 +765,13 @@ private:
     }
     const std::size_t fbytes = ((fields & 2u) ? 4u : 0u) + ((fields & 4u) ? 4u : 0u) + ((fields & 8u) ? 4u : 0u);
     if (fbytes > 0u) {
-      const std::uint8_t* fp = nullptr;
-      if (!take(fbytes, fp)) return false;
-      out.insert(out.end(), fp, fp + fbytes);
+      if (!readAppend(out, fbytes)) return false;
     }
     if (fields & 16u) {
       std::uint32_t slen = 0;
-      const std::uint8_t* sp = nullptr;
-      if (!readVarUint(slen) || !take(slen, sp)) return false;
+      if (!readVarUint(slen) || slen > remaining()) return false;
       appendRaw(out, slen);
-      out.insert(out.end(), sp, sp + slen);
+      if (!readAppend(out, slen)) return false;
     }
     if (fields & 32u) {
       std::uint32_t cnt = 0;
@@ -729,10 +832,9 @@ private:
     }
     if (mode == 2u) {
       std::uint32_t length = 0;
-      if (!field(length) || length == 0u) return false;
-      const std::uint8_t* data = nullptr;
-      if (!take(length, data)) return false;
-      auto owned = std::make_shared<std::vector<std::uint8_t>>(data, data + length);
+      if (!field(length) || length == 0u || length > remaining()) return false;
+      auto owned = std::make_shared<std::vector<std::uint8_t>>(length);
+      if (!stream_ || !stream_->readInto(owned->data(), length)) return false;
       value = restoreEntityArchive(std::shared_ptr<const void>(owned, owned->data()), length);
       if (!value) return false;
       readArchives_.push_back(value);
@@ -925,12 +1027,6 @@ bool loadDemoPlaybackCache(const std::filesystem::path& path, std::uint32_t prof
   std::memcpy(&totalRaw, src + 8, 8);
   if (magic != kContainerMagic || hdrProfile != profile
       || totalRaw == 0 || totalRaw > kMaxDecompressedBytes) return false;
-  struct ChunkDesc {
-    std::size_t inOffset = 0;
-    std::size_t outOffset = 0;
-    std::uint32_t rawLen = 0;
-    std::uint32_t compLen = 0;
-  };
   std::vector<ChunkDesc> chunks;
   std::size_t inPos = 16;
   std::size_t outPos = 0;
@@ -948,48 +1044,9 @@ bool loadDemoPlaybackCache(const std::filesystem::path& path, std::uint32_t prof
     outPos += rawLen;
   }
   if (outPos != totalRaw) return false;
-  auto rawVec = std::make_shared<std::vector<std::uint8_t>>(static_cast<std::size_t>(totalRaw));
-  const unsigned hw = std::thread::hardware_concurrency();
-  const std::size_t workerCount = (std::max)(std::size_t{1}, (std::min)(chunks.size(), static_cast<std::size_t>(hw > 0 ? (std::min)(hw, 8u) : 4u)));
-  std::atomic<std::size_t> nextChunk{0};
-  std::atomic<bool> decompOk{true};
-  auto workerFn = [&]() {
-    DECOMPRESSOR_HANDLE h = nullptr;
-    if (!CreateDecompressor(COMPRESS_ALGORITHM_XPRESS_HUFF, nullptr, &h) || !h) {
-      decompOk.store(false, std::memory_order_relaxed);
-      return;
-    }
-    while (decompOk.load(std::memory_order_relaxed)) {
-      const std::size_t idx = nextChunk.fetch_add(1, std::memory_order_relaxed);
-      if (idx >= chunks.size()) break;
-      const auto& c = chunks[idx];
-      if (c.compLen == 0) {
-        std::memcpy(rawVec->data() + c.outOffset, src + c.inOffset, c.rawLen);
-      } else {
-        SIZE_T written = 0;
-        if (!Decompress(h, src + c.inOffset, c.compLen,
-              rawVec->data() + c.outOffset, c.rawLen, &written)
-            || written != c.rawLen) {
-          decompOk.store(false, std::memory_order_relaxed);
-          break;
-        }
-      }
-    }
-    CloseDecompressor(h);
-  };
-  if (workerCount == 1) {
-    workerFn();
-  } else {
-    std::vector<std::thread> workers;
-    workers.reserve(workerCount);
-    for (std::size_t i = 0; i < workerCount; ++i) workers.emplace_back(workerFn);
-    for (auto& w : workers) w.join();
-  }
-  if (!decompOk.load(std::memory_order_relaxed)) return false;
-  mapped.reset();
-  const std::size_t rawTotalLen = rawVec->size();
-  std::shared_ptr<const void> rawOwner(rawVec, rawVec->data());
-  CacheArchive<true> archive(std::move(rawOwner), rawTotalLen);
+  const std::size_t rawTotalLen = static_cast<std::size_t>(totalRaw);
+  ChunkStreamReader stream(std::move(mapped), src, std::move(chunks), totalRaw);
+  CacheArchive<true> archive(stream);
   std::uint32_t version = 0;
   std::uint32_t cachedProfile = 0;
   std::string source;

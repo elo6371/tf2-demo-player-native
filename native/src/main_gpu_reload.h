@@ -129,6 +129,7 @@
       worldIsolationRequested || worldGeometry != WorldGeometryFilter::All);
     renderer.setWorldIsolatedTriangle(static_cast<int>(isolatedTriangle));
     renderer.setWorldClipCaptureEnabled(worldClipCaptureRequested && isolatedTriangle >= 0);
+    renderer.setRetainWorldTriangleDebugData(worldFaceTraceRequested || worldClipCaptureRequested);
     traceFmt("gpu: world isolation requested=%ld stored=%d",
       isolatedTriangle, renderer.worldIsolatedTriangle());
     // T17: this one changes a draw-time constant, not the upload. It is set here
@@ -1365,8 +1366,17 @@
           const auto& header = texture.header();
           item.decoded.width = header.width;
           item.decoded.height = header.height;
-          if (!lowMemoryProps) {
-            const UINT cap = static_cast<UINT>(std::clamp(persistent.render.textureAtlasMax, 128, 1024));
+          const UINT cap = lowMemoryProps
+            ? 128u
+            : static_cast<UINT>(std::clamp(persistent.render.textureAtlasMax, 128, 1024));
+          if (texture.extractCompressedMipsAtMost(bytes, cap, item.decoded.compressed)) {
+            item.decoded.width = item.decoded.compressed.width;
+            item.decoded.height = item.decoded.compressed.height;
+            if (lowMemoryProps) {
+              item.decoded.sourcePixels = static_cast<std::size_t>(header.width) * header.height;
+              item.decoded.decodedPixels = static_cast<std::size_t>(item.decoded.width) * item.decoded.height;
+            }
+          } else if (!lowMemoryProps) {
             item.decoded.rgba = texture.decodeRgbaAtMost(bytes, cap, item.decoded.width, item.decoded.height);
           } else {
             item.decoded.rgba = texture.decodeRgbaAtMost(bytes, 128u, item.decoded.width, item.decoded.height);
@@ -1378,7 +1388,7 @@
         }
       });
       for (auto& item : pendingModelDecodes) {
-        if (!item.decoded.rgba.empty()) {
+        if (item.decoded.hasPixels()) {
           parallelModelVtfs.emplace(std::move(item.path), std::move(item.decoded));
         }
       }
@@ -1390,7 +1400,7 @@
           if (painted.vtfPath.empty() || !queuedOverlayPaths.insert(painted.vtfPath).second) continue;
           if (!lowMemoryProps) {
             const auto preIt = parallelModelVtfs.find(painted.vtfPath);
-            if (preIt != parallelModelVtfs.end()) {
+            if (preIt != parallelModelVtfs.end() && !preIt->second.rgba.empty()) {
               parallelOverlayVtfs.emplace(painted.vtfPath, preIt->second);
               continue;
             }
@@ -1451,7 +1461,7 @@
       std::size_t preparedPainted = 0;
       for (const auto& painted : prepared.paintedSlots) {
         const auto preFirst = parallelModelVtfs.find(painted.vtfPath);
-        if (preFirst == parallelModelVtfs.end() || preFirst->second.rgba.empty()) {
+        if (preFirst == parallelModelVtfs.end() || !preFirst->second.hasPixels()) {
           traceFmt("gpu: model %zu/%zu slot=%u family=%u decode-failed %.1fms %s", preparedIndex,
             preparedEntityMeshes.size(), painted.materialSlot, painted.skinFamily,
             traceNowMs() - modelBeginMs, painted.vtfPath.c_str());
@@ -1460,17 +1470,21 @@
         const UINT preparedWidth = preFirst->second.width;
         const UINT preparedHeight = preFirst->second.height;
         const auto& preparedRgba = preFirst->second.rgba;
+        const tf2::native::VtfCompressedImage* preparedCompressedPtr =
+          preFirst->second.compressed.empty() ? nullptr : &preFirst->second.compressed;
         const std::vector<std::uint8_t>* secondRgbaPtr = nullptr;
+        const tf2::native::VtfCompressedImage* secondCompressedPtr = nullptr;
         UINT secondWidth = 0, secondHeight = 0;
         static const std::vector<std::uint8_t> kEmptyRgba;
         if (!painted.secondVtfPath.empty()) {
           const auto preSecond = parallelModelVtfs.find(painted.secondVtfPath);
-          if (preSecond == parallelModelVtfs.end() || preSecond->second.rgba.empty()) {
+          if (preSecond == parallelModelVtfs.end() || !preSecond->second.hasPixels()) {
             traceFmt("gpu: map-model second-texture-refused path=%s material=%s texture=%s",
               prepared.path.c_str(), painted.vmtPath.c_str(), painted.secondVtfPath.c_str());
             continue;
           }
           secondRgbaPtr = &preSecond->second.rgba;
+          if (!preSecond->second.compressed.empty()) secondCompressedPtr = &preSecond->second.compressed;
           secondWidth = preSecond->second.width;
           secondHeight = preSecond->second.height;
         }
@@ -1478,7 +1492,7 @@
         if (renderer.uploadEntityModelTexture(prepared.cacheKey, painted.materialSlot, painted.skinFamily,
               preparedRgba, preparedWidth, preparedHeight, painted.materialFlags,
               secondRgba, secondWidth, secondHeight,
-              painted.proxy)) {
+              painted.proxy, nullptr, nullptr, preparedCompressedPtr, secondCompressedPtr)) {
           ++preparedPainted;
           if (prepared.path.rfind("models/effects/cappoint", 0) == 0) {
             traceFmt("map: material-upload path=%s slot=%u family=%u flags=%u secondBytes=%zu",
@@ -1520,26 +1534,29 @@
         auto& base = staticPropTextures[slot.vtfPath];
         UINT width = 0, height = 0;
         const std::vector<std::uint8_t>* rgbaPtr = nullptr;
+        const tf2::native::VtfCompressedImage* compressedPtr = nullptr;
         static const std::vector<std::uint8_t> kEmptyPropRgba;
         if (!base.view()) {
           const auto preIt = parallelModelVtfs.find(slot.vtfPath);
-          if (preIt == parallelModelVtfs.end() || preIt->second.rgba.empty()) continue;
+          if (preIt == parallelModelVtfs.end() || !preIt->second.hasPixels()) continue;
           width = preIt->second.width;
           height = preIt->second.height;
           sourcePropPixels += preIt->second.sourcePixels;
           decodedPropPixels += preIt->second.decodedPixels;
           rgbaPtr = &preIt->second.rgba;
+          if (!preIt->second.compressed.empty()) compressedPtr = &preIt->second.compressed;
         } else {
           ++staticPropTextureReuses;
         }
         tf2::native::Texture2D* second = nullptr;
         const std::vector<std::uint8_t>* secondRgbaPtr = nullptr;
+        const tf2::native::VtfCompressedImage* secondCompressedPtr = nullptr;
         UINT secondWidth = 0, secondHeight = 0;
         if (!slot.secondVtfPath.empty()) {
           second = &staticPropTextures[slot.secondVtfPath];
           if (!second->view()) {
             const auto preSecond = parallelModelVtfs.find(slot.secondVtfPath);
-            if (preSecond == parallelModelVtfs.end() || preSecond->second.rgba.empty()) {
+            if (preSecond == parallelModelVtfs.end() || !preSecond->second.hasPixels()) {
               traceFmt("gpu: map-model second-texture-refused path=%s material=%s texture=%s",
                 prepared.path.c_str(), slot.vmtPath.c_str(), slot.secondVtfPath.c_str());
               continue;
@@ -1549,6 +1566,7 @@
             sourcePropPixels += preSecond->second.sourcePixels;
             decodedPropPixels += preSecond->second.decodedPixels;
             secondRgbaPtr = &preSecond->second.rgba;
+            if (!preSecond->second.compressed.empty()) secondCompressedPtr = &preSecond->second.compressed;
           } else {
             ++staticPropTextureReuses;
           }
@@ -1556,7 +1574,8 @@
         if (renderer.uploadEntityModelTexture(prepared.cacheKey, slot.materialSlot,
               slot.skinFamily, rgbaPtr ? *rgbaPtr : kEmptyPropRgba, width, height,
               slot.materialFlags, secondRgbaPtr ? *secondRgbaPtr : kEmptyPropRgba,
-              secondWidth, secondHeight, slot.proxy, &base, second)) ++painted;
+              secondWidth, secondHeight, slot.proxy, &base, second,
+              compressedPtr, secondCompressedPtr)) ++painted;
       }
       if (painted > 0) ++staticPropMeshesUploaded;
     }

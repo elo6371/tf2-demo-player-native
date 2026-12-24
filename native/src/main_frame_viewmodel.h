@@ -163,6 +163,7 @@
         // the previous weapon's holster clip followed by the new weapon's draw
         // clip; between switches it releases ownership so the recorded
         // m_nSequence path below is exactly what it was before A13.
+        bool switchOverrideApplied = false;
         if (tf2::native::main_internal::g_cliSwitchAnimation) {
           if (weaponSwitch.hasLastViewEntity && lookup.viewEntity != weaponSwitch.lastViewEntity) {
             // A spectate target change is a different player, not a weapon
@@ -188,8 +189,9 @@
 
           const std::int32_t switchTick = sceneTickKnown && sceneTick >= resolvedSceneTick
             ? sceneTick : resolvedSceneTick;
-          const float switchSubTickAlpha = g_playback.enabled
-            ? static_cast<float>(0.0)
+          const double fracTick = g_playbackControl.fractionalTick();
+          const float switchSubTickAlpha = g_playback.enabled && std::isfinite(fracTick)
+            ? static_cast<float>(std::clamp(fracTick - std::floor(fracTick), 0.0, 1.0))
             : 0.0f;
           const auto switchOutcome = tf2::native::advanceWeaponSwitch(
             weaponSwitch.state, switchTick,
@@ -220,20 +222,37 @@
           }
           weaponSwitch.lastPhase = switchOutcome.phase;
 
-          // The recorded sequence can be weapon-specific or already be an
-          // attack. Only synthesize a switch when it has no animation binding.
-          bool recordedSequenceBound = false;
-          if (switchBinding != nullptr && animationInput.hasSequence
-              && animationInput.sequence >= 0
+          // On SourceTV (no CTFViewModel entity) or when the recorded sequence is
+          // unbound or merely idle, drive the weapon's class-specific draw/deploy
+          // transition so every class smoothly raises newly switched weapons.
+          bool recordedSequenceActiveAction = false;
+          bool recordedSequenceWrongWeapon = false;
+          if (lookup.input.entityIndex >= 0 && switchBinding != nullptr
+              && animationInput.hasSequence && animationInput.sequence >= 0
               && static_cast<std::size_t>(animationInput.sequence)
                 < switchBinding->anims.sequences.size()) {
             const auto& recorded = switchBinding->anims.sequences[
               static_cast<std::size_t>(animationInput.sequence)];
-            recordedSequenceBound = recorded.animDesc >= 0
+            const bool bound = recorded.animDesc >= 0
               && static_cast<std::size_t>(recorded.animDesc)
                 < switchBinding->anims.animations.size();
+            if (bound) {
+              std::string lo = recorded.label;
+              for (char& ch : lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+              const bool isIdle = lo == "idle" || lo == "ref" || lo.find("idle") != std::string::npos;
+              recordedSequenceActiveAction = !isIdle;
+              recordedSequenceWrongWeapon = !tf2::native::viewModelSequenceMatchesWeapon(
+                recorded.label, switchWeapon.worldModelPath);
+            }
           }
-          if (switchOutcome.overrideActive && !recordedSequenceBound) {
+          if (switchOutcome.triggered) {
+            viewModelAnimTransition = {};
+          }
+          if (switchOutcome.overrideActive
+              && (!recordedSequenceActiveAction
+                  || recordedSequenceWrongWeapon
+                  || switchOutcome.triggered
+                  || switchOutcome.phase == tf2::native::WeaponSwitchPhase::Deploying)) {
             animationInput.hasSequence = true;
             animationInput.sequence = switchOutcome.activeSequence;
             // The transition owns the cursor: the cycle comes from elapsed
@@ -241,9 +260,25 @@
             animationInput.sequenceStartTick = -1;
             animationInput.hasCycle = true;
             animationInput.cycle = switchOutcome.activeCycle;
+            switchOverrideApplied = true;
+          } else if (recordedSequenceWrongWeapon && switchBinding != nullptr) {
+            const std::int32_t idleSeq = tf2::native::findViewModelIdleSequence(
+              switchBinding, switchWeapon.worldModelPath);
+            if (idleSeq >= 0) {
+              animationInput.hasSequence = true;
+              animationInput.sequence = idleSeq;
+              animationInput.sequenceStartTick = -1;
+              animationInput.hasCycle = true;
+              animationInput.cycle = 0.0f;
+              viewModelAnimTransition = {};
+            }
           }
           weaponSwitch.lastBinding = switchBinding;
           weaponSwitch.lastArmsPath = animationInput.entityModelPath;
+          if (switchOverrideApplied) {
+            weaponSwitch.lastObservedModelIndex = animationInput.hasModelIndex ? animationInput.modelIndex : -1;
+            weaponSwitch.lastObservedModelPath = animationInput.entityModelPath;
+          }
         }
         // T6.3: protect against model switches (CTFViewModel::m_nModelIndex or
         // entityModelPath change): reset cycle=0 on the switch frame, clamp/fallback
@@ -274,28 +309,220 @@
           const auto* targetBinding = viewModelAnimations.resolve(
             animationInput.entityModelPath, checkStatus, checkReason);
           if (targetBinding != nullptr && !targetBinding->anims.sequences.empty()) {
+            const std::string fallbackWeaponPath = (lookup.input.entityIndex < 0)
+              ? readViewModelWeapon().worldModelPath : std::string{};
+            // Non-recorder players without a networked CTFViewModel (entityIndex < 0)
+            // drive 1P fire, melee swing, and reload from CTEPlayerAnimEvent + CTEFireBullets.
+            if (lookup.input.entityIndex < 0 && !switchOverrideApplied
+                && viewModelSequenceOverride < 0 && observedPlayer > 0) {
+              const std::int32_t actionTick = sceneTickKnown && sceneTick >= resolvedSceneTick
+                ? sceneTick : resolvedSceneTick;
+              const std::int32_t minAllowedTick = weaponSwitch.state.switchStartTick >= 0
+                ? std::max(weaponSwitch.state.switchStartTick, actionTick - 600)
+                : std::max<std::int32_t>(0, actionTick - 600);
+              const auto activeWepLookup = readViewModelWeapon();
+              const std::uint16_t activeWepEnt = (activeWepLookup.weaponEntityIndex > 0)
+                ? static_cast<std::uint16_t>(activeWepLookup.weaponEntityIndex) : 0u;
+              bool mapped = false;
+              std::int32_t bestEvTick = -1;
+              tf2::native::ViewModelActionKind actionKind = tf2::native::ViewModelActionKind::AttackPrimary;
+
+              const auto vmEventsIt = playerAnimationEvents.find(
+                static_cast<std::uint16_t>(observedPlayer));
+              if (vmEventsIt != playerAnimationEvents.end()) {
+                auto afterEv = std::upper_bound(
+                  vmEventsIt->second.begin(), vmEventsIt->second.end(), actionTick,
+                  [](std::int32_t tick, const tf2::native::PlayerAnimEventSample* ev) {
+                    return tick < ev->tick;
+                  });
+                while (afterEv != vmEventsIt->second.begin()) {
+                  --afterEv;
+                  const tf2::native::PlayerAnimEventSample& ev = **afterEv;
+                  if (ev.tick < minAllowedTick) break;
+                  if (activeWepEnt != 0 && ev.weaponEntity != 0 && ev.weaponEntity != activeWepEnt) {
+                    continue;
+                  }
+                  if (ev.event == tf2::native::kPlayerAnimEventAttackPrimary) {
+                    actionKind = tf2::native::ViewModelActionKind::AttackPrimary;
+                    bestEvTick = ev.tick;
+                    mapped = true;
+                    break;
+                  } else if (ev.event == tf2::native::kPlayerAnimEventAttackSecondary) {
+                    actionKind = tf2::native::ViewModelActionKind::AttackSecondary;
+                    bestEvTick = ev.tick;
+                    mapped = true;
+                    break;
+                  } else if (ev.event == tf2::native::kPlayerAnimEventReload) {
+                    actionKind = tf2::native::ViewModelActionKind::ReloadStart;
+                    bestEvTick = ev.tick;
+                    mapped = true;
+                    break;
+                  } else if (ev.event == tf2::native::kPlayerAnimEventReloadLoop) {
+                    actionKind = tf2::native::ViewModelActionKind::ReloadLoop;
+                    bestEvTick = ev.tick;
+                    mapped = true;
+                    break;
+                  } else if (ev.event == tf2::native::kPlayerAnimEventReloadEnd) {
+                    actionKind = tf2::native::ViewModelActionKind::ReloadEnd;
+                    bestEvTick = ev.tick;
+                    mapped = true;
+                    break;
+                  }
+                }
+              }
+
+              // Fallback/merge CTEFireBullets when unreliable CTEPlayerAnimEvent was dropped
+              const auto fbEventsIt = playerFireBulletEvents.find(
+                static_cast<std::uint16_t>(observedPlayer));
+              if (fbEventsIt != playerFireBulletEvents.end()) {
+                auto afterFb = std::upper_bound(
+                  fbEventsIt->second.begin(), fbEventsIt->second.end(), actionTick,
+                  [](std::int32_t tick, const tf2::native::DemoWeaponFireEvent* ev) {
+                    return tick < ev->tick;
+                  });
+                if (afterFb != fbEventsIt->second.begin()) {
+                  const tf2::native::DemoWeaponFireEvent& fb = **(afterFb - 1);
+                  if (fb.tick >= minAllowedTick && (!mapped || fb.tick > bestEvTick)) {
+                    actionKind = tf2::native::ViewModelActionKind::AttackPrimary;
+                    bestEvTick = fb.tick;
+                    mapped = true;
+                  }
+                }
+              }
+
+              if (mapped && bestEvTick >= 0) {
+                tf2::native::ViewModelSwitchSequenceInfo actionInfo;
+                const float vmTickRate = static_cast<float>(g_playback.tickRate);
+                if (tf2::native::findViewModelActionSequence(
+                      targetBinding, fallbackWeaponPath, actionKind,
+                      bestEvTick, vmTickRate, actionInfo)
+                    && actionInfo.durationTicks > 0) {
+                  const double vmFrac = g_playbackControl.fractionalTick();
+                  const double subAlpha = (g_playback.enabled && std::isfinite(vmFrac))
+                    ? std::clamp(vmFrac - std::floor(vmFrac), 0.0, 1.0) : 0.0;
+                  const double nowTick = static_cast<double>(actionTick) + subAlpha;
+                  const double elapsedTicks = std::max(0.0, nowTick - static_cast<double>(bestEvTick));
+                  const double durationTicks = static_cast<double>(actionInfo.durationTicks);
+                  const bool isLoop = actionKind == tf2::native::ViewModelActionKind::ReloadLoop;
+                  const double maxLoopTicks = durationTicks * 1.15;
+                  if ((isLoop && elapsedTicks < maxLoopTicks) || (!isLoop && elapsedTicks < durationTicks)) {
+                    double cycle = elapsedTicks / durationTicks;
+                    if (isLoop) cycle = std::min(cycle, 1.0);
+                    animationInput.hasSequence = true;
+                    animationInput.sequence = actionInfo.sequence;
+                    animationInput.sequenceStartTick = -1;
+                    animationInput.hasCycle = true;
+                    animationInput.cycle = static_cast<float>(std::clamp(cycle, 0.0, 1.0));
+                  }
+                }
+              }
+              // POV-only auto-reload fallback for non-recorder players:
+              // When unreliable CTEPlayerAnimEvent reload events are dropped in POV demos,
+              // drive 1P reload animation in lockstep with the POV weapon simulator.
+              if (isPovDemo && observedPlayer != g_recordingClassification.recorderEntityIndex
+                  && !animationInput.hasSequence && !fallbackWeaponPath.empty()) {
+                std::int32_t vmItemDef = -1;
+                if (activeWepEnt > 0 && static_cast<std::size_t>(activeWepEnt) < currentEntityStates.size()) {
+                  vmItemDef = static_cast<std::int32_t>(readMapIntFast(
+                      currentEntityStates[static_cast<std::size_t>(activeWepEnt)],
+                      "m_iItemDefinitionIndex", -1));
+                }
+                const auto povProf = tf2::native::resolvePovWeaponProfile(
+                    vmItemDef, fallbackWeaponPath, activeWepLookup.weaponClassName);
+                if (povProf.maxClip > 0) {
+                  std::int32_t winStart = std::max<std::int32_t>(minAllowedTick, actionTick - 1800);
+                  const auto dIt = playerDeathTicks.find(static_cast<std::uint16_t>(observedPlayer));
+                  if (dIt != playerDeathTicks.end()) {
+                    auto afterDeath = std::upper_bound(dIt->second.begin(), dIt->second.end(), actionTick);
+                    if (afterDeath != dIt->second.begin() && *(afterDeath - 1) > winStart) {
+                      winStart = *(afterDeath - 1);
+                    }
+                  }
+                  std::vector<tf2::native::PovClipSimEvent> simEvents;
+                  if (vmEventsIt != playerAnimationEvents.end()) {
+                    auto it = std::lower_bound(vmEventsIt->second.begin(), vmEventsIt->second.end(), winStart,
+                      [](const tf2::native::PlayerAnimEventSample* ev, std::int32_t t) { return ev->tick < t; });
+                    auto endIt = std::upper_bound(it, vmEventsIt->second.end(), actionTick,
+                      [](std::int32_t t, const tf2::native::PlayerAnimEventSample* ev) { return t < ev->tick; });
+                    for (; it != endIt; ++it) {
+                      if (activeWepEnt != 0 && (*it)->weaponEntity != 0
+                          && (*it)->weaponEntity != activeWepEnt) continue;
+                      const auto c = (*it)->event;
+                      if (c == tf2::native::kPlayerAnimEventAttackPrimary) simEvents.push_back({(*it)->tick, 1});
+                      else if (c == tf2::native::kPlayerAnimEventReloadLoop) simEvents.push_back({(*it)->tick, 2});
+                      else if (c == tf2::native::kPlayerAnimEventReload) simEvents.push_back({(*it)->tick, 3});
+                      else if (c == tf2::native::kPlayerAnimEventReloadEnd) simEvents.push_back({(*it)->tick, 4});
+                    }
+                  }
+                  if (fbEventsIt != playerFireBulletEvents.end()) {
+                    auto it = std::lower_bound(fbEventsIt->second.begin(), fbEventsIt->second.end(), winStart,
+                      [](const tf2::native::DemoWeaponFireEvent* ev, std::int32_t t) { return ev->tick < t; });
+                    auto endIt = std::upper_bound(it, fbEventsIt->second.end(), actionTick,
+                      [](std::int32_t t, const tf2::native::DemoWeaponFireEvent* ev) { return t < ev->tick; });
+                    for (; it != endIt; ++it) {
+                      bool dup = false;
+                      for (const auto& se : simEvents) {
+                        if ((se.kind == 1 || se.kind == 5) && std::abs(se.tick - (*it)->tick) <= 2) {
+                          dup = true;
+                          break;
+                        }
+                      }
+                      if (!dup) simEvents.push_back({(*it)->tick, 5});
+                    }
+                  }
+                  std::stable_sort(simEvents.begin(), simEvents.end(),
+                    [](const tf2::native::PovClipSimEvent& a, const tf2::native::PovClipSimEvent& b) { return a.tick < b.tick; });
+                  const double vmFrac = g_playbackControl.fractionalTick();
+                  const double subAlpha = (g_playback.enabled && std::isfinite(vmFrac))
+                    ? std::clamp(vmFrac - std::floor(vmFrac), 0.0, 1.0) : 0.0;
+                  const auto simRes = tf2::native::simulatePovWeaponFallback(
+                      povProf, simEvents, actionTick, subAlpha);
+                  if (simRes.hasFallbackAction) {
+                    tf2::native::ViewModelSwitchSequenceInfo fbInfo;
+                    const float vmTickRate = static_cast<float>(g_playback.tickRate);
+                    if (tf2::native::findViewModelActionSequence(
+                          targetBinding, fallbackWeaponPath, simRes.fallbackAction,
+                          simRes.fallbackActionStartTick, vmTickRate, fbInfo)
+                        && fbInfo.sequence >= 0) {
+                      animationInput.hasSequence = true;
+                      animationInput.sequence = fbInfo.sequence;
+                      animationInput.sequenceStartTick = -1;
+                      animationInput.hasCycle = true;
+                      animationInput.cycle = simRes.fallbackCycle;
+                    }
+                  }
+                }
+              }
+            }
             const std::size_t seqCount = targetBinding->anims.sequences.size();
             if (!animationInput.hasSequence || animationInput.sequence < 0
                 || static_cast<std::size_t>(animationInput.sequence) >= seqCount) {
-              std::int32_t fallbackSeq = 0;
+              std::int32_t fallbackSeq = -1;
               const bool preferIdle = lookup.input.entityIndex < 0;
-              for (std::size_t si = 0; si < seqCount; ++si) {
-                const auto& lbl = targetBinding->anims.sequences[si].label;
-                if (preferIdle) {
-                  if (lbl.find("idle") != std::string::npos || lbl.find("IDLE") != std::string::npos) {
-                    fallbackSeq = static_cast<std::int32_t>(si);
-                    break;
-                  }
-                  if (lbl.find("draw") != std::string::npos || lbl.find("DRAW") != std::string::npos) {
-                    fallbackSeq = static_cast<std::int32_t>(si);
-                  }
-                } else {
-                  if (lbl.find("draw") != std::string::npos || lbl.find("DRAW") != std::string::npos) {
-                    fallbackSeq = static_cast<std::int32_t>(si);
-                    break;
-                  }
-                  if (lbl.find("idle") != std::string::npos || lbl.find("IDLE") != std::string::npos) {
-                    fallbackSeq = static_cast<std::int32_t>(si);
+              if (preferIdle && !fallbackWeaponPath.empty()) {
+                fallbackSeq = tf2::native::findViewModelIdleSequence(
+                  targetBinding, fallbackWeaponPath);
+              }
+              if (fallbackSeq < 0) {
+                fallbackSeq = 0;
+                for (std::size_t si = 0; si < seqCount; ++si) {
+                  const auto& lbl = targetBinding->anims.sequences[si].label;
+                  if (preferIdle) {
+                    if (lbl.find("idle") != std::string::npos || lbl.find("IDLE") != std::string::npos) {
+                      fallbackSeq = static_cast<std::int32_t>(si);
+                      break;
+                    }
+                    if (lbl.find("draw") != std::string::npos || lbl.find("DRAW") != std::string::npos) {
+                      fallbackSeq = static_cast<std::int32_t>(si);
+                    }
+                  } else {
+                    if (lbl.find("draw") != std::string::npos || lbl.find("DRAW") != std::string::npos) {
+                      fallbackSeq = static_cast<std::int32_t>(si);
+                      break;
+                    }
+                    if (lbl.find("idle") != std::string::npos || lbl.find("IDLE") != std::string::npos) {
+                      fallbackSeq = static_cast<std::int32_t>(si);
+                    }
                   }
                 }
               }
@@ -760,7 +987,9 @@
           for (const auto& bone : drawnRequest.bones) ownerNames.push_back(bone.name);
           const auto merge = tf2::native::buildWearableBoneMatrices(
             weaponBoneBindings, ownerNames, outcome.boneModelMatrices);
-          if (merge.ownerPoseAvailable && merge.mergedBones == weaponBones.size()
+          if (merge.ownerPoseAvailable
+              && (merge.mergedBones == weaponBones.size()
+                  || (isFirstPersonCModel && merge.mergedBones > 0))
               && merge.invalidBones == 0 && merge.matrices.size() == weaponBones.size()) {
             combinedSkinMatrices = outcome.skinMatrices;
             combinedSkinMatrices.insert(combinedSkinMatrices.end(),

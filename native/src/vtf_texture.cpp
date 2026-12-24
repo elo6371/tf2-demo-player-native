@@ -304,6 +304,80 @@ std::vector<std::uint8_t> VtfTexture::decodeRgbaAtMost(
   return selected.decodeRgba(bytes);
 }
 
+bool VtfTexture::extractCompressedMipsAtMost(
+    const std::vector<std::uint8_t>& bytes, std::uint32_t maxExtent,
+    VtfCompressedImage& out) const {
+  out = {};
+  if (header_.isCubemap() || header_.frames != 1 || header_.depth != 1 || header_.mipCount == 0) {
+    return false;
+  }
+  std::uint32_t dxgiFormat = 0;
+  std::uint32_t blockBytes = 0;
+  if (header_.format == 13 || header_.format == 20) {
+    dxgiFormat = 71;  // DXGI_FORMAT_BC1_UNORM
+    blockBytes = 8;
+  } else if (header_.format == 14) {
+    dxgiFormat = 74;  // DXGI_FORMAT_BC2_UNORM
+    blockBytes = 16;
+  } else if (header_.format == 15) {
+    dxgiFormat = 77;  // DXGI_FORMAT_BC3_UNORM
+    blockBytes = 16;
+  } else {
+    return false;
+  }
+  std::uint32_t topW = header_.width;
+  std::uint32_t topH = header_.height;
+  std::uint32_t remainingMips = header_.mipCount;
+  if (maxExtent > 0) {
+    while (remainingMips > 1 && std::max(topW, topH) > maxExtent) {
+      topW = std::max(1u, topW / 2);
+      topH = std::max(1u, topH / 2);
+      --remainingMips;
+    }
+  }
+  if (topW < 4 || topH < 4 || (topW & 3u) != 0 || (topH & 3u) != 0) {
+    return false;
+  }
+  std::vector<VtfCompressedMip> mips;
+  mips.reserve(remainingMips);
+  std::uint32_t mw = topW;
+  std::uint32_t mh = topH;
+  std::uint64_t totalBytes = 0;
+  for (std::uint32_t m = 0; m < remainingMips; ++m) {
+    const std::uint32_t blocksX = std::max(1u, (mw + 3u) / 4u);
+    const std::uint32_t blocksY = std::max(1u, (mh + 3u) / 4u);
+    const std::uint32_t rowPitch = blocksX * blockBytes;
+    const std::size_t byteSize = static_cast<std::size_t>(rowPitch) * blocksY;
+    mips.push_back(VtfCompressedMip{mw, mh, rowPitch, 0, byteSize});
+    totalBytes += byteSize;
+    mw = std::max(1u, mw / 2u);
+    mh = std::max(1u, mh / 2u);
+  }
+  if (totalBytes == 0 || totalBytes > kMaxVtfChainBytes
+      || header_.mipStart + totalBytes > bytes.size()) {
+    return false;
+  }
+  std::vector<std::size_t> srcOffsets(remainingMips, 0);
+  std::uint64_t srcCursor = header_.mipStart;
+  for (std::size_t rev = remainingMips; rev > 0; --rev) {
+    const std::size_t idx = rev - 1;
+    srcOffsets[idx] = static_cast<std::size_t>(srcCursor);
+    srcCursor += mips[idx].byteSize;
+  }
+  out.data.resize(static_cast<std::size_t>(totalBytes));
+  std::size_t dstCursor = 0;
+  for (std::size_t idx = 0; idx < remainingMips; ++idx) {
+    mips[idx].offset = dstCursor;
+    std::memcpy(out.data.data() + dstCursor, bytes.data() + srcOffsets[idx], mips[idx].byteSize);
+    dstCursor += mips[idx].byteSize;
+  }
+  out.dxgiFormat = dxgiFormat;
+  out.width = topW;
+  out.height = topH;
+  out.mips = std::move(mips);
+  return true;
+}
+
 std::vector<std::uint8_t> VtfTexture::decodeCubeFaceRgba(const std::vector<std::uint8_t>& bytes,
     int face, std::uint32_t& width, std::uint32_t& height, std::string* error) const {
   width = 0;

@@ -122,6 +122,28 @@ MatchTimelineReport buildMatchTimeline(const DemoNetworkSummary& summary,
     if (info.name.empty()) continue;
     nameByUserid[userId] = info.name;
   }
+  for (const DemoUserInfoSample& info : summary.userInfoSamples) {
+    const std::int32_t userId = static_cast<std::int32_t>(info.userId);
+    if (entityByUserid.find(userId) == entityByUserid.end()) {
+      entityByUserid[userId] = static_cast<std::int32_t>(info.entryIndex + 1u);
+    }
+    if (!info.name.empty() && nameByUserid.find(userId) == nameByUserid.end()) {
+      nameByUserid[userId] = info.name;
+    }
+  }
+  for (const DemoGameEvent& ev : summary.gameEvents) {
+    if (ev.name == "player_connect" || ev.name == "player_connect_client"
+        || ev.name == "player_info" || ev.name == "player_changename") {
+      const std::int32_t uid = eventFieldInt(ev, "userid");
+      if (uid > 0) {
+        const std::string pname = ev.name == "player_changename"
+          ? eventFieldText(ev, "newname") : eventFieldText(ev, "name");
+        if (!pname.empty()) {
+          nameByUserid[uid] = pname;
+        }
+      }
+    }
+  }
   report.firstServerTick = summary.gameEvents.front().tick;
   report.lastServerTick = summary.gameEvents.front().tick;
   for (const DemoGameEvent& event : summary.gameEvents) {
@@ -389,9 +411,14 @@ MatchTimelineReport buildMatchTimeline(const DemoNetworkSummary& summary,
   resolveKillList(report.kills, true);
   resolveKillList(report.objectKills, false);
   if (motion != nullptr) {
-    report.anomalyCount = motion->anomalies.size();
+    std::size_t nonHighlightCount = 0;
+    for (const MotionAnomaly& anomaly : motion->anomalies) {
+      if (!isHighlightAnomalyKind(anomaly.kind)) ++nonHighlightCount;
+    }
+    report.anomalyCount = nonHighlightCount;
     report.hintCount = motion->hints.size();
     for (const MotionAnomaly& anomaly : motion->anomalies) {
+      if (isHighlightAnomalyKind(anomaly.kind)) continue;
       const std::size_t owner = roundIndexForTick(report.rounds, anomaly.startTick);
       if (owner >= report.rounds.size()) {
         ++report.anomaliesOutsideRounds;
@@ -932,6 +959,235 @@ DemoMatchStats buildDemoMatchStats(const DemoNetworkSummary& summary) {
       entityByUser[static_cast<std::int32_t>(info.userId)] = static_cast<std::uint16_t>(info.entityIndex);
     }
   }
+  // Entity-snapshot fallback for SourceTV demos lacking player_hurt / player_healed / player_chargedeployed.
+  if (!result.damageRecorded || !result.healingRecorded || !result.ubersRecorded) {
+    auto readIntProp = [](const EntityPropertyValue& v, std::int32_t& out) -> bool {
+      if (v.type == SendPropType::Int) { out = static_cast<std::int32_t>(v.intValue); return true; }
+      if (v.type == SendPropType::Float) { out = static_cast<std::int32_t>(v.x); return true; }
+      return false;
+    };
+    auto readFloatProp = [](const EntityPropertyValue& v, float& out) -> bool {
+      if (v.type == SendPropType::Float) { out = v.x; return true; }
+      if (v.type == SendPropType::Int) { out = static_cast<float>(v.intValue); return true; }
+      return false;
+    };
+    std::int32_t prClassId = -1;
+    std::int32_t playerClassId = -1;
+    std::int32_t medigunClassId = -1;
+    for (const auto& schema : summary.serverClassSchemas) {
+      if (schema.name == "CTFPlayerResource") prClassId = static_cast<std::int32_t>(schema.id);
+      else if (schema.name == "CTFPlayer") playerClassId = static_cast<std::int32_t>(schema.id);
+      else if (schema.name == "CWeaponMedigun") medigunClassId = static_cast<std::int32_t>(schema.id);
+    }
+    if (prClassId < 0 || playerClassId < 0 || medigunClassId < 0) {
+      for (std::size_t cid = 0; cid < summary.serverClassNames.size(); ++cid) {
+        const auto& cn = summary.serverClassNames[cid];
+        if (prClassId < 0 && cn == "CTFPlayerResource") prClassId = static_cast<std::int32_t>(cid);
+        else if (playerClassId < 0 && cn == "CTFPlayer") playerClassId = static_cast<std::int32_t>(cid);
+        else if (medigunClassId < 0 && cn == "CWeaponMedigun") medigunClassId = static_cast<std::int32_t>(cid);
+      }
+    }
+    const bool needDamage = !result.damageRecorded;
+    const bool needHealing = !result.healingRecorded;
+    const bool needUbers = !result.ubersRecorded;
+    auto harvestPlayerResource = [&](const EntityState& st) {
+      if (st.classId != prClassId || prClassId < 0) return;
+      auto readSlotArray = [&](const char* baseName, std::uint16_t slot, std::int32_t& out) -> bool {
+        auto itArr = st.properties.find(baseName);
+        if (itArr != st.properties.end() && itArr->second.type == SendPropType::Array
+            && itArr->second.overflow && slot < itArr->second.overflow->arrayElements.size()) {
+          return readIntProp(itArr->second.overflow->arrayElements[slot], out);
+        }
+        char key[64];
+        std::snprintf(key, sizeof(key), "%s.%03u", baseName, static_cast<unsigned>(slot));
+        auto itKey = st.properties.find(key);
+        if (itKey != st.properties.end()) return readIntProp(itKey->second, out);
+        return false;
+      };
+      for (std::uint16_t slot = 1; slot <= 33; ++slot) {
+        auto uIt = userByEntity.find(slot);
+        if (uIt == userByEntity.end()) continue;
+        auto* p = player(uIt->second);
+        if (!p) continue;
+        std::int32_t val = 0;
+        if (needDamage && readSlotArray("m_iDamage", slot, val) && val > 0
+            && static_cast<std::uint64_t>(val) > p->damage) {
+          p->damage = static_cast<std::uint64_t>(val);
+          result.damageRecorded = true;
+        }
+        if (needHealing && readSlotArray("m_iHealing", slot, val) && val > 0
+            && static_cast<std::uint64_t>(val) > p->healing) {
+          p->healing = static_cast<std::uint64_t>(val);
+          result.healingRecorded = true;
+        }
+      }
+    };
+    if (prClassId >= 0) {
+      for (const auto& st : summary.entityStates) harvestPlayerResource(st);
+      for (const auto& cp : summary.entityHistoryCheckpoints) {
+        for (const auto& st : cp.states) harvestPlayerResource(st);
+        for (const auto& sp : cp.sharedStates) { if (sp) harvestPlayerResource(*sp); }
+      }
+    }
+    auto findPropIdx = [&](std::int32_t classId, const char* propName) -> std::int32_t {
+      if (classId < 0 || static_cast<std::size_t>(classId) >= summary.sendTableIndexByClass.size()) return -1;
+      const std::size_t stIdx = summary.sendTableIndexByClass[static_cast<std::size_t>(classId)];
+      if (stIdx >= summary.sendTableSchemas.size()) return -1;
+      const auto& fp = summary.sendTableSchemas[stIdx].flattenedProps;
+      for (std::size_t pi = 0; pi < fp.size(); ++pi) {
+        if (fp[pi].name == propName) return static_cast<std::int32_t>(pi);
+      }
+      return -1;
+    };
+    const std::int32_t hpPropIdx = findPropIdx(playerClassId, "m_iHealth");
+    const std::int32_t lsPropIdx = findPropIdx(playerClassId, "m_lifeState");
+    const std::int32_t mgOwnerEntIdx = findPropIdx(medigunClassId, "m_hOwnerEntity");
+    const std::int32_t mgOwnerIdx = findPropIdx(medigunClassId, "m_hOwner");
+    const std::int32_t mgChargeIdx = findPropIdx(medigunClassId, "m_flChargeLevel");
+    const std::int32_t mgRelIdx = findPropIdx(medigunClassId, "m_bChargeRelease");
+    const std::int32_t mgTargetIdx = findPropIdx(medigunClassId, "m_hHealingTarget");
+    if (!summary.entityHistoryEvents.empty() && (playerClassId >= 0 || medigunClassId >= 0)) {
+      struct PlSnap { std::int32_t hp = -1; std::int32_t ls = 2; std::int32_t tick = -1; };
+      struct MgSnap { std::uint16_t owner = 0; float charge = 0.0f; bool releasing = false; std::uint16_t target = 0; };
+      std::array<PlSnap, 35> plSnaps{};
+      std::unordered_map<std::uint16_t, MgSnap> mgSnaps;
+      for (const auto& ev : summary.entityHistoryEvents) {
+        if (ev.removed) {
+          if (ev.entityIndex < plSnaps.size()) plSnaps[ev.entityIndex] = {};
+          mgSnaps.erase(ev.entityIndex);
+          continue;
+        }
+        if (ev.classId == medigunClassId && medigunClassId >= 0) {
+          auto& mg = mgSnaps[ev.entityIndex];
+          const float prevCharge = mg.charge;
+          const bool prevRel = mg.releasing;
+          auto applyProp = [&](const std::string& name, const EntityPropertyValue& val) {
+            std::int32_t iv = 0; float fv = 0.0f;
+            if ((name == "m_hOwnerEntity" || name == "m_hOwner") && readIntProp(val, iv)) {
+              const std::uint16_t idx = static_cast<std::uint16_t>(static_cast<std::uint32_t>(iv) & 0x7FFu);
+              if (idx > 0 && idx < 35) mg.owner = idx;
+            } else if (name == "m_flChargeLevel" && readFloatProp(val, fv)) {
+              mg.charge = fv;
+            } else if (name == "m_bChargeRelease" && readIntProp(val, iv)) {
+              mg.releasing = (iv != 0);
+            } else if (name == "m_hHealingTarget" && readIntProp(val, iv)) {
+              const std::uint16_t idx = static_cast<std::uint16_t>(static_cast<std::uint32_t>(iv) & 0x7FFu);
+              mg.target = (idx > 0 && idx < 35) ? idx : 0;
+            }
+          };
+          if (ev.fullState) {
+            if (const EntityState* st = ev.resolvedState()) {
+              for (const auto& [k, v] : st->properties) applyProp(k, v);
+            }
+          } else {
+            for (const auto& ch : ev.changes) {
+              const std::int32_t pidx = static_cast<std::int32_t>(ch.propIndex);
+              std::int32_t iv = 0; float fv = 0.0f;
+              if ((pidx == mgOwnerEntIdx || pidx == mgOwnerIdx) && readIntProp(ch.value, iv)) {
+                const std::uint16_t idx = static_cast<std::uint16_t>(static_cast<std::uint32_t>(iv) & 0x7FFu);
+                if (idx > 0 && idx < 35) mg.owner = idx;
+              } else if (pidx == mgChargeIdx && readFloatProp(ch.value, fv)) {
+                mg.charge = fv;
+              } else if (pidx == mgRelIdx && readIntProp(ch.value, iv)) {
+                mg.releasing = (iv != 0);
+              } else if (pidx == mgTargetIdx && readIntProp(ch.value, iv)) {
+                const std::uint16_t idx = static_cast<std::uint16_t>(static_cast<std::uint32_t>(iv) & 0x7FFu);
+                mg.target = (idx > 0 && idx < 35) ? idx : 0;
+              }
+            }
+          }
+          if (needUbers && !prevRel && mg.releasing && (prevCharge >= 0.85f || mg.charge >= 0.85f)
+              && mg.owner > 0 && isRoundActiveTick(ev.tick)) {
+            auto uIt = userByEntity.find(mg.owner);
+            if (uIt != userByEntity.end()) {
+              if (auto* med = player(uIt->second)) {
+                ++med->ubers;
+                result.ubersRecorded = true;
+                const auto mTeamIt = teams.find(med->userId);
+                const std::int32_t mTeam = mTeamIt != teams.end() ? mTeamIt->second : 0;
+                result.uberEvents.push_back({ev.tick, mTeam, med->userId, false});
+              }
+            }
+          }
+        } else if (ev.classId == playerClassId && playerClassId >= 0 && ev.entityIndex > 0 && ev.entityIndex < plSnaps.size()) {
+          std::int32_t hp = 0; bool hasHp = false;
+          std::int32_t ls = 0; bool hasLs = false;
+          if (ev.fullState) {
+            if (const EntityState* st = ev.resolvedState()) {
+              const auto& props = st->properties;
+              auto itHp = props.find("m_iHealth"); if (itHp != props.end()) hasHp = readIntProp(itHp->second, hp);
+              auto itLs = props.find("m_lifeState"); if (itLs != props.end()) hasLs = readIntProp(itLs->second, ls);
+            }
+          } else {
+            for (const auto& ch : ev.changes) {
+              const std::int32_t pidx = static_cast<std::int32_t>(ch.propIndex);
+              if (hpPropIdx >= 0 && pidx == hpPropIdx) hasHp = readIntProp(ch.value, hp);
+              else if (lsPropIdx >= 0 && pidx == lsPropIdx) hasLs = readIntProp(ch.value, ls);
+            }
+          }
+          if (!hasHp && !hasLs) continue;
+          auto& tr = plSnaps[ev.entityIndex];
+          const std::int32_t prevHp = tr.hp;
+          const std::int32_t prevLs = tr.ls;
+          const std::int32_t prevTick = tr.tick;
+          const std::int32_t curLs = hasLs ? ls : prevLs;
+          if (hasLs) tr.ls = ls;
+          if (hasHp) tr.hp = hp;
+          tr.tick = ev.tick;
+          const bool activeTick = isRoundActiveTick(ev.tick);
+          if (needUbers && activeTick && prevLs == 0 && hasLs && ls != 0) {
+            for (const auto& [mgEnt, mg] : mgSnaps) {
+              (void)mgEnt;
+              if (mg.owner == ev.entityIndex && mg.charge >= 0.99f && !mg.releasing) {
+                auto uIt = userByEntity.find(ev.entityIndex);
+                if (uIt != userByEntity.end()) {
+                  if (auto* med = player(uIt->second)) {
+                    ++med->drops;
+                    result.ubersRecorded = true;
+                    const auto mTeamIt = teams.find(med->userId);
+                    const std::int32_t mTeam = mTeamIt != teams.end() ? mTeamIt->second : 0;
+                    result.uberEvents.push_back({ev.tick, mTeam, med->userId, true});
+                  }
+                }
+                break;
+              }
+            }
+          }
+          if (!activeTick || !hasHp || prevHp <= 0 || prevLs != 0) continue;
+          if (prevTick >= 0 && ev.tick - prevTick > 150) continue;
+          const std::int32_t clampedNew = hp < 0 ? 0 : hp;
+          const std::int32_t delta = clampedNew - prevHp;
+          auto uIt = userByEntity.find(ev.entityIndex);
+          if (uIt == userByEntity.end()) continue;
+          auto* p = player(uIt->second);
+          if (!p) continue;
+          if (delta < 0 && needDamage) {
+            const std::int32_t drop = -delta;
+            if (drop <= 450 && !(drop <= 2 && curLs == 0 && clampedNew > 0)) {
+              p->damageTaken += static_cast<std::uint64_t>(drop);
+              result.damageRecorded = true;
+            }
+          } else if (delta > 0 && delta <= 250 && curLs == 0 && needHealing) {
+            p->healingReceived += static_cast<std::uint64_t>(delta);
+            result.healingRecorded = true;
+            for (const auto& [mgEnt, mg] : mgSnaps) {
+              (void)mgEnt;
+              if (mg.target == ev.entityIndex && mg.owner > 0 && mg.owner != ev.entityIndex) {
+                auto mIt = userByEntity.find(mg.owner);
+                if (mIt != userByEntity.end()) {
+                  if (auto* med = player(mIt->second)) {
+                    med->healing += static_cast<std::uint64_t>(delta);
+                    healTargetsByMedic[med->userId][p->userId] += static_cast<std::uint64_t>(delta);
+                  }
+                }
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
   const std::uint16_t povEntity = !result.isStvDemo
     ? static_cast<std::uint16_t>(summary.lastViewEntity) : 0u;
   const auto classAtTick = [&](std::int32_t id, std::int32_t tick) -> std::int32_t {
@@ -1058,7 +1314,8 @@ DemoMatchStats buildDemoMatchStats(const DemoNetworkSummary& summary) {
     auto weapon = std::find_if(cls.weapons.begin(), cls.weapons.end(),
       [&](const DemoMatchWeaponStats& value) {
         return value.aimTracked
-          && classifyWeaponAim(value.name, value.weaponId, -1).canonicalKey == shot.rule.canonicalKey;
+          && (value.name == shot.rule.displayName
+              || classifyWeaponAim(value.name, value.weaponId, -1).canonicalKey == shot.rule.canonicalKey);
       });
     if (weapon == cls.weapons.end()) {
       DemoMatchWeaponStats item;
@@ -1077,6 +1334,20 @@ DemoMatchStats buildDemoMatchStats(const DemoNetworkSummary& summary) {
   while (!classIntervals.empty()) {
     finishClassInterval(classIntervals.begin()->first,
       summary.lastDataEntryTick >= 0 ? summary.lastDataEntryTick : summary.lastNetworkTick);
+  }
+  for (const auto& ev : summary.gameEvents) {
+    if (ev.name == "player_connect" || ev.name == "player_connect_client"
+        || ev.name == "player_info" || ev.name == "player_changename") {
+      const std::int32_t uid = eventFieldInt(ev, "userid");
+      if (uid > 0) {
+        const std::string pname = ev.name == "player_changename"
+          ? eventFieldText(ev, "newname") : eventFieldText(ev, "name");
+        if (!pname.empty()) {
+          const auto row = players.find(uid);
+          if (row != players.end()) row->second.name = pname;
+        }
+      }
+    }
   }
   for (const auto& entry : summary.userInfoSamples) {
     const auto row = players.find(static_cast<std::int32_t>(entry.userId));

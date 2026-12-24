@@ -39,7 +39,7 @@ namespace {
 // 96 models resident at once", which is why the policy at the bound is
 // eviction-and-refusal rather than "grow the constant". The ledger that
 // publishes it is "budget: meshTable" in main.cpp.
-constexpr std::size_t kEntityModelMeshCapacity = 96;
+constexpr std::size_t kEntityModelMeshCapacity = 224;
 }  // namespace
 
 std::size_t Renderer::entityModelMeshCapacity() const { return kEntityModelMeshCapacity; }
@@ -190,8 +190,11 @@ void Renderer::setEntityMarkers(const std::vector<EntityMarker>& markers) {
   entityMarkerVertexCount_ = 0;
   if (!device_ || !worldBoundsValid_ || markers.empty()) return;
   constexpr std::size_t maxMarkers = 256;
-  std::vector<WorldVertex> vertices;
-  vertices.reserve(std::min(markers.size(), maxMarkers) * 6u);
+  static thread_local std::vector<WorldVertex> vertices;
+  vertices.clear();
+  if (vertices.capacity() < std::min(markers.size(), maxMarkers) * 6u) {
+    vertices.reserve(std::min(markers.size(), maxMarkers) * 6u);
+  }
   const auto normalize = [this](float x, float y, float z) {
     return DirectX::XMFLOAT3((x - worldCenterX_) * worldHorizontalScale_,
       (y - worldCenterY_) * worldHorizontalScale_,
@@ -215,17 +218,18 @@ void Renderer::setEntityMarkers(const std::vector<EntityMarker>& markers) {
   if (vertices.empty()) return;
   if (!entityMarkerVertexBuffer_ || entityMarkerVertexCapacity_ < vertices.size()) {
     D3D11_BUFFER_DESC description{};
-    description.ByteWidth = static_cast<UINT>(vertices.size() * sizeof(WorldVertex));
+    const std::size_t grown = std::max<std::size_t>({vertices.size(), std::size_t{64}, entityMarkerVertexCapacity_ + entityMarkerVertexCapacity_ / 2});
+    description.ByteWidth = static_cast<UINT>(grown * sizeof(WorldVertex));
     description.Usage = D3D11_USAGE_DYNAMIC;
     description.BindFlags = D3D11_BIND_VERTEX_BUFFER;
     description.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     Microsoft::WRL::ComPtr<ID3D11Buffer> replacement;
     if (FAILED(device_->CreateBuffer(&description, nullptr, replacement.GetAddressOf()))) return;
     entityMarkerVertexBuffer_ = std::move(replacement);
-    entityMarkerVertexCapacity_ = vertices.size();
+    entityMarkerVertexCapacity_ = grown;
   }
   D3D11_MAPPED_SUBRESOURCE mapped{};
-  if (FAILED(context_->Map(entityMarkerVertexBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
+  if (!entityMarkerVertexBuffer_ || FAILED(context_->Map(entityMarkerVertexBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData) return;
   std::memcpy(mapped.pData, vertices.data(), vertices.size() * sizeof(WorldVertex));
   context_->Unmap(entityMarkerVertexBuffer_.Get(), 0);
   entityMarkerVertexCount_ = static_cast<UINT>(vertices.size());
@@ -562,18 +566,31 @@ bool Renderer::uploadEntityModelTexture(const std::string& cacheKey, std::uint32
     std::uint32_t skinFamily, const std::vector<std::uint8_t>& rgba, UINT width, UINT height,
     std::uint32_t materialFlags, const std::vector<std::uint8_t>& secondRgba,
     UINT secondWidth, UINT secondHeight, const VmtMaterialProxy& proxy,
-    Texture2D* sharedBase, Texture2D* sharedSecond) {
+    Texture2D* sharedBase, Texture2D* sharedSecond,
+    const VtfCompressedImage* compressedBase,
+    const VtfCompressedImage* compressedSecond) {
   FrameScopedTimer uploadScope(frameTimingEnabled_, frameTimingFreq_, frameTimingStats_.uploadEntityTextureMs);
   const bool reuseBase = sharedBase && sharedBase->view();
   const bool reuseSecond = sharedSecond && sharedSecond->view();
-  if (!device_ || cacheKey.empty() || (!reuseBase && (rgba.empty() || width == 0 || height == 0))) {
+  const bool hasCompressedBase = compressedBase && !compressedBase->empty();
+  const bool hasCompressedSecond = compressedSecond && !compressedSecond->empty();
+  if (!device_ || cacheKey.empty()
+      || (!reuseBase && !hasCompressedBase && (rgba.empty() || width == 0 || height == 0))) {
     lastError_ = E_INVALIDARG;
     return false;
   }
   const auto mesh = entityModelMeshes_.find(cacheKey);
   if (mesh == entityModelMeshes_.end()) { lastError_ = E_INVALIDARG; return false; }
   const auto createTexture = [&](Texture2D& texture, const std::vector<std::uint8_t>& pixels,
-      UINT width, UINT height, std::string& error) {
+      UINT width, UINT height, const VtfCompressedImage* compressed, std::string& error) {
+    if (compressed && !compressed->empty()) {
+      const auto format = static_cast<DXGI_FORMAT>(compressed->dxgiFormat);
+      if (texture.createCompressedMipped(device_.Get(), compressed->data, compressed->mips,
+            compressed->width, compressed->height, format, &error, 64ull * 1024ull * 1024ull)) {
+        return true;
+      }
+      if (pixels.empty() || width == 0 || height == 0) return false;
+    }
     if (settings_.daModelLighting) {
       return texture.createMipped(device_.Get(), context_.Get(), pixels, width, height, &error,
         64ull * 1024ull * 1024ull, 2048);
@@ -600,17 +617,17 @@ bool Renderer::uploadEntityModelTexture(const std::string& cacheKey, std::uint32
   std::string error;
   if (reuseBase) {
     texture = *sharedBase;
-  } else if (!createTexture(texture, rgba, width, height, error)) {
+  } else if (!createTexture(texture, rgba, width, height, compressedBase, error)) {
     if (!error.empty()) OutputDebugStringA(("Entity model texture upload failed: " + error + "\n").c_str());
     lastError_ = E_INVALIDARG;
     return false;
   }
   const auto key = EntityModelMesh::textureKey(materialSlot, skinFamily);
   Texture2D secondTexture;
-  if (reuseSecond || !secondRgba.empty()) {
+  if (reuseSecond || hasCompressedSecond || !secondRgba.empty()) {
     if (reuseSecond) {
       secondTexture = *sharedSecond;
-    } else if (!createTexture(secondTexture, secondRgba, secondWidth, secondHeight, error)) {
+    } else if (!createTexture(secondTexture, secondRgba, secondWidth, secondHeight, compressedSecond, error)) {
       lastError_ = E_INVALIDARG;
       return false;
     }
@@ -704,16 +721,14 @@ void Renderer::setEntityModelInstances(const std::vector<EntityModelDrawInstance
   // -- made the two teams one draw and one texture.
   struct Bucket {
     const EntityModelMesh* mesh = nullptr;
+    const std::string* meshCacheKey = nullptr;
     std::uint32_t skinFamily = 0;
     std::uint32_t body = 0;
     bool cloaked = false;
     bool skybox = false;
-    // The bucket's own identity string, kept so a range can be named by the same
-    // model#family#body key the instance trace uses.
     std::string key;
     std::vector<EntityModelInstanceGpu> items;
   };
-  std::vector<Bucket> buckets;
   struct BucketKey {
     const EntityModelMesh* mesh = nullptr;
     std::uint32_t skinFamily = 0;
@@ -733,9 +748,14 @@ void Renderer::setEntityModelInstances(const std::vector<EntityModelDrawInstance
       return value ^ static_cast<std::size_t>(key.cloaked) ^ (static_cast<std::size_t>(key.skybox) << 1);
     }
   };
-  std::unordered_map<BucketKey, std::size_t, BucketKeyHash> bucketOf;
-  buckets.reserve(128);
-  bucketOf.reserve(256);
+  static thread_local std::vector<Bucket> buckets;
+  static thread_local std::unordered_map<BucketKey, std::size_t, BucketKeyHash> bucketOf;
+  std::size_t activeBuckets = 0;
+  bucketOf.clear();
+  if (buckets.capacity() < 128) buckets.reserve(128);
+  if (bucketOf.bucket_count() < 256) bucketOf.reserve(256);
+  static const bool rangeListDumpArmed = std::getenv("TF2_NATIVE_RANGE_LIST") != nullptr;
+  const bool needRangeKey = rangeListDumpArmed || rangeDepthSkipIndex_ >= 0;
   // T105/task-37 Half B: the frame's de-duplicated leaf cube table. Distinct
   // cubes only -- a row of props in one room resolves to one leaf and must cost
   // one slot, not one slot per prop. Filled while the instances are walked and
@@ -857,17 +877,23 @@ void Renderer::setEntityModelInstances(const std::vector<EntityModelDrawInstance
     const std::uint32_t selectedBody = instance.body;
     const bool cloaked = !propIdPass && instance.cloakOpacity < 1.0f;
     const BucketKey bucketKey{&mesh->second, instance.skinFamily, selectedBody, cloaked, instance.skybox};
-    const auto inserted = bucketOf.emplace(bucketKey, buckets.size());
+    const auto inserted = bucketOf.emplace(bucketKey, activeBuckets);
     if (inserted.second) {
-      Bucket created;
+      if (activeBuckets >= buckets.size()) buckets.emplace_back();
+      Bucket& created = buckets[activeBuckets++];
       created.mesh = &mesh->second;
+      created.meshCacheKey = &mesh->first;
       created.skinFamily = instance.skinFamily;
       created.body = selectedBody;
       created.cloaked = cloaked;
       created.skybox = instance.skybox;
-      created.key = instance.cacheKey + "#" + std::to_string(instance.skinFamily)
-        + "#body=" + std::to_string(selectedBody);
-      buckets.push_back(std::move(created));
+      created.items.clear();
+      if (needRangeKey) {
+        created.key = instance.cacheKey + "#" + std::to_string(instance.skinFamily)
+          + "#body=" + std::to_string(selectedBody);
+      } else {
+        created.key.clear();
+      }
     }
     EntityModelInstanceGpu gpu{};
     for (int row = 0; row < 3; ++row) {
@@ -1198,12 +1224,14 @@ void Renderer::setEntityModelInstances(const std::vector<EntityModelDrawInstance
     ++accepted;
     if (instance.mapStaticProp) ++staticAccepted;
   }
-  if (accepted == 0 || buckets.empty()) return;
-  std::vector<EntityModelInstanceGpu> packed;
-  packed.reserve(accepted);
-  entityModelDrawRanges_.reserve(buckets.size());
+  if (accepted == 0 || activeBuckets == 0) return;
+  static thread_local std::vector<EntityModelInstanceGpu> packed;
+  packed.clear();
+  if (packed.capacity() < accepted) packed.reserve(accepted);
+  if (entityModelDrawRanges_.capacity() < activeBuckets) entityModelDrawRanges_.reserve(activeBuckets);
   UINT uniqueVertices = 0;
-  for (const auto& bucket : buckets) {
+  for (std::size_t bucketIndex = 0; bucketIndex < activeBuckets; ++bucketIndex) {
+    const auto& bucket = buckets[bucketIndex];
     if (bucket.items.empty() || bucket.mesh == nullptr || bucket.mesh->vertexCount < 3) continue;
     bool instanceCountedAsTextured = false;
     for (const auto& run : bucket.mesh->runs) {
@@ -1218,7 +1246,7 @@ void Renderer::setEntityModelInstances(const std::vector<EntityModelDrawInstance
       range.indexBuffer = bucket.mesh->indexBuffer.Get();
       range.vertexStart = run.vertexStart;
       range.vertexCount = run.vertexCount;
-      range.cacheKey = bucket.key;
+      if (needRangeKey) range.cacheKey = bucket.key;
       range.body = bucket.body;
       range.instanceStart = static_cast<UINT>(packed.size());
       range.instanceCount = static_cast<UINT>(bucket.items.size());
@@ -1234,7 +1262,11 @@ void Renderer::setEntityModelInstances(const std::vector<EntityModelDrawInstance
         // what made 313 ranges read as 312 with no owner.
         ++entityModelUntexturedRangeCount_;
         if (entityModelFirstUntexturedRange_.empty()) {
-          entityModelFirstUntexturedRange_ = bucket.key + "#slot=" + std::to_string(run.materialSlot)
+          const std::string bucketLabel = !bucket.key.empty() ? bucket.key
+            : ((bucket.meshCacheKey ? *bucket.meshCacheKey : std::string())
+              + "#" + std::to_string(bucket.skinFamily)
+              + "#body=" + std::to_string(bucket.body));
+          entityModelFirstUntexturedRange_ = bucketLabel + "#slot=" + std::to_string(run.materialSlot)
             + "#verts=" + std::to_string(run.vertexCount)
             + (bucket.mesh->mapStaticProp ? "#prop" : "#entity");
         }
@@ -1308,7 +1340,7 @@ void Renderer::setEntityModelInstances(const std::vector<EntityModelDrawInstance
     const std::size_t count = modelWorldLights_.size();
     if (!modelWorldLightBuffer_ || modelWorldLightCapacity_ < count) {
       D3D11_BUFFER_DESC description{};
-      const auto capacity = std::max<std::size_t>(count, 32);
+      const auto capacity = std::max<std::size_t>({count, std::size_t{32}, modelWorldLightCapacity_ + modelWorldLightCapacity_ / 2});
       description.ByteWidth = static_cast<UINT>(capacity * sizeof(ModelWorldLightData));
       description.Usage = D3D11_USAGE_DYNAMIC;
       description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -1331,7 +1363,7 @@ void Renderer::setEntityModelInstances(const std::vector<EntityModelDrawInstance
     }
     if (modelWorldLightBuffer_ && modelWorldLightCapacity_ >= count) {
       D3D11_MAPPED_SUBRESOURCE lightMap{};
-      if (SUCCEEDED(context_->Map(modelWorldLightBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &lightMap))) {
+      if (modelWorldLightBuffer_ && SUCCEEDED(context_->Map(modelWorldLightBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &lightMap)) && lightMap.pData) {
         std::memcpy(lightMap.pData, modelWorldLights_.data(), count * sizeof(ModelWorldLightData));
         context_->Unmap(modelWorldLightBuffer_.Get(), 0);
         modelWorldLightCount_ = count;
@@ -1343,7 +1375,7 @@ void Renderer::setEntityModelInstances(const std::vector<EntityModelDrawInstance
   }
   if (!entityModelInstanceBuffer_ || entityModelInstanceCapacity_ < packed.size()) {
     D3D11_BUFFER_DESC description{};
-    const auto capacity = std::max(packed.size(), std::size_t{96});
+    const auto capacity = std::max<std::size_t>({packed.size(), std::size_t{96}, entityModelInstanceCapacity_ + entityModelInstanceCapacity_ / 2});
     description.ByteWidth = static_cast<UINT>(capacity * sizeof(EntityModelInstanceGpu));
     description.Usage = D3D11_USAGE_DYNAMIC;
     description.BindFlags = D3D11_BIND_VERTEX_BUFFER;
@@ -1360,8 +1392,9 @@ void Renderer::setEntityModelInstances(const std::vector<EntityModelDrawInstance
     entityModelInstanceBuffer_ = std::move(replacement);
     entityModelInstanceCapacity_ = capacity;
   }
+  if (!entityModelInstanceBuffer_) { entityModelDrawRanges_.clear(); entityModelTexturedRangeCount_ = 0; entityModelTexturedInstanceCount_ = 0; return; }
   D3D11_MAPPED_SUBRESOURCE mapped{};
-  if (FAILED(context_->Map(entityModelInstanceBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+  if (FAILED(context_->Map(entityModelInstanceBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData) {
     entityModelDrawRanges_.clear();
     entityModelTexturedRangeCount_ = 0;
     entityModelTexturedInstanceCount_ = 0;
@@ -1485,11 +1518,12 @@ void Renderer::setEntityBoneMatrices(const std::vector<std::array<float, 16>>& b
     entityBoneView_ = std::move(replacementView);
     entityBoneCapacity_ = capacity;
   }
+  if (!entityBoneBuffer_) return;
   D3D11_MAPPED_SUBRESOURCE mapped{};
   const HRESULT boneMapResult = resourceFaultHit("entity.bone.map")
     ? static_cast<HRESULT>(E_OUTOFMEMORY)
     : context_->Map(entityBoneBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
-  if (FAILED(boneMapResult)) {
+  if (FAILED(boneMapResult) || !mapped.pData) {
     ++resourceMapRefusals_;
     std::fprintf(stderr,
       "[renderer-resource] refuse surface=entity.bone.map kind=map hresult=0x%08lX\n",
@@ -1626,11 +1660,12 @@ void Renderer::uploadLeafAmbientCubes(const std::vector<LeafAmbientCubeFace>& di
     leafAmbientCubeView_ = std::move(replacementView);
     leafAmbientCubeCapacity_ = capacity;
   }
+  if (!leafAmbientCubeBuffer_) return;
   D3D11_MAPPED_SUBRESOURCE mapped{};
   const HRESULT cubeMapResult = resourceFaultHit("entity.leafcube.map")
     ? static_cast<HRESULT>(E_OUTOFMEMORY)
     : context_->Map(leafAmbientCubeBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
-  if (FAILED(cubeMapResult)) {
+  if (FAILED(cubeMapResult) || !mapped.pData) {
     ++resourceMapRefusals_;
     std::fprintf(stderr,
       "[renderer-resource] refuse surface=entity.leafcube.map kind=map hresult=0x%08lX\n",

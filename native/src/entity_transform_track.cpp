@@ -210,7 +210,103 @@ bool readTransformInt(const EntityState& state, const char* suffix, std::int32_t
 // Single-pass extraction of all placement/parent fields for one entity slot,
 // preserving the exact ranked rules (origin/angles) and first-match rules
 // (moveParent/parentAttachment) of the separate readers above.
-void readSlotTransformAll(const EntityState& state,
+enum class TransformPropKind : std::uint8_t {
+  OriginVec,
+  Rotation,
+  OriginZ,
+  EyePitch,
+  EyeYaw,
+  RotAxis0,
+  RotAxis1,
+  RotAxis2,
+  EyeAngles,
+  MoveParent,
+  ParentAttachment,
+};
+
+struct TransformPropBinding {
+  std::size_t propIdx = 0;
+  TransformPropKind kind = TransformPropKind::OriginVec;
+};
+
+struct TransformTableCache {
+  const SendTableSchema* table = nullptr;
+  std::size_t propCount = 0;
+  std::string tableName;
+  std::vector<TransformPropBinding> bindings;
+};
+
+const std::vector<TransformPropBinding>& getTransformTableBindings(const SendTableSchema* table) {
+  static thread_local std::vector<TransformTableCache> s_cache;
+  for (const auto& entry : s_cache) {
+    if (entry.table == table && entry.propCount == table->flattenedProps.size()
+        && entry.tableName == table->name) {
+      return entry.bindings;
+    }
+  }
+  if (s_cache.size() >= 256u) {
+    // Evict the oldest half instead of wiping the whole cache and thrashing.
+    s_cache.erase(s_cache.begin(), s_cache.begin() + 128);
+  }
+  TransformTableCache built;
+  built.table = table;
+  built.propCount = table->flattenedProps.size();
+  built.tableName = table->name;
+  for (std::size_t idx = 0; idx < table->flattenedProps.size(); ++idx) {
+    const auto& prop = table->flattenedProps[idx];
+    const std::string& name = prop.fullName.empty() ? prop.name : prop.fullName;
+    if (name.empty()) continue;
+    TransformPropKind kind{};
+    bool matched = false;
+    switch (name.back()) {
+      case 'n':
+        if (transformSuffixEndsWith(name, "m_vecOrigin", 11)) {
+          kind = TransformPropKind::OriginVec; matched = true;
+        } else if (transformSuffixEndsWith(name, "m_angRotation", 13)) {
+          kind = TransformPropKind::Rotation; matched = true;
+        }
+        break;
+      case ']':
+        if (transformSuffixEndsWith(name, "m_vecOrigin[2]", 14)) {
+          kind = TransformPropKind::OriginZ; matched = true;
+        } else if (transformSuffixEndsWith(name, "m_angEyeAngles[0]", 17)) {
+          kind = TransformPropKind::EyePitch; matched = true;
+        } else if (transformSuffixEndsWith(name, "m_angEyeAngles[1]", 17)) {
+          kind = TransformPropKind::EyeYaw; matched = true;
+        } else if (transformSuffixEndsWith(name, "m_angRotation[0]", 16)) {
+          kind = TransformPropKind::RotAxis0; matched = true;
+        } else if (transformSuffixEndsWith(name, "m_angRotation[1]", 16)) {
+          kind = TransformPropKind::RotAxis1; matched = true;
+        } else if (transformSuffixEndsWith(name, "m_angRotation[2]", 16)) {
+          kind = TransformPropKind::RotAxis2; matched = true;
+        }
+        break;
+      case 's':
+        if (transformSuffixEndsWith(name, "m_angEyeAngles", 14)) {
+          kind = TransformPropKind::EyeAngles; matched = true;
+        }
+        break;
+      case 't':
+        if (transformSuffixEndsWith(name, "m_hMoveParent", 13)) {
+          kind = TransformPropKind::MoveParent; matched = true;
+        } else if (transformSuffixEndsWith(name, "m_iParentAttachment", 19)) {
+          kind = TransformPropKind::ParentAttachment; matched = true;
+        }
+        break;
+      default:
+        break;
+    }
+    if (matched) {
+      built.bindings.push_back({idx, kind});
+    }
+  }
+  s_cache.push_back(std::move(built));
+  return s_cache.back().bindings;
+}
+
+void readSlotTransformAll(EntityState& state,
+                          const SendTableSchema* table,
+                          DemoNetworkSummary::EntitySlotPropCache* slotCache,
                           float origin[3], bool& hasOrigin,
                           float angles[3], bool& hasAngles,
                           std::int32_t& moveParent, bool& hasMoveParent,
@@ -230,49 +326,90 @@ void readSlotTransformAll(const EntityState& state,
   const EntityPropertyValue* firstMoveParent = nullptr;
   const EntityPropertyValue* firstAttachment = nullptr;
 
-  for (const auto& entry : state.properties) {
-    const std::string& name = entry.first;
-    if (name.empty()) continue;
-    const EntityPropertyValue& value = entry.second;
-    switch (name.back()) {
-      case 'n':
-        if (transformSuffixEndsWith(name, "m_vecOrigin", 11)) {
+  const bool useIndexedCache = table != nullptr && slotCache != nullptr
+      && slotCache->table == table
+      && slotCache->expectedSize == state.properties.size()
+      && slotCache->props.size() == table->flattenedProps.size();
+  if (useIndexedCache) {
+    const auto& bindings = getTransformTableBindings(table);
+    for (const auto& b : bindings) {
+      const auto& fp = table->flattenedProps[b.propIdx];
+      const std::string& propKey = fp.fullName.empty() ? fp.name : fp.fullName;
+      EntityPropertyValue* val = slotCache->props[b.propIdx];
+      if (val == nullptr) {
+        const auto it = state.properties.find(propKey);
+        if (it == state.properties.end()) continue;
+        val = &it->second;
+        slotCache->props[b.propIdx] = val;
+      }
+      const EntityPropertyValue& value = *val;
+      switch (b.kind) {
+        case TransformPropKind::OriginVec:
           if (value.type == SendPropType::Vector || value.type == SendPropType::VectorXY) {
-            originVec.consider(name, value);
+            originVec.consider(propKey, value);
           }
-        } else if (transformSuffixEndsWith(name, "m_angRotation", 13)) {
-          rotation.consider(name, value);
-        }
-        break;
-      case ']':
-        if (transformSuffixEndsWith(name, "m_vecOrigin[2]", 14)) {
-          originZ.consider(name, value);
-        } else if (transformSuffixEndsWith(name, "m_angEyeAngles[0]", 17)) {
-          eyePitch.consider(name, value);
-        } else if (transformSuffixEndsWith(name, "m_angEyeAngles[1]", 17)) {
-          eyeYaw.consider(name, value);
-        } else if (transformSuffixEndsWith(name, "m_angRotation[0]", 16)) {
-          rotAxes[0].consider(name, value);
-        } else if (transformSuffixEndsWith(name, "m_angRotation[1]", 16)) {
-          rotAxes[1].consider(name, value);
-        } else if (transformSuffixEndsWith(name, "m_angRotation[2]", 16)) {
-          rotAxes[2].consider(name, value);
-        }
-        break;
-      case 's':
-        if (transformSuffixEndsWith(name, "m_angEyeAngles", 14)) {
-          eyeAngles.consider(name, value);
-        }
-        break;
-      case 't':
-        if (firstMoveParent == nullptr && transformSuffixEndsWith(name, "m_hMoveParent", 13)) {
-          firstMoveParent = &value;
-        } else if (firstAttachment == nullptr && transformSuffixEndsWith(name, "m_iParentAttachment", 19)) {
-          firstAttachment = &value;
-        }
-        break;
-      default:
-        break;
+          break;
+        case TransformPropKind::Rotation: rotation.consider(propKey, value); break;
+        case TransformPropKind::OriginZ: originZ.consider(propKey, value); break;
+        case TransformPropKind::EyePitch: eyePitch.consider(propKey, value); break;
+        case TransformPropKind::EyeYaw: eyeYaw.consider(propKey, value); break;
+        case TransformPropKind::RotAxis0: rotAxes[0].consider(propKey, value); break;
+        case TransformPropKind::RotAxis1: rotAxes[1].consider(propKey, value); break;
+        case TransformPropKind::RotAxis2: rotAxes[2].consider(propKey, value); break;
+        case TransformPropKind::EyeAngles: eyeAngles.consider(propKey, value); break;
+        case TransformPropKind::MoveParent:
+          if (firstMoveParent == nullptr) firstMoveParent = &value;
+          break;
+        case TransformPropKind::ParentAttachment:
+          if (firstAttachment == nullptr) firstAttachment = &value;
+          break;
+      }
+    }
+  } else {
+    for (const auto& entry : state.properties) {
+      const std::string& name = entry.first;
+      if (name.empty()) continue;
+      const EntityPropertyValue& value = entry.second;
+      switch (name.back()) {
+        case 'n':
+          if (transformSuffixEndsWith(name, "m_vecOrigin", 11)) {
+            if (value.type == SendPropType::Vector || value.type == SendPropType::VectorXY) {
+              originVec.consider(name, value);
+            }
+          } else if (transformSuffixEndsWith(name, "m_angRotation", 13)) {
+            rotation.consider(name, value);
+          }
+          break;
+        case ']':
+          if (transformSuffixEndsWith(name, "m_vecOrigin[2]", 14)) {
+            originZ.consider(name, value);
+          } else if (transformSuffixEndsWith(name, "m_angEyeAngles[0]", 17)) {
+            eyePitch.consider(name, value);
+          } else if (transformSuffixEndsWith(name, "m_angEyeAngles[1]", 17)) {
+            eyeYaw.consider(name, value);
+          } else if (transformSuffixEndsWith(name, "m_angRotation[0]", 16)) {
+            rotAxes[0].consider(name, value);
+          } else if (transformSuffixEndsWith(name, "m_angRotation[1]", 16)) {
+            rotAxes[1].consider(name, value);
+          } else if (transformSuffixEndsWith(name, "m_angRotation[2]", 16)) {
+            rotAxes[2].consider(name, value);
+          }
+          break;
+        case 's':
+          if (transformSuffixEndsWith(name, "m_angEyeAngles", 14)) {
+            eyeAngles.consider(name, value);
+          }
+          break;
+        case 't':
+          if (firstMoveParent == nullptr && transformSuffixEndsWith(name, "m_hMoveParent", 13)) {
+            firstMoveParent = &value;
+          } else if (firstAttachment == nullptr && transformSuffixEndsWith(name, "m_iParentAttachment", 19)) {
+            firstAttachment = &value;
+          }
+          break;
+        default:
+          break;
+      }
     }
   }
 
@@ -478,7 +615,10 @@ void appendEntityTransformSamples(DemoNetworkSummary& summary, std::int32_t tick
       ++summary.entityTransformSlotsSkipped;
       return;
     }
-    const EntityState& state = summary.entityStates[slot];
+    EntityState& state = summary.entityStates[slot];
+    const SendTableSchema* table = tableForClass(summary, static_cast<std::uint32_t>(classId));
+    DemoNetworkSummary::EntitySlotPropCache* slotCache = slot < summary.entitySlotPropCaches.size()
+        ? &summary.entitySlotPropCaches[slot] : nullptr;
     float origin[3] = {0.0f, 0.0f, 0.0f};
     float angles[3] = {0.0f, 0.0f, 0.0f};
     bool hasOrigin = false;
@@ -487,7 +627,7 @@ void appendEntityTransformSamples(DemoNetworkSummary& summary, std::int32_t tick
     std::int32_t parentAttachment = 0;
     bool hasMoveParent = false;
     bool hasParentAttachment = false;
-    readSlotTransformAll(state, origin, hasOrigin, angles, hasAngles,
+    readSlotTransformAll(state, table, slotCache, origin, hasOrigin, angles, hasAngles,
                          moveParent, hasMoveParent, parentAttachment, hasParentAttachment);
     std::uint16_t sampleFlags = drawableBits;
     if (hasOrigin) sampleFlags = static_cast<std::uint16_t>(sampleFlags | kEntityTransformHasOrigin);

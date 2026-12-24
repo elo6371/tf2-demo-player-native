@@ -1036,8 +1036,10 @@ bool Renderer::drawPaneInternal(float clearRed, float clearGreen, float clearBlu
   };
   // The two sky passes are flushed together, in that order, wherever the frame
   // used to flush the box alone. One helper keeps the ordering claim in one
-  // place: the box first, the geometry straight after it.
-  auto flushSkyPasses = [&]() {
+  // place: the box first, the geometry straight after it. Returns true when the
+  // 3D skybox pass ran and unbound the active index buffer.
+  auto flushSkyPasses = [&]() -> bool {
+    bool ranSky3d = false;
     if (skyDrawPending) {
       drawWorldSkyBox();
       skyDrawPending = false;
@@ -1045,7 +1047,9 @@ bool Renderer::drawPaneInternal(float clearRed, float clearGreen, float clearBlu
     if (sky3dDrawPending) {
       drawWorldSkyGeometry3d();
       sky3dDrawPending = false;
+      ranSky3d = true;
     }
+    return ranSky3d;
   };
   if (worldConstants_) {
     using namespace DirectX;
@@ -1143,7 +1147,7 @@ bool Renderer::drawPaneInternal(float clearRed, float clearGreen, float clearBlu
     // the viewpoint that the camera's own geometry is inside the frame. The far
     // plane is box units too, but it is 100 box units, which is ~55 map spans
     // and also contains the sky box (halfExtent 40 box units), so it stays.
-    const float kWorldNearMapUnits = 4.0f;
+    const float kWorldNearMapUnits = 7.0f;
     const float worldNearPlane = (std::isfinite(worldHorizontalScale_) && worldHorizontalScale_ > 0.0f)
       ? std::max(worldHorizontalScale_ * kWorldNearMapUnits, 1.0e-6f) : 0.05f;
     const float worldFarPlane = 100.0f;
@@ -2003,7 +2007,9 @@ bool Renderer::drawPaneInternal(float clearRed, float clearGreen, float clearBlu
         // Decals ($decal 1) draw after opaque and blended batches with a depth
         // bias and depth writes disabled so coplanar wall signs never z-fight.
         if (batch.alphaMode == 2) {
-          flushSkyPasses();
+          if (flushSkyPasses()) {
+            context_->IASetIndexBuffer(worldIndexBuffer_.Get(), DXGI_FORMAT_R32_UINT, 0);
+          }
           context_->OMSetBlendState(worldAlphaBlendState_.Get(), nullptr, 0xffffffffu);
           if (worldDecalDepthStencilState_) {
             context_->OMSetDepthStencilState(worldDecalDepthStencilState_.Get(), 0);
@@ -2016,15 +2022,33 @@ bool Renderer::drawPaneInternal(float clearRed, float clearGreen, float clearBlu
           }
           decalStateSet = true;
           blendedStateSet = true;
+        } else if (batch.alphaMode == 3) {
+          // $additive world brushes (e.g. cp_gullywash glasswindow002c) draw
+          // after opaque geometry and sky passes with depth writes off.
+          if (flushSkyPasses()) {
+            context_->IASetIndexBuffer(worldIndexBuffer_.Get(), DXGI_FORMAT_R32_UINT, 0);
+          }
+          context_->OMSetBlendState(
+            mapAdditiveBlendState_ ? mapAdditiveBlendState_.Get() : worldAlphaBlendState_.Get(),
+            nullptr, 0xffffffffu);
+          context_->OMSetDepthStencilState(worldBlendedDepthStencilState_.Get(), 0);
+          context_->RSSetState((batch.noCull || !worldBackfaceCull_)
+            ? (worldTranslucentNoCullRasterizerState_ ? worldTranslucentNoCullRasterizerState_.Get() : worldNoCullRasterizerState_.Get())
+            : (worldTranslucentRasterizerState_ ? worldTranslucentRasterizerState_.Get() : rasterizerState_.Get()));
+          noteDepthState("world-additive:write-off");
+          blendedStateSet = true;
         } else if (batch.alphaMode == 1) {
           // W-1 perf A/B: every opaque batch has written depth and the blended
           // ones are about to composite over it -- the sky belongs between
           // them, or a translucent surface would be over-painted by it.
-          flushSkyPasses();
+          if (flushSkyPasses()) {
+            context_->IASetIndexBuffer(worldIndexBuffer_.Get(), DXGI_FORMAT_R32_UINT, 0);
+          }
           context_->OMSetBlendState(worldAlphaBlendState_.Get(), nullptr, 0xffffffffu);
           context_->OMSetDepthStencilState(worldBlendedDepthStencilState_.Get(), 0);
           context_->RSSetState((batch.noCull || !worldBackfaceCull_)
-            ? worldNoCullRasterizerState_.Get() : rasterizerState_.Get());
+            ? (worldTranslucentNoCullRasterizerState_ ? worldTranslucentNoCullRasterizerState_.Get() : worldNoCullRasterizerState_.Get())
+            : (worldTranslucentRasterizerState_ ? worldTranslucentRasterizerState_.Get() : rasterizerState_.Get()));
           noteDepthState("world-blended:write-off");
           blendedStateSet = true;
         } else {
@@ -2106,7 +2130,7 @@ bool Renderer::drawPaneInternal(float clearRed, float clearGreen, float clearBlu
           // draw, so a normal frame pays nothing for the channel existing.
           context_->CopyResource(worldClipCaptureReadback_.Get(), worldClipCaptureBuffer_.Get());
           D3D11_MAPPED_SUBRESOURCE clipMapped{};
-          if (SUCCEEDED(context_->Map(worldClipCaptureReadback_.Get(), 0, D3D11_MAP_READ, 0, &clipMapped))) {
+          if (SUCCEEDED(context_->Map(worldClipCaptureReadback_.Get(), 0, D3D11_MAP_READ, 0, &clipMapped)) && clipMapped.pData) {
             const auto* clipQuads = static_cast<const float*>(clipMapped.pData);
             for (int v = 0; v < 12; ++v) worldClipCaptureVertex_[v] = clipQuads[v];
             context_->Unmap(worldClipCaptureReadback_.Get(), 0);
@@ -2491,6 +2515,20 @@ bool Renderer::drawPaneInternal(float clearRed, float clearGreen, float clearBlu
     int entityRangeOrdinal = 0;
     unsigned skyPropRanges = 0;
     const bool drawSkyProps = sky3dConstantsValid && worldDebugView_ == 0;
+    ID3D11Buffer* proxyBuffer = worldMaterialProxyConstants_.Get();
+    if (proxyBuffer) {
+      context_->PSSetConstantBuffers(1, 1, &proxyBuffer);
+    }
+    ID3D11RasterizerState* boundRs = nullptr;
+    ID3D11BlendState* boundBlend = reinterpret_cast<ID3D11BlendState*>(static_cast<std::uintptr_t>(1));
+    ID3D11DepthStencilState* boundDepth = nullptr;
+    ID3D11ShaderResourceView* boundTex0 = reinterpret_cast<ID3D11ShaderResourceView*>(static_cast<std::uintptr_t>(1));
+    ID3D11ShaderResourceView* boundTex11 = reinterpret_cast<ID3D11ShaderResourceView*>(static_cast<std::uintptr_t>(1));
+    ID3D11Buffer* boundVb = nullptr;
+    UINT boundVbOffset = (std::numeric_limits<UINT>::max)();
+    ID3D11Buffer* boundIb = reinterpret_cast<ID3D11Buffer*>(static_cast<std::uintptr_t>(1));
+    bool hasProxyConstants = false;
+    ModelMaterialProxyConstantsData lastProxyConstants{};
     for (int pass = drawSkyProps ? 0 : 2; pass < 4; ++pass) {
     const bool skybox = pass < 2;
     const int blended = pass % 2;
@@ -2537,18 +2575,36 @@ bool Renderer::drawPaneInternal(float clearRed, float clearGreen, float clearBlu
         ++entityRangeOrdinal;
         continue;
       }
-      context_->RSSetState(range.noCull ? worldNoCullRasterizerState_.Get() : rasterizerState_.Get());
+      ID3D11RasterizerState* wantRs = range.noCull ? worldNoCullRasterizerState_.Get() : rasterizerState_.Get();
+      if (wantRs != boundRs) {
+        context_->RSSetState(wantRs);
+        boundRs = wantRs;
+      }
       ID3D11BlendState* materialBlend = range.translucent ? worldAlphaBlendState_.Get() : nullptr;
       if (!range.cloaked && (range.materialFlags & 64u) != 0u) materialBlend = mapAdditiveBlendState_.Get();
       if (!range.cloaked && (range.materialFlags & 1024u) != 0u) materialBlend = (range.materialFlags & 2048u) != 0u
         ? mapModulate2xBlendState_.Get() : mapModulateBlendState_.Get();
-      context_->OMSetBlendState(materialBlend, nullptr, 0xffffffffu);
-      context_->OMSetDepthStencilState(range.translucent ? worldBlendedDepthStencilState_.Get() : depthStencilState_.Get(), 0);
-      noteDepthState(range.translucent ? "entity-blended:write-off" : "entity:write-all");
+      if (materialBlend != boundBlend) {
+        context_->OMSetBlendState(materialBlend, nullptr, 0xffffffffu);
+        boundBlend = materialBlend;
+      }
+      ID3D11DepthStencilState* wantDepth = range.translucent
+        ? worldBlendedDepthStencilState_.Get() : depthStencilState_.Get();
+      if (wantDepth != boundDepth) {
+        context_->OMSetDepthStencilState(wantDepth, 0);
+        boundDepth = wantDepth;
+        noteDepthState(range.translucent ? "entity-blended:write-off" : "entity:write-all");
+      }
       auto* rangeView = range.textureView;
-      context_->PSSetShaderResources(0, 1, &rangeView);
+      if (rangeView != boundTex0) {
+        context_->PSSetShaderResources(0, 1, &rangeView);
+        boundTex0 = rangeView;
+      }
       auto* secondView = range.secondTextureView;
-      context_->PSSetShaderResources(11, 1, &secondView);
+      if (secondView != boundTex11) {
+        context_->PSSetShaderResources(11, 1, &secondView);
+        boundTex11 = secondView;
+      }
       ModelMaterialProxyConstantsData proxyConstants{};
       proxyConstants.texture2Scroll = DirectX::XMFLOAT4(range.proxyScrollU,
         range.proxyScrollV, range.proxy.color2[0], range.proxy.color2[1]);
@@ -2557,12 +2613,33 @@ bool Renderer::drawPaneInternal(float clearRed, float clearGreen, float clearBlu
       proxyConstants.flags = DirectX::XMFLOAT4(
         range.proxy.textureScroll ? 1.0f : 0.0f,
         range.proxy.sineColor ? 1.0f : 0.0f, range.cloaked ? 1.0f : 0.0f, skybox ? 1.0f : 0.0f);
-      context_->UpdateSubresource(worldMaterialProxyConstants_.Get(), 0, nullptr,
-        &proxyConstants, 0, 0);
-      auto* proxyBuffer = worldMaterialProxyConstants_.Get();
-      context_->PSSetConstantBuffers(1, 1, &proxyBuffer);
-      drawModelRange(context_.Get(), range.vertexBuffer, instanceBuffer, range.indexBuffer,
-        range.vertexStart, range.vertexCount, range.instanceStart, range.instanceCount);
+      if (proxyBuffer && (!hasProxyConstants
+          || std::memcmp(&proxyConstants, &lastProxyConstants, sizeof(proxyConstants)) != 0)) {
+        context_->UpdateSubresource(proxyBuffer, 0, nullptr, &proxyConstants, 0, 0);
+        lastProxyConstants = proxyConstants;
+        hasProxyConstants = true;
+      }
+      {
+        constexpr UINT strides[] = {sizeof(EntityModelGpuVertex), sizeof(EntityModelInstanceGpu)};
+        const UINT vbOffset = range.indexBuffer ? 0u : range.vertexStart * strides[0];
+        if (range.vertexBuffer != boundVb || vbOffset != boundVbOffset) {
+          ID3D11Buffer* buffers[] = {range.vertexBuffer, instanceBuffer};
+          const UINT offsets[] = {vbOffset, 0u};
+          context_->IASetVertexBuffers(0, 2, buffers, strides, offsets);
+          boundVb = range.vertexBuffer;
+          boundVbOffset = vbOffset;
+        }
+        if (range.indexBuffer) {
+          if (range.indexBuffer != boundIb) {
+            context_->IASetIndexBuffer(range.indexBuffer, DXGI_FORMAT_R32_UINT, 0);
+            boundIb = range.indexBuffer;
+          }
+          context_->DrawIndexedInstanced(range.vertexCount, range.instanceCount,
+            range.vertexStart, 0, range.instanceStart);
+        } else {
+          context_->DrawInstanced(range.vertexCount, range.instanceCount, 0, range.instanceStart);
+        }
+      }
       if (skybox) ++skyPropRanges;
       // R1b: this range's own depth, read after it drew and named by the same
       // ordinal the skip control counts, so a control run can name the range it
@@ -2942,21 +3019,17 @@ bool Renderer::drawPaneInternal(float clearRed, float clearGreen, float clearBlu
                                               : worldNoCullRasterizerState_.Get());
     }
   };
-  if (!worldDiagnosticIsolation_ && projectileVertexBuffer_ && projectileVertexCount_ > 0 && worldVertexShader_ && worldPixelShader_
+  const bool hasProjLines = projectileVertexBuffer_ && projectileVertexCount_ > 0;
+  const bool hasPartLines = particleVertexBuffer_ && particleVertexCount_ > 0;
+  if (!worldDiagnosticIsolation_ && (hasProjLines || hasPartLines) && worldVertexShader_ && worldPixelShader_
       && worldInputLayout_ && worldConstants_) {
-    const UINT projectileStride = sizeof(WorldVertex), projectileOffset = 0;
-    auto* projectileBuffer = projectileVertexBuffer_.Get();
+    const UINT lineStride = sizeof(WorldVertex), lineOffset = 0;
     context_->IASetInputLayout(worldInputLayout_.Get());
-    context_->IASetVertexBuffers(0, 1, &projectileBuffer, &projectileStride, &projectileOffset);
     context_->VSSetShader(worldVertexShader_.Get(), nullptr, 0);
     auto* worldConstants = worldConstants_.Get();
     context_->VSSetConstantBuffers(0, 1, &worldConstants);
     context_->PSSetShader(worldPixelShader_.Get(), nullptr, 0);
     context_->PSSetConstantBuffers(0, 1, &worldConstants);
-    // T19: batch 0 is the atlas an untiled pass samples. The markers, the
-    // projectiles, the entity instances and the legacy model path bind their
-    // own view below where they have one; this is what they use when they do
-    // not, and it is a world tile rather than the map's display texture.
     auto* worldView = worldAtlasTextures_.empty()
       ? (worldTexture_.view() ? worldTexture_.view() : texture_.view())
       : worldAtlasTextures_.front().view();
@@ -2967,7 +3040,16 @@ bool Renderer::drawPaneInternal(float clearRed, float clearGreen, float clearBlu
     context_->PSSetShaderResources(2, 1, &envView);
     context_->PSSetSamplers(0, 1, sampler_.GetAddressOf());
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
-    context_->Draw(projectileVertexCount_, 0);
+    if (hasProjLines) {
+      auto* projectileBuffer = projectileVertexBuffer_.Get();
+      context_->IASetVertexBuffers(0, 1, &projectileBuffer, &lineStride, &lineOffset);
+      context_->Draw(projectileVertexCount_, 0);
+    }
+    if (hasPartLines) {
+      auto* particleBuffer = particleVertexBuffer_.Get();
+      context_->IASetVertexBuffers(0, 1, &particleBuffer, &lineStride, &lineOffset);
+      context_->Draw(particleVertexCount_, 0);
+    }
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
   }
   ++framePassOrdinal_;
@@ -3122,8 +3204,14 @@ bool Renderer::drawPaneInternal(float clearRed, float clearGreen, float clearBlu
     const auto damageObserver = sceneDamageObservers_[paneIndex == 0u ? 0u : 1u];
     unsigned names = 0, damageNumbers = 0, firstPersonDamage = 0;
     for (const SceneText& text : sceneText_) {
-      if (!text.playerName && (!settings_.showDamageNumbers || (damageObserver != 0
-          && (damageObserver < 0 || text.attackerEntity != damageObserver)))) continue;
+      // Keep real player_hurt observer filtering exact; only allow SourceTV
+      // health-drop fallback labels (unknown attacker) on non-self victims.
+      // Green heal numbers (medkit pickups & Crusader's Crossbow teammate heals) are
+      // visible across perspectives and still obey settings_.showDamageNumbers.
+      const bool observerMatch = text.isHeal || damageObserver == 0
+        || (damageObserver > 0 && (text.attackerEntity == damageObserver
+            || (text.attackerUnknown && text.entity != hiddenPlayer)));
+      if (!text.playerName && (!settings_.showDamageNumbers || !observerMatch)) continue;
       const bool insidePlayer = hiddenPlayer >= 0 && text.entity == hiddenPlayer;
       if (insidePlayer && text.playerName) continue;
       float x = left + 0.5f * width;
@@ -3239,6 +3327,7 @@ bool Renderer::drawPaneInternal(float clearRed, float clearGreen, float clearBlu
       FrameScopedTimer presentScope(frameTimingEnabled_, frameTimingFreq_, frameTimingStats_.drawPresentMs);
       result = swapChain_->Present(settings_.vsync ? 1 : 0, 0);
     }
+    if (result == DXGI_STATUS_OCCLUDED) { Sleep(33); }
     if (FAILED(result)) { lastError_ = result; return false; }
   }
   return true;
@@ -3307,12 +3396,19 @@ void Renderer::drawHudPass(std::uint32_t paneCount) {
   // A text primitive expands to one quad per glyph, so the vertex count is only
   // known after the list is expanded; build into a vector, size the buffer from
   // the result.
-  std::vector<float> vertices;
+  static thread_local std::vector<float> vertices;
+  vertices.clear();
+  if (vertices.capacity() > 262144u) {
+    std::vector<float>().swap(vertices);
+  }
   const std::size_t legacyCount = hudEnabled_ ? hudPrimitives_.size() : 0u;
   const std::size_t primitiveCount = legacyCount + projectedSceneText_.size();
-  vertices.reserve(primitiveCount * 6u * 11u);
+  const std::size_t neededFloats = primitiveCount * 6u * 11u;
+  if (vertices.capacity() < neededFloats) {
+    vertices.reserve(neededFloats);
+  }
   int regionLeft = width_, regionTop = height_, regionRight = 0, regionBottom = 0;
-  auto pushQuad = [&vertices](float left, float top, float right, float bottom,
+  auto pushQuad = [](float left, float top, float right, float bottom,
                               const float colour[4], const float locals[4], const float uv[4],
                               float kind) {
     const float corners[6][2] = {
@@ -3551,9 +3647,11 @@ void Renderer::drawHudPass(std::uint32_t paneCount) {
   // the refusal is printed by hudUiEnsureAtlas.
   const bool uiAtlasReady = hudUiTextQuads_ > 0 && hudUiEnsureAtlas();
   const UINT vertexCount = static_cast<UINT>(vertices.size() / 11u);
-  if (hudRectCapacity_ < vertexCount) {
+  if (!hudVertexBuffer_ || hudRectCapacity_ < vertexCount) {
+    const std::size_t grownCapacity = std::max<std::size_t>(
+      std::max<std::size_t>(vertexCount, 512u), hudRectCapacity_ * 2u);
     D3D11_BUFFER_DESC description{};
-    description.ByteWidth = static_cast<UINT>(vertices.size() * sizeof(float));
+    description.ByteWidth = static_cast<UINT>(grownCapacity * 11u * sizeof(float));
     description.Usage = D3D11_USAGE_DYNAMIC;
     description.BindFlags = D3D11_BIND_VERTEX_BUFFER;
     description.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -3577,13 +3675,14 @@ void Renderer::drawHudPass(std::uint32_t paneCount) {
       return;
     }
     hudVertexBuffer_ = std::move(hudBufferResultTemporary);
-    hudRectCapacity_ = vertexCount;
+    hudRectCapacity_ = grownCapacity;
   }
   D3D11_MAPPED_SUBRESOURCE mapped{};
+  if (!hudVertexBuffer_) { discardPass(); return; }
   const HRESULT hudMapResult = resourceFaultHit("hud.map")
     ? static_cast<HRESULT>(E_OUTOFMEMORY)
     : context_->Map(hudVertexBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
-  if (FAILED(hudMapResult)) {
+  if (FAILED(hudMapResult) || !mapped.pData) {
     ++resourceMapRefusals_;
     std::fprintf(stderr,
       "[renderer-resource] refuse surface=hud.map kind=map hresult=0x%08lX vertices=%zu\n",

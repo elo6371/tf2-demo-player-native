@@ -642,7 +642,8 @@ AnimationStatus decodeAnimationModel(const std::uint8_t* bytes, std::size_t size
     readAt(bytes, size, offset + 148, numAutoLayers);
     readAt(bytes, size, offset + 152, autoLayerIndex);
     std::size_t autoLayerAt = 0;
-    constexpr std::size_t kAutoLayerStride = 20;
+    // Source MDL v48 mstudioautolayer_t is 24 bytes: iSequence(2), iPose(2), flags(4), start(4), peak(4), tail(4), end(4).
+    constexpr std::size_t kAutoLayerStride = 24;
     if (numAutoLayers > 0 && numAutoLayers <= 16 && autoLayerIndex > 0
         && addOffset(offset, static_cast<std::size_t>(autoLayerIndex), size, autoLayerAt)
         && static_cast<std::size_t>(numAutoLayers) <= (size - autoLayerAt) / kAutoLayerStride) {
@@ -655,8 +656,8 @@ AnimationStatus decodeAnimationModel(const std::uint8_t* bytes, std::size_t size
             && readAt(bytes, size, alOff + 4, alFlags)
             && readAt(bytes, size, alOff + 8, alStart)
             && readAt(bytes, size, alOff + 12, alPeak)
-            && readAt(bytes, size, alOff + 16, alTail)) {
-          // Note: mstudioautolayer_t is 20 bytes in MDL v48 (iSequence:2, iPose:2, flags:4, start:4, peak:4, tail:4) or 24 bytes with end; clamp end to 1.0f.
+            && readAt(bytes, size, alOff + 16, alTail)
+            && readAt(bytes, size, alOff + 20, alEnd)) {
           if (alSeq >= 0 && alSeq < sequenceCount && alSeq != i) {
             AnimationAutoLayer layer;
             layer.sequence = static_cast<std::int32_t>(alSeq);
@@ -664,7 +665,7 @@ AnimationStatus decodeAnimationModel(const std::uint8_t* bytes, std::size_t size
             layer.start = std::isfinite(alStart) ? std::clamp(alStart, 0.0f, 1.0f) : 0.0f;
             layer.peak = std::isfinite(alPeak) ? std::clamp(alPeak, 0.0f, 1.0f) : 0.0f;
             layer.tail = std::isfinite(alTail) ? std::clamp(alTail, 0.0f, 1.0f) : 1.0f;
-            layer.end = alEnd;
+            layer.end = std::isfinite(alEnd) ? std::clamp(alEnd, 0.0f, 1.0f) : 1.0f;
             sequence.autoLayers.push_back(layer);
           }
         }

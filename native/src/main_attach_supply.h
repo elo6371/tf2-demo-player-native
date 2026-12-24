@@ -341,7 +341,8 @@
     //     it, and the renderer's cache now admits it by the same priority;
     //   * the ledger is printed ("budget: prepare"), so "the hand is empty"
     //     stops being an unexplained count.
-    constexpr std::size_t kPrepareCapacity = 64;
+    const std::size_t kPrepareCapacity =
+      (persistent.render.preset == tf2::native::QualityPreset::LowMemory) ? 64u : 160u;
     struct PrepareCandidate {
       std::size_t requestIndex = 0;
       tf2::native::EntityMeshPriority priority = tf2::native::EntityMeshPriority::WorldProp;
@@ -861,11 +862,25 @@
       const double texDecStartMs = g_perfScene.active ? tf2::native::main_internal::traceNowMs() : 0.0;
       const auto paintedVtf = assetChain.lookup(paintedSlot.vtfPath).bytes;
       UINT width = 0, height = 0;
-      const auto paintedRgba = decodeModelVtf(paintedVtf, width, height);
+      tf2::native::VtfCompressedImage paintedCompressed;
+      std::vector<std::uint8_t> paintedRgba;
+      {
+        tf2::native::VtfTexture parsedVtf;
+        const UINT cap = lowMemoryAttachment
+          ? 128u
+          : static_cast<UINT>(std::clamp(persistent.render.textureAtlasMax, 128, 1024));
+        if (!paintedVtf.empty() && parsedVtf.parse(paintedVtf)
+            && parsedVtf.extractCompressedMipsAtMost(paintedVtf, cap, paintedCompressed)) {
+          width = paintedCompressed.width;
+          height = paintedCompressed.height;
+        } else {
+          paintedRgba = decodeModelVtf(paintedVtf, width, height);
+        }
+      }
       if (g_perfScene.active) {
         g_perfScene.attachTexDecodeMs += tf2::native::main_internal::traceNowMs() - texDecStartMs;
       }
-      if (paintedRgba.empty()) {
+      if (paintedCompressed.empty() && paintedRgba.empty()) {
         traceFmt("attach: texture result=decode-failed key=%s slot=%u family=%u path=%s",
           prepared.cacheKey.c_str(), paintedSlot.materialSlot, paintedSlot.skinFamily,
           paintedSlot.vtfPath.c_str());
@@ -873,7 +888,8 @@
       }
       const double texUpStartMs = g_perfScene.active ? tf2::native::main_internal::traceNowMs() : 0.0;
       const bool texUploaded = renderer.uploadEntityModelTexture(prepared.cacheKey, paintedSlot.materialSlot,
-            paintedSlot.skinFamily, paintedRgba, width, height);
+            paintedSlot.skinFamily, paintedRgba, width, height, 0, {}, 0, 0, {}, nullptr, nullptr,
+            paintedCompressed.empty() ? nullptr : &paintedCompressed, nullptr);
       if (g_perfScene.active) {
         g_perfScene.attachUploadMs += tf2::native::main_internal::traceNowMs() - texUpStartMs;
       }

@@ -2,6 +2,7 @@
 
 #include "entity_model.h"
 #include "entity_interp_quat.h"
+#include "playback_control.h"
 
 #include <algorithm>
 #include <cmath>
@@ -338,13 +339,12 @@ void stampCameraTickRow(DemoNetworkSummary& summary, const DemoMessageStreamResu
     summary.cameraTickSamples.reserve(std::min<std::size_t>(limit, 4096));
   }
   if (summary.cameraTickSamples.size() >= limit) {
-    // Bounded, and the collision is counted rather than silently absorbed. This is
-    // NOT a ring buffer: each eviction is O(n) (it shifts every retained row), so
-    // past maxSamples the scan pays a full copy per packet. Unreachable at the
-    // default cap on this corpus (the 300k-packet POV demo stays below 400k rows);
-    // written down here so the next reader does not mistake it for free.
-    summary.cameraTickSamples.erase(summary.cameraTickSamples.begin());
-    ++summary.cameraRowsDropped;
+    // Evict in batches (10%) instead of O(n) single-element shift on every packet past cap.
+    const std::size_t drop = std::max<std::size_t>(1u, limit / 10u);
+    const std::size_t actualDrop = std::min(drop, summary.cameraTickSamples.size());
+    summary.cameraTickSamples.erase(summary.cameraTickSamples.begin(),
+      summary.cameraTickSamples.begin() + static_cast<std::ptrdiff_t>(actualDrop));
+    summary.cameraRowsDropped += actualDrop;
   }
   if (!summary.cameraTickSamples.empty() && summary.cameraTickSamples.back().tick == tick) {
     // Several playback rows share one server tick when the recording holds a tick
@@ -466,14 +466,38 @@ DemoCameraInterpolation interpolateDemoCamera(const DemoNetworkSummary& summary,
   const double dot = static_cast<double>(start.x) * end.x + static_cast<double>(start.y) * end.y
       + static_cast<double>(start.z) * end.z + static_cast<double>(start.w) * end.w;
   const double angle = 2.0 * std::acos(std::min(1.0, std::abs(dot))) * interp_quat::kRadiansToDegrees;
+  // Align view-angle interpolation onto the same server-tick clock as eye position
+  // and entity transforms when the packet server-tick map covers this bracket.
+  // Falls back to entryTick when the table is absent (e.g. synthetic probe inputs)
+  // or when the server clock is held/stalled across the bracket.
+  bool hasServerAngleSpan = false;
+  double startSrvTick = 0.0;
+  double nextSrvTick = 0.0;
+  if (!summary.packetServerTicks.empty() && summary.firstDataEntryTick >= 0) {
+    const double startRow = static_cast<double>(startView.tick) - summary.firstDataEntryTick;
+    const double nextRow = static_cast<double>(nextView->tick) - summary.firstDataEntryTick;
+    const ServerTickSample startSrv = mapPlaybackTickToServerTick(
+        summary.packetServerTicks, summary.packetServerTickKnown, startRow);
+    const ServerTickSample nextSrv = mapPlaybackTickToServerTick(
+        summary.packetServerTicks, summary.packetServerTickKnown, nextRow);
+    if (startSrv.known && nextSrv.known && nextSrv.tick > startSrv.tick
+        && serverTick >= startSrv.tick && serverTick <= nextSrv.tick) {
+      hasServerAngleSpan = true;
+      startSrvTick = startSrv.tick;
+      nextSrvTick = nextSrv.tick;
+    }
+  }
+  const double effectiveAngleTicks = hasServerAngleSpan ? (nextSrvTick - startSrvTick) : angleTicks;
   if (!(std::sqrt(distanceSquared) * tickRate <= 4000.0 * eyeTicks)
-      || angle * tickRate > 2000.0 * angleTicks) {
+      || angle * tickRate > 2000.0 * effectiveAngleTicks) {
     result.held = "speed";
     return result;
   }
 
   const double fraction = std::clamp((serverTick - a.tick) / eyeTicks, 0.0, 1.0);
-  const double angleFraction = std::clamp((entryTick - startView.tick) / angleTicks, 0.0, 1.0);
+  const double angleFraction = hasServerAngleSpan
+      ? std::clamp((serverTick - startSrvTick) / (nextSrvTick - startSrvTick), 0.0, 1.0)
+      : std::clamp((entryTick - startView.tick) / angleTicks, 0.0, 1.0);
   result.fraction = fraction;
   result.offsetZ = static_cast<float>(a.viewOffsetZ + fraction * (b.viewOffsetZ - a.viewOffsetZ));
   for (int axis = 0; axis < 3; ++axis) {
@@ -485,13 +509,15 @@ DemoCameraInterpolation interpolateDemoCamera(const DemoNetworkSummary& summary,
       && nextView + 1 < summary.viewSamples.end()) {
     const auto& prev0 = *std::prev(nextView, 2);
     const auto& next2 = *std::next(nextView, 1);
+    // Guard against Catmull-Rom overshoot on rapid flicks (>45 deg/tick yaw or >30 deg/tick pitch);
+    // fall back to exact spherical slerp so the crosshair stays faithful to real eye angles.
     const bool validWindow = prev0.hasAngles && next2.hasAngles
       && prev0.source == startView.source && next2.source == nextView->source
       && (startView.tick - prev0.tick) > 0 && (next2.tick - nextView->tick) > 0
-      && std::abs(wrapAngle180Deg(startView.angles[1] - prev0.angles[1])) <= 90.0
-      && std::abs(wrapAngle180Deg(nextView->angles[1] - startView.angles[1])) <= 90.0
-      && std::abs(wrapAngle180Deg(next2.angles[1] - nextView->angles[1])) <= 90.0
-      && std::abs(wrapAngle180Deg(nextView->angles[0] - startView.angles[0])) <= 60.0
+      && std::abs(wrapAngle180Deg(startView.angles[1] - prev0.angles[1])) <= 45.0
+      && std::abs(wrapAngle180Deg(nextView->angles[1] - startView.angles[1])) <= 45.0
+      && std::abs(wrapAngle180Deg(next2.angles[1] - nextView->angles[1])) <= 45.0
+      && std::abs(wrapAngle180Deg(nextView->angles[0] - startView.angles[0])) <= 30.0
       && std::isfinite(prev0.angles[0]) && std::isfinite(prev0.angles[1])
       && std::isfinite(next2.angles[0]) && std::isfinite(next2.angles[1]);
     if (validWindow) {

@@ -27,9 +27,13 @@
   // names no file, its request reports `viewmodel was not found`, and if the
   // entity's model cannot be drawn either the pass draws nothing rather than some
   // other class's arms. An explicit --viewmodel (or the env path) still wins.
-  tf2::native::main_internal::g_cliExplicitViewModel = !commandViewModel.empty();
+  const bool isAutoFirstPersonPlaceholder =
+    (commandViewModel == L"models/weapons/c_models/first_person_entity_model.mdl");
+  tf2::native::main_internal::g_cliExplicitViewModel =
+    !commandViewModel.empty() && !isAutoFirstPersonPlaceholder;
   const bool useFirstPersonEntityModel =
-    commandViewModel.empty() && tf2::native::main_internal::g_cliFirstPerson;
+    (commandViewModel.empty() || isAutoFirstPersonPlaceholder)
+    && tf2::native::main_internal::g_cliFirstPerson;
   if (useFirstPersonEntityModel) {
     commandViewModel = L"models/weapons/c_models/first_person_entity_model.mdl";
     viewModelApplyAnimation = true;
@@ -288,7 +292,13 @@
   // early while g_controller is null. That is the correct behaviour during
   // creation, and it is also why this attach point -- not the earlier one -- is
   // where the options become real.
-  tf2::native::logsPanelAttach(window, processInstance, g_logsPanelOptions);
+  {
+    static bool s_logsPanelAttached = false;
+    if (!s_logsPanelAttached) {
+      s_logsPanelAttached = true;
+      tf2::native::logsPanelAttach(window, processInstance, g_logsPanelOptions);
+    }
+  }
   if (invalidWorldWaterArgument) {
     // T2 (2026-10-14): `--world-water` takes on|off and nothing else. Refusing
     // rather than defaulting matters because the pixel claim compares a water-on
@@ -711,7 +721,7 @@
       }
     }
     if (!startup.found && pickedRoot.empty()) {
-      if (arguments) LocalFree(arguments);
+      if (arguments) { LocalFree(arguments); arguments = nullptr; }
       showTfRootMissingPopup(startup.searched);
       return 17;
     }
@@ -731,7 +741,7 @@
   if (g_d2dShellMode && !candidates.empty()) {
     nativeUi.setTfRoot(candidates.front());
   }
-  if (arguments) LocalFree(arguments);
+  if (arguments) { LocalFree(arguments); arguments = nullptr; }
   tf2::native::AssetRoot assets;
   std::string cacheStatus;
   std::filesystem::path cacheDirectory;
@@ -1107,15 +1117,24 @@
     std::int32_t reloadSyncMode = 0;
     bool reloadSyncInReload = false;
     std::int32_t reloadSyncClip = -1;
+    float reloadSyncNextPrimaryAttack = -1.0f;
     std::int32_t lastGestureWeaponEntity = -1;
     std::string lastGestureWeaponFamily;
     bool minigunWasSpunUp = false;
     float minigunBarrelAngleRad = 0.0f;
     float minigunBarrelSpeedRadPerSec = 0.0f;
     std::int32_t minigunLastTick = -1;
-    // PERF-2: cached pose for staggered 2-frame distant 3P player throttling.
+    // PERF-2: cached pose for staggered 2-frame distant 3P player throttling & exact sub-tick reuse.
     tf2::native::AnimationSampleResult cachedSample;
     std::int32_t cachedSampleSequence = -1;
+    std::int32_t cachedSampleTick = -2;
+    const tf2::native::AnimationBinding* cachedSampleBinding = nullptr;
+    float cachedSampleCycle = -1.0f;
+    std::int32_t cachedSampleActionSeq = -1;
+    std::int32_t cachedSampleJumpSeq = -1;
+    std::int64_t cachedSampleWeaponHandle = -1;
+    std::size_t cachedSampleBlendCount = 0;
+    tf2::native::AnimationPoseInput cachedSamplePose{};
   };
   std::unordered_map<std::int32_t, PlayerAnimationRuntime> playerAnimationRuntimes;
   std::unordered_map<std::uint16_t, std::vector<const tf2::native::PlayerAnimEventSample*>>
@@ -1123,6 +1142,7 @@
   for (const auto& event : demoNetworkSummary.playerAnimEvents) {
     const auto value = event.event;
     if (value != tf2::native::kPlayerAnimEventAttackPrimary
+        && value != tf2::native::kPlayerAnimEventAttackSecondary
         && value != tf2::native::kPlayerAnimEventReload
         && value != tf2::native::kPlayerAnimEventReloadLoop
         && value != tf2::native::kPlayerAnimEventReloadEnd) continue;
@@ -1131,6 +1151,46 @@
   for (auto& entry : playerAnimationEvents) {
     std::stable_sort(entry.second.begin(), entry.second.end(),
       [](const auto* left, const auto* right) { return left->tick < right->tick; });
+  }
+  std::unordered_map<std::uint16_t, std::vector<const tf2::native::DemoWeaponFireEvent*>>
+    playerFireBulletEvents;
+  for (const auto& fe : demoNetworkSummary.weaponFireEvents) {
+    if ((fe.source == 3 || fe.source == 4) && fe.playerEntity > 0) {
+      playerFireBulletEvents[fe.playerEntity].push_back(&fe);
+    }
+  }
+  for (auto& entry : playerFireBulletEvents) {
+    std::stable_sort(entry.second.begin(), entry.second.end(),
+      [](const auto* left, const auto* right) { return left->tick < right->tick; });
+  }
+  std::unordered_map<std::uint32_t, std::uint16_t> userIdToPlayerEntity;
+  for (const auto& ui : demoNetworkSummary.userInfos) {
+    if (ui.userId > 0 && ui.entityIndex >= 1u && ui.entityIndex <= 64u) {
+      userIdToPlayerEntity[ui.userId] = static_cast<std::uint16_t>(ui.entityIndex);
+    }
+  }
+  std::unordered_map<std::uint16_t, std::vector<std::int32_t>> playerDeathTicks;
+  for (const auto& ge : demoNetworkSummary.gameEvents) {
+    if (ge.name != "player_death") continue;
+    std::int32_t victimUserId = 0;
+    std::int32_t deathFlags = 0;
+    for (const auto& kv : ge.fields) {
+      if (kv.first == "userid") {
+        victimUserId = std::atoi(kv.second.c_str());
+      } else if (kv.first == "death_flags") {
+        deathFlags = std::atoi(kv.second.c_str());
+      }
+    }
+    if ((deathFlags & 32) != 0) continue; // Ignore Spy Dead Ringer feign death
+    if (victimUserId > 0) {
+      const auto uIt = userIdToPlayerEntity.find(static_cast<std::uint32_t>(victimUserId));
+      if (uIt != userIdToPlayerEntity.end()) {
+        playerDeathTicks[uIt->second].push_back(ge.tick);
+      }
+    }
+  }
+  for (auto& entry : playerDeathTicks) {
+    std::sort(entry.second.begin(), entry.second.end());
   }
   // A12: the gesture layer needs every CTEPlayerAnimEvent value (the
   // existing map above keeps only the four the legacy action lane handled).

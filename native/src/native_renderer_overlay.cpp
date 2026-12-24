@@ -62,16 +62,26 @@ bool Renderer::uploadProjectileLines(const std::vector<ProjectileLine>& lines) {
 
 void Renderer::setProjectileTimeline(const std::vector<ProjectileTimelineEvent>& events, std::int32_t tick) {
   projectileVertexCount_ = 0;
-  if (!device_ || !worldBoundsValid_) return;
-  std::vector<WorldVertex> vertices;
-  vertices.reserve(std::min<std::size_t>(events.size() * 2u, 32768u));
+  if (!device_ || !worldBoundsValid_ || events.empty()) return;
+  static thread_local std::vector<WorldVertex> vertices;
+  vertices.clear();
   const auto normalize = [this](float x, float y, float z) {
     return DirectX::XMFLOAT3(
       (x - worldCenterX_) * worldHorizontalScale_,
       (y - worldCenterY_) * worldHorizontalScale_,
       (z - worldMinZ_) * worldHorizontalScale_ + 0.1f);
   };
-  for (const auto& event : events) {
+  const bool monotonic = events.size() <= 1u || events.front().tick <= events.back().tick;
+  auto beginIt = events.begin();
+  auto endIt = events.end();
+  if (monotonic) {
+    beginIt = std::lower_bound(events.begin(), events.end(), tick,
+      [](const ProjectileTimelineEvent& ev, std::int32_t t) { return ev.tick < t; });
+    endIt = std::upper_bound(beginIt, events.end(), tick,
+      [](std::int32_t t, const ProjectileTimelineEvent& ev) { return t < ev.tick; });
+  }
+  for (auto it = beginIt; it != endIt; ++it) {
+    const auto& event = *it;
     if (event.tick != tick || !event.hasOrigin) continue;
     const auto start = normalize(event.origin[0], event.origin[1], event.origin[2]);
     if (event.className == "CTETFExplosion" || event.className == "CTEExplosion") {
@@ -105,8 +115,10 @@ void Renderer::setProjectileTimeline(const std::vector<ProjectileTimelineEvent>&
   }
   if (vertices.empty()) return;
   if (!projectileVertexBuffer_ || projectileVertexCapacity_ < vertices.size()) {
+    const std::size_t grownCap = std::max<std::size_t>(
+      std::max<std::size_t>(vertices.size(), 1024u), projectileVertexCapacity_ * 2u);
     D3D11_BUFFER_DESC description{};
-    description.ByteWidth = static_cast<UINT>(vertices.size() * sizeof(WorldVertex));
+    description.ByteWidth = static_cast<UINT>(grownCap * sizeof(WorldVertex));
     description.Usage = D3D11_USAGE_DYNAMIC;
     description.BindFlags = D3D11_BIND_VERTEX_BUFFER;
     description.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -130,10 +142,10 @@ void Renderer::setProjectileTimeline(const std::vector<ProjectileTimelineEvent>&
       return;
     }
     projectileVertexBuffer_ = std::move(projectileBufferResultTemporary);
-    projectileVertexCapacity_ = vertices.size();
+    projectileVertexCapacity_ = grownCap;
   }
   D3D11_MAPPED_SUBRESOURCE mapped{};
-  if (FAILED(context_->Map(projectileVertexBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
+  if (FAILED(context_->Map(projectileVertexBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData) return;
   std::memcpy(mapped.pData, vertices.data(), vertices.size() * sizeof(WorldVertex));
   context_->Unmap(projectileVertexBuffer_.Get(), 0);
   projectileVertexCount_ = static_cast<UINT>(vertices.size());
@@ -258,24 +270,35 @@ void Renderer::setProjectileTrackPoints(const std::vector<ProjectileTrackPoint>&
     projectileTrackVertexCapacity_ = std::max<std::size_t>(vertices.size(), 4096u);
   }
   D3D11_MAPPED_SUBRESOURCE mapped{};
-  if (FAILED(context_->Map(projectileTrackVertexBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
+  if (FAILED(context_->Map(projectileTrackVertexBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData) return;
   std::memcpy(mapped.pData, vertices.data(), vertices.size() * sizeof(TrajectoryRibbonVertex));
   context_->Unmap(projectileTrackVertexBuffer_.Get(), 0);
   projectileTrackVertexCount_ = static_cast<UINT>(vertices.size());
 }
 
 void Renderer::setCpuParticleTimeline(const std::vector<ProjectileTimelineEvent>& events, std::int32_t tick) {
-  if (!device_ || !worldBoundsValid_) return;
+  particleVertexCount_ = 0;
+  if (!device_ || !worldBoundsValid_ || events.empty()) return;
   constexpr std::int32_t lifetimeTicks = 8;
   constexpr std::int32_t debrisLifetimeTicks = 67;
-  std::vector<WorldVertex> particles;
-  particles.reserve(4096);
+  static thread_local std::vector<WorldVertex> particles;
+  particles.clear();
   const auto normalize = [this](float x, float y, float z) {
     return DirectX::XMFLOAT3((x - worldCenterX_) * worldHorizontalScale_,
       (y - worldCenterY_) * worldHorizontalScale_,
       (z - worldMinZ_) * worldHorizontalScale_ + 0.1f);
   };
-  for (const auto& event : events) {
+  const bool monotonic = events.size() <= 1u || events.front().tick <= events.back().tick;
+  auto beginIt = events.begin();
+  auto endIt = events.end();
+  if (monotonic) {
+    beginIt = std::lower_bound(events.begin(), events.end(), tick - debrisLifetimeTicks,
+      [](const ProjectileTimelineEvent& ev, std::int32_t t) { return ev.tick < t; });
+    endIt = std::upper_bound(beginIt, events.end(), tick,
+      [](std::int32_t t, const ProjectileTimelineEvent& ev) { return t < ev.tick; });
+  }
+  for (auto it = beginIt; it != endIt; ++it) {
+    const auto& event = *it;
     const std::int32_t maxAge = event.className == "BuildingDestroyed" ? debrisLifetimeTicks : lifetimeTicks;
     if (event.tick > tick || event.tick < tick - maxAge || !event.hasOrigin) continue;
     const float age = static_cast<float>(tick - event.tick) / static_cast<float>(maxAge);
@@ -291,12 +314,39 @@ void Renderer::setCpuParticleTimeline(const std::vector<ProjectileTimelineEvent>
       }
       continue;
     } else if (event.className == "CTETFExplosion" || event.className == "CTEExplosion") {
-      const float radius = event.hasRadius ? std::clamp(static_cast<float>(event.radius), 8.0f, 256.0f) : 16.0f;
-      const auto a = normalize(event.origin[0], event.origin[1], event.origin[2]);
-      const auto b = normalize(event.origin[0] + radius * (1.0f - age), event.origin[1], event.origin[2]);
-      constexpr float c[4] = {1.0f, 0.75f, 0.1f, 1.0f};
-      particles.push_back({a.x,a.y,a.z,c[0],c[1],c[2],c[3],0,0,0,1,0});
-      particles.push_back({b.x,b.y,b.z,c[0],c[1],c[2],c[3],0,0,0,1,0});
+      const float radius = event.hasRadius ? std::clamp(static_cast<float>(event.radius), 18.0f, 256.0f) : 48.0f;
+      const float expand = std::pow(std::clamp(age, 0.0f, 1.0f), 0.55f);
+      const float fade = std::clamp(1.0f - age, 0.0f, 1.0f);
+      const float innerR = radius * expand * 0.28f;
+      const float outerR = radius * (0.25f + 0.85f * expand);
+      const float droopZ = -18.0f * age * age;
+      const float coreC[4] = {1.0f, 0.92f - 0.35f * age, 0.45f * fade, 0.95f * fade};
+      const float tipC[4]  = {1.0f, 0.38f * fade, 0.06f, 0.75f * fade};
+      constexpr int kRays = 16;
+      constexpr float kGoldenAngle = 2.39996323f;
+      for (int r = 0; r < kRays; ++r) {
+        const float y = 1.0f - (2.0f * (static_cast<float>(r) + 0.5f)) / static_cast<float>(kRays);
+        const float radXZ = std::sqrt(std::max(0.0f, 1.0f - y * y));
+        const float theta = kGoldenAngle * static_cast<float>(r) + static_cast<float>(event.tick & 7) * 0.4f;
+        const float dx = std::cos(theta) * radXZ;
+        const float dy = std::sin(theta) * radXZ;
+        const float dz = y;
+        const auto a = normalize(event.origin[0] + dx * innerR, event.origin[1] + dy * innerR, event.origin[2] + dz * innerR);
+        const auto b = normalize(event.origin[0] + dx * outerR, event.origin[1] + dy * outerR, event.origin[2] + dz * outerR + droopZ);
+        particles.push_back({a.x,a.y,a.z,coreC[0],coreC[1],coreC[2],coreC[3],0,0,0,1,0});
+        particles.push_back({b.x,b.y,b.z,tipC[0],tipC[1],tipC[2],tipC[3],0,0,0,1,0});
+      }
+      const float ringR = radius * (0.18f + 0.95f * expand);
+      const float ringC[4] = {1.0f, 0.65f, 0.20f, 0.55f * fade * fade};
+      constexpr int kRingSegs = 12;
+      for (int s = 0; s < kRingSegs; ++s) {
+        const float a0 = 6.2831853f * static_cast<float>(s) / static_cast<float>(kRingSegs);
+        const float a1 = 6.2831853f * static_cast<float>(s + 1) / static_cast<float>(kRingSegs);
+        const auto p0 = normalize(event.origin[0] + std::cos(a0) * ringR, event.origin[1] + std::sin(a0) * ringR, event.origin[2] + 4.0f);
+        const auto p1 = normalize(event.origin[0] + std::cos(a1) * ringR, event.origin[1] + std::sin(a1) * ringR, event.origin[2] + 4.0f);
+        particles.push_back({p0.x,p0.y,p0.z,ringC[0],ringC[1],ringC[2],ringC[3],0,0,0,1,0});
+        particles.push_back({p1.x,p1.y,p1.z,ringC[0],ringC[1],ringC[2],ringC[3],0,0,0,1,0});
+      }
     } else if (event.className == "CTEFireBullets" && event.hasDirection) {
       DirectX::XMFLOAT3 d(event.direction[0], event.direction[1], event.direction[2]);
       const float length = std::sqrt(d.x*d.x + d.y*d.y + d.z*d.z);
@@ -311,17 +361,14 @@ void Renderer::setCpuParticleTimeline(const std::vector<ProjectileTimelineEvent>
     if (particles.size() >= 4096) break;
   }
   if (particles.empty()) return;
-  if (!projectileVertexBuffer_ || projectileVertexCapacity_ < particles.size()) {
+  if (!particleVertexBuffer_ || particleVertexCapacity_ < particles.size()) {
+    const std::size_t grownPartCap = std::max<std::size_t>(
+      std::max<std::size_t>(particles.size(), 1024u), particleVertexCapacity_ * 2u);
     D3D11_BUFFER_DESC description{};
-    description.ByteWidth = static_cast<UINT>(particles.size() * sizeof(WorldVertex));
+    description.ByteWidth = static_cast<UINT>(grownPartCap * sizeof(WorldVertex));
     description.Usage = D3D11_USAGE_DYNAMIC;
     description.BindFlags = D3D11_BIND_VERTEX_BUFFER;
     description.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    // F0-c: the replacement is built in a temporary and swapped in only once
-    // the device accepted it. Releasing the old buffer as an argument to
-    // CreateBuffer -- which is what this did -- destroys it before the call is
-    // even attempted, so a refusal leaves no buffer at all while the capacity
-    // still claims there is one.
     Microsoft::WRL::ComPtr<ID3D11Buffer> particleBufferResultTemporary;
     const HRESULT particleBufferResult = resourceFaultHit("overlay.particle.createbuffer")
       ? static_cast<HRESULT>(E_OUTOFMEMORY)
@@ -334,14 +381,14 @@ void Renderer::setCpuParticleTimeline(const std::vector<ProjectileTimelineEvent>
       std::fflush(stderr);
       return;
     }
-    projectileVertexBuffer_ = std::move(particleBufferResultTemporary);
-    projectileVertexCapacity_ = particles.size();
+    particleVertexBuffer_ = std::move(particleBufferResultTemporary);
+    particleVertexCapacity_ = grownPartCap;
   }
   D3D11_MAPPED_SUBRESOURCE mapped{};
-  if (FAILED(context_->Map(projectileVertexBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
+  if (FAILED(context_->Map(particleVertexBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData) return;
   std::memcpy(mapped.pData, particles.data(), particles.size() * sizeof(WorldVertex));
-  context_->Unmap(projectileVertexBuffer_.Get(), 0);
-  projectileVertexCount_ = static_cast<UINT>(particles.size());
+  context_->Unmap(particleVertexBuffer_.Get(), 0);
+  particleVertexCount_ = static_cast<UINT>(particles.size());
 }
 
 void Renderer::setOverlayDrawList(const OverlayDrawList& list) {
@@ -398,15 +445,18 @@ void Renderer::rebuildOverlayBuffers() {
     std::vector<EntityModelInstanceGpu> items;
   };
 
-  std::vector<EntityModelInstanceGpu> packed;
-  std::vector<Bucket> buckets;
+  static thread_local std::vector<EntityModelInstanceGpu> packed;
+  static thread_local std::vector<Bucket> buckets;
+  static thread_local std::unordered_map<const EntityModelMesh*, std::size_t> bucketOf;
+  packed.clear();
+  std::size_t activeBuckets = 0;
   std::size_t accepted = 0;
   for (std::size_t slot = 0; slot < 2 && accepted < maxInstances; ++slot) {
     const OverlayDrawList& list = overlayLists_[slot];
     if (!list.enabled) continue;
     // Keyed per mode, so one mesh drawn in both modes stays two draws with two
     // depth modes instead of collapsing into whichever list came first.
-    std::unordered_map<std::string, std::size_t> bucketOf;
+    bucketOf.clear();
     for (const auto& item : list.items) {
       if (item.kind != OverlayPrimitiveKind::Silhouette) continue;
       if (accepted >= maxInstances) break;
@@ -425,14 +475,15 @@ void Renderer::rebuildOverlayBuffers() {
       EntityModelInstanceRows rows;
       if (!buildEntityModelInstanceRows(item.origin, item.angles, item.hasAngles, world, rows,
             entityDrawSkipsPermutation(false, skinned))) continue;
-      const auto inserted = bucketOf.emplace(item.cacheKey, buckets.size());
+      const auto inserted = bucketOf.emplace(&mesh->second, activeBuckets);
       if (inserted.second) {
-        Bucket created;
+        if (activeBuckets >= buckets.size()) buckets.emplace_back();
+        Bucket& created = buckets[activeBuckets++];
         created.vertexBuffer = mesh->second.vertexBuffer.Get();
         created.indexBuffer = mesh->second.indexBuffer.Get();
         created.vertexCount = mesh->second.vertexCount;
         created.depth = list.depth;
-        buckets.push_back(created);
+        created.items.clear();
       }
       EntityModelInstanceGpu gpu{};
       for (int row = 0; row < 3; ++row) {
@@ -533,8 +584,9 @@ void Renderer::rebuildOverlayBuffers() {
     }
   }
   if (accepted > 0) {
-    packed.reserve(accepted);
-    for (auto& bucket : buckets) {
+    if (packed.capacity() < accepted) packed.reserve(accepted);
+    for (std::size_t bucketIndex = 0; bucketIndex < activeBuckets; ++bucketIndex) {
+      auto& bucket = buckets[bucketIndex];
       if (bucket.items.empty()) continue;
       OverlayDrawRange range;
       range.vertexBuffer = bucket.vertexBuffer;
@@ -550,7 +602,7 @@ void Renderer::rebuildOverlayBuffers() {
   if (!packed.empty()) {
     if (!overlayInstanceBuffer_ || overlayInstanceCapacity_ < packed.size()) {
       D3D11_BUFFER_DESC description{};
-      const auto capacity = std::max(packed.size(), std::size_t{32});
+      const auto capacity = std::max<std::size_t>({packed.size(), std::size_t{32}, overlayInstanceCapacity_ + overlayInstanceCapacity_ / 2});
       description.ByteWidth = static_cast<UINT>(capacity * sizeof(EntityModelInstanceGpu));
       description.Usage = D3D11_USAGE_DYNAMIC;
       description.BindFlags = D3D11_BIND_VERTEX_BUFFER;
@@ -576,8 +628,9 @@ void Renderer::rebuildOverlayBuffers() {
       overlayInstanceBuffer_ = std::move(instanceBufferResultTemporary);
       overlayInstanceCapacity_ = capacity;
     }
+    if (!overlayInstanceBuffer_) { overlayDrawRanges_.clear(); return; }
     D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(context_->Map(overlayInstanceBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+    if (FAILED(context_->Map(overlayInstanceBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData) {
       overlayDrawRanges_.clear();
       return;
     }
@@ -604,7 +657,7 @@ void Renderer::rebuildOverlayBuffers() {
       if (SUCCEEDED(device_->CreateBuffer(&readback, nullptr, staging.GetAddressOf()))) {
         context_->CopyResource(staging.Get(), overlayInstanceBuffer_.Get());
         D3D11_MAPPED_SUBRESOURCE back{};
-        if (SUCCEEDED(context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &back))) {
+        if (SUCCEEDED(context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &back)) && back.pData) {
           const auto* drawn = static_cast<const EntityModelInstanceGpu*>(back.pData);
           overlayInstanceIdentity_.reserve(packed.size());
           for (std::size_t index = 0; index < packed.size(); ++index) {
@@ -696,8 +749,9 @@ void Renderer::rebuildOverlayBuffers() {
       overlayLineBuffer_ = std::move(lineBufferResultTemporary);
       overlayLineCapacity_ = lineVertices.size();
     }
+    if (!overlayLineBuffer_) { overlayLineVertexCount_ = 0; overlayLineStartByDepth_[0] = 0; overlayLineStartByDepth_[1] = 0; return; }
     D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(context_->Map(overlayLineBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+    if (FAILED(context_->Map(overlayLineBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData) {
       overlayLineVertexCount_ = 0;
       overlayLineStartByDepth_[0] = 0;
       overlayLineStartByDepth_[1] = 0;
@@ -879,7 +933,7 @@ bool Renderer::drawGameplayFxPass(const DirectX::XMFLOAT4X4& mvp,
     gameplayFxVertexCapacity_ = capacity;
   }
   D3D11_MAPPED_SUBRESOURCE mapped{};
-  if (FAILED(context_->Map(gameplayFxVertexBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
+  if (FAILED(context_->Map(gameplayFxVertexBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData) return false;
   std::memcpy(mapped.pData, vertices.data(), vertices.size() * sizeof(WorldVertex));
   context_->Unmap(gameplayFxVertexBuffer_.Get(), 0);
 
@@ -1073,7 +1127,7 @@ void Renderer::setBulletTracerSegments(const std::vector<BulletTracerSegment>& s
 }
 
 bool Renderer::drawBulletTracerPass(const DirectX::XMFLOAT4X4& mvp) {
-  if (!settings_.bulletTracer) return false;
+  if (!settings_.bulletTracer && !settings_.playerSightLines) return false;
   if (worldDiagnosticIsolation_ || !device_ || !context_ || !worldBoundsValid_) return false;
   if (bulletTracerSegments_.empty()) return false;
   if (!overlayLineVertexShader_ || !overlayPixelShader_ || !overlayLineInputLayout_
@@ -1129,7 +1183,7 @@ bool Renderer::drawBulletTracerPass(const DirectX::XMFLOAT4X4& mvp) {
     const XMFLOAT3 deltaEye = subv(closest, eye);
     const float dEye = std::sqrt(deltaEye.x * deltaEye.x + deltaEye.y * deltaEye.y + deltaEye.z * deltaEye.z);
     const float dEyeWorld = fxScale > 1.0e-8f ? (dEye / fxScale) : 100.0f;
-    const float effectiveHalfWidth = std::min(segment.halfWidth, std::max(0.06f, dEyeWorld * 0.025f));
+    const float effectiveHalfWidth = std::clamp(dEyeWorld * 0.0022f, std::max(0.35f, segment.halfWidth * 0.55f), segment.halfWidth * 2.2f);
     // Across the strip: perpendicular to both the strip and the line of sight,
     // the same rule the gameplay-fx ribbons above use.
     const XMFLOAT3 side = unitv(crossv(along, deltaEye), right);
@@ -1146,8 +1200,10 @@ bool Renderer::drawBulletTracerPass(const DirectX::XMFLOAT4X4& mvp) {
   if (vertices.empty()) return false;
 
   if (!bulletTracerVertexBuffer_ || bulletTracerVertexCapacity_ < vertices.size()) {
+    const std::size_t grownTracerCap = std::max<std::size_t>(
+      std::max<std::size_t>(vertices.size(), 512u), bulletTracerVertexCapacity_ * 2u);
     D3D11_BUFFER_DESC description{};
-    description.ByteWidth = static_cast<UINT>(vertices.size() * sizeof(WorldVertex));
+    description.ByteWidth = static_cast<UINT>(grownTracerCap * sizeof(WorldVertex));
     description.Usage = D3D11_USAGE_DYNAMIC;
     description.BindFlags = D3D11_BIND_VERTEX_BUFFER;
     description.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -1164,10 +1220,10 @@ bool Renderer::drawBulletTracerPass(const DirectX::XMFLOAT4X4& mvp) {
       return false;
     }
     bulletTracerVertexBuffer_ = std::move(tracerBufferTemporary);
-    bulletTracerVertexCapacity_ = vertices.size();
+    bulletTracerVertexCapacity_ = grownTracerCap;
   }
   D3D11_MAPPED_SUBRESOURCE mapped{};
-  if (FAILED(context_->Map(bulletTracerVertexBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
+  if (FAILED(context_->Map(bulletTracerVertexBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData) return false;
   std::memcpy(mapped.pData, vertices.data(), vertices.size() * sizeof(WorldVertex));
   context_->Unmap(bulletTracerVertexBuffer_.Get(), 0);
   bulletTracerVertexCount_ = static_cast<UINT>(vertices.size());

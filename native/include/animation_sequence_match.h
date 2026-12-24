@@ -270,6 +270,7 @@ int chooseMedigunGestureSequence(std::size_t count, const LabelAt& labelAt, cons
 
 enum PlayerAnimEventValue {
   kPlayerAnimEventAttackPrimary = 0,
+  kPlayerAnimEventAttackSecondary = 1,
   kPlayerAnimEventReload = 3,
   kPlayerAnimEventReloadLoop = 4,
   kPlayerAnimEventReloadEnd = 5,

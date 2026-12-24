@@ -40,6 +40,8 @@ struct PredecodedModelTexture {
   std::size_t sourcePixels = 0;
   std::size_t decodedPixels = 0;
   std::vector<std::uint8_t> rgba;
+  tf2::native::VtfCompressedImage compressed;
+  bool hasPixels() const { return !compressed.empty() || !rgba.empty(); }
 };
 struct PrebuiltStaticPropModel {
   tf2::native::ModelInspection inspection;
@@ -348,7 +350,15 @@ if (root.valid() && !result.bytesHolder->empty()) {
       auto& dst = decodedProps[i];
       dst.width = header.width;
       dst.height = header.height;
-      if (lowMemoryPreset) {
+      const std::uint32_t cap = lowMemoryPreset ? 128u : 0u;
+      if (texture.extractCompressedMipsAtMost(bytes, cap, dst.compressed)) {
+        dst.width = dst.compressed.width;
+        dst.height = dst.compressed.height;
+        if (lowMemoryPreset) {
+          dst.sourcePixels = static_cast<std::size_t>(header.width) * header.height;
+          dst.decodedPixels = static_cast<std::size_t>(dst.width) * dst.height;
+        }
+      } else if (lowMemoryPreset) {
         dst.rgba = texture.decodeRgbaAtMost(bytes, 128u, dst.width, dst.height);
         if (!dst.rgba.empty()) {
           dst.sourcePixels = static_cast<std::size_t>(header.width) * header.height;
@@ -361,7 +371,7 @@ if (root.valid() && !result.bytesHolder->empty()) {
   });
   result.predecodedPropTextures.reserve(uniqueDecodeVtfs.size());
   for (std::size_t i = 0; i < uniqueDecodeVtfs.size(); ++i) {
-    if (!decodedProps[i].rgba.empty()) {
+    if (decodedProps[i].hasPixels()) {
       result.predecodedPropTextures.emplace(uniqueDecodeVtfs[i], std::move(decodedProps[i]));
     }
   }

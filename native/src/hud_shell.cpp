@@ -184,6 +184,10 @@ void pushFramePanels(FramePanels& panels) {
         timelineEntity = g_cliHudTimelineEntity;
       } else if (g_spectateDirector.focusValid()) {
         timelineEntity = static_cast<std::int32_t>(g_spectateDirector.targetIndex());
+      } else if (const auto* rec = tf2::native::main_internal::hudRecordingClassification();
+          rec != nullptr && rec->kind == tf2::native::DemoRecordingKind::Pov
+          && rec->recorderEntityIndex > 0) {
+        timelineEntity = rec->recorderEntityIndex;
       }
       tf2::native::main_internal::hudSetTimelineFollowEntity(timelineEntity);
     }
@@ -237,9 +241,14 @@ void pushFramePanels(FramePanels& panels) {
       }
       g_resultsSelectPending = -1;
     }
+    const bool useObserved = panels.hudObservedValid && panels.hudObservedEntity >= 1;
+    const std::int32_t liveTargetEntity = useObserved
+      ? panels.hudObservedEntity
+      : g_spectateDirector.targetIndex();
+    const bool liveTargetValid = useObserved ? true : g_spectateDirector.focusValid();
     updateUiShellPlayers(currentEntityStates, demoNetworkSummary, demoHeader.mapName,
       g_playback.tick, g_playback.tickRate,
-      g_spectateDirector.focusValid() ? g_spectateDirector.targetIndex() : -1);
+      liveTargetValid ? liveTargetEntity : -1);
     if (g_cliUiShellSelectPlayer >= 0 && uiShellActive() && uiShellPlayerPanelWindow()) {
       NMITEMACTIVATE click{};
       click.hdr.hwndFrom = uiShellPlayerPanelWindow();
@@ -254,7 +263,7 @@ void pushFramePanels(FramePanels& panels) {
     hudApplyLive(window, !captureFramePath.empty(), hudOffCli, hudLiveCli,
       demoHeader.mapName,
       g_playback, hudState, currentEntityStates, demoNetworkSummary,
-      g_spectateDirector.targetIndex(), g_spectateDirector.focusValid(), spectateSceneTick);
+      liveTargetEntity, liveTargetValid, spectateSceneTick);
 }
 
 }  // namespace tf2::native::main_internal

@@ -1,6 +1,8 @@
 #include "main_launcher_import.h"
 
+#include <algorithm>
 #include <cstdlib>
+#include <timeapi.h>
 
 #include "launcher_surface.h"
 #include "main_internal.h"
@@ -11,7 +13,22 @@ namespace tf2::native::main_internal {
 bool runLauncherImport(HWND window, LauncherSurface& surface, D2dShellRuntime& runtime,
     LauncherImportState& state, std::filesystem::path& commandDemo, DemoSession& session,
     DemoSessionRequest& request) {
-  ULONGLONG lastAnalysisFrame = 0;
+  struct LauncherTimerPeriodGuard {
+    bool active = false;
+    LauncherTimerPeriodGuard() { active = (timeBeginPeriod(1u) == TIMERR_NOERROR); }
+    ~LauncherTimerPeriodGuard() { if (active) timeEndPeriod(1u); }
+  } timerPeriodGuard;
+  LARGE_INTEGER qpcFreq{};
+  QueryPerformanceFrequency(&qpcFreq);
+  const double qpcMsScale = qpcFreq.QuadPart > 0 ? 1000.0 / static_cast<double>(qpcFreq.QuadPart) : 0.0;
+  auto nowHighResMs = [&]() -> double {
+    if (qpcMsScale <= 0.0) return static_cast<double>(GetTickCount64());
+    LARGE_INTEGER t{};
+    QueryPerformanceCounter(&t);
+    return static_cast<double>(t.QuadPart) * qpcMsScale;
+  };
+  double lastAnalysisFrameMs = 0.0;
+  constexpr double kProgressFrameIntervalMs = 4.5;  // ~200 FPS cap during active progress bar
   double resultsReadyMs = -1.0;
   while (surface.pump(window, runtime)) {
     if (state.load == LauncherLoad::Analyzing) {
@@ -19,17 +36,31 @@ bool runLauncherImport(HWND window, LauncherSurface& surface, D2dShellRuntime& r
       request.analysisScanEnabled = !state.skipAnalysis;
       request.analysisOnly = !state.skipAnalysis;
       request.importProgress = [&](unsigned percent) {
-        state.progress = percent;
-        traceFmt("analysis: launcher progress=%u", percent);
-        const auto now = GetTickCount64();
-        if (percent != 1 && now - lastAnalysisFrame < 32) return IsWindow(window) != FALSE;
-        lastAnalysisFrame = now;
+        const unsigned clamped = (std::min)(percent, 100u);
+        state.progress = clamped;
+        traceFmt("analysis: launcher progress=%u", clamped);
+        const double nowMs = nowHighResMs();
+        if (clamped != 1 && clamped != 100 && lastAnalysisFrameMs > 0.0
+            && (nowMs - lastAnalysisFrameMs) < kProgressFrameIntervalMs) {
+          return IsWindow(window) != FALSE;
+        }
+        lastAnalysisFrameMs = nowMs;
         return surface.pump(window, runtime, true);
       };
       request.finishMotionAnalysis = [&state] { return !state.skipAnalysis; };
       traceFmt("analysis: launcher scan start motion=%d", request.analysisScanEnabled ? 1 : 0);
       const double analysisStartMs = traceNowMs();
-      const auto status = openDemoSession(session, request);
+      DemoSessionStatus status = DemoSessionStatus::DemoOpenFailed;
+      std::string exceptionError;
+      try {
+        status = openDemoSession(session, request);
+      } catch (const std::exception& ex) {
+        exceptionError = ex.what();
+        traceFmt("analysis: launcher scan exception=%s", exceptionError.c_str());
+      } catch (...) {
+        exceptionError = "Unexpected error while scanning demo";
+        traceFmt("analysis: launcher scan unknown exception");
+      }
       const double sessionMs = traceNowMs() - analysisStartMs;
       request.importProgress = {};
       request.finishMotionAnalysis = {};
@@ -38,12 +69,22 @@ bool runLauncherImport(HWND window, LauncherSurface& surface, D2dShellRuntime& r
         state.progress = 100;
         state.load = LauncherLoad::Results;
         if (!state.skipAnalysis) state.selection = -2;
-        if (state.skipAnalysis) {
-          state.playbackKills = buildMatchTimeline(session.networkSummary, nullptr).kills;
-        } else if (state.analyzeMatch) {
-          state.matchStats = session.cachedMatchStats.valid
-            ? session.cachedMatchStats
-            : buildDemoMatchStats(session.networkSummary);
+        try {
+          if (state.skipAnalysis) {
+            state.playbackKills = buildMatchTimeline(session.networkSummary, nullptr).kills;
+          } else if (state.analyzeMatch) {
+            state.matchStats = session.cachedMatchStats.valid
+              ? session.cachedMatchStats
+              : buildDemoMatchStats(session.networkSummary);
+          }
+        } catch (const std::exception& ex) {
+          traceFmt("analysis: launcher stats exception=%s", ex.what());
+          state.matchStats = {};
+          state.playbackKills.clear();
+        } catch (...) {
+          traceFmt("analysis: launcher stats unknown exception");
+          state.matchStats = {};
+          state.playbackKills.clear();
         }
         const double statsMs = traceNowMs() - statsStartMs;
         resultsReadyMs = traceNowMs();
@@ -55,7 +96,7 @@ bool runLauncherImport(HWND window, LauncherSurface& surface, D2dShellRuntime& r
         if (std::getenv("TF2_D2D_AUTO_ROW") && !g_analysisResultRows.empty()) state.selection = 0;
       } else {
         if (!IsWindow(window)) return false;
-        state.error = request.nativeUi.snapshot().error;
+        state.error = !exceptionError.empty() ? exceptionError : request.nativeUi.snapshot().error;
         if (state.error.empty()) state.error = "Unable to read demo packets";
         state.load = LauncherLoad::ChooseDemo;
       }
@@ -70,20 +111,39 @@ bool runLauncherImport(HWND window, LauncherSurface& surface, D2dShellRuntime& r
       if (!session.playbackReady) {
         request.analysisOnly = false;
         request.importProgress = [&](unsigned percent) {
-          state.progress = percent;
-          const auto now = GetTickCount64();
-          if (percent != 1 && now - lastAnalysisFrame < 32) return IsWindow(window) != FALSE;
-          lastAnalysisFrame = now;
+          const unsigned clamped = (std::min)(percent, 100u);
+          state.progress = clamped;
+          const double nowMs = nowHighResMs();
+          if (clamped != 1 && clamped != 100 && lastAnalysisFrameMs > 0.0
+              && (nowMs - lastAnalysisFrameMs) < kProgressFrameIntervalMs) {
+            return IsWindow(window) != FALSE;
+          }
+          lastAnalysisFrameMs = nowMs;
           return surface.pump(window, runtime, true);
         };
-        const auto upgStatus = upgradeDemoSessionForPlayback(session, request);
+        DemoSessionStatus upgStatus = DemoSessionStatus::DemoOpenFailed;
+        try {
+          upgStatus = upgradeDemoSessionForPlayback(session, request);
+        } catch (const std::exception& ex) {
+          traceFmt("analysis: launcher upgrade exception=%s", ex.what());
+          state.error = ex.what();
+        } catch (...) {
+          traceFmt("analysis: launcher upgrade unknown exception");
+          state.error = "Unexpected error while preparing playback";
+        }
         request.importProgress = {};
-        if (upgStatus != DemoSessionStatus::Ok) return false;
+        if (upgStatus != DemoSessionStatus::Ok) {
+          if (!IsWindow(window)) return false;
+          state.selection = -2;
+          state.load = LauncherLoad::ChooseDemo;
+          continue;
+        }
         state.progress = 100;
       }
       return surface.pump(window, runtime, true) && IsWindow(window) != FALSE;
     }
-    MsgWaitForMultipleObjects(0, nullptr, FALSE, 32, QS_ALLINPUT);
+    const DWORD waitMs = 4u;
+    MsgWaitForMultipleObjects(0, nullptr, FALSE, waitMs, QS_ALLINPUT);
   }
   return false;
 }

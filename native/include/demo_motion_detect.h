@@ -71,8 +71,22 @@ enum class MotionAnomalyKind {
   CritHack = 10,
   FakeLag = 11,
   AntiBackstab = 12,
-  Spinbot = 13
+  Spinbot = 13,
+  // Highlight jump nodes (displayed alongside anomalies with distinct colours)
+  MultiKill = 14,
+  AirshotHit = 15,
+  AirshotKill = 16,
+  AirshotFallKill = 17,
+  AirshotAssistKill = 18,
+  UberDrop = 19,
+  AirHeadshot = 20
 };
+
+inline bool isHighlightAnomalyKind(MotionAnomalyKind kind) {
+  const int v = static_cast<int>(kind);
+  return v >= static_cast<int>(MotionAnomalyKind::MultiKill)
+      && v <= static_cast<int>(MotionAnomalyKind::AirHeadshot);
+}
 
 enum class AnomalySeverity {
   Low = 0,     // < 45 (Yellow / hint)

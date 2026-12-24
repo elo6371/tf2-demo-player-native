@@ -18,9 +18,11 @@
 #ifndef TF2_NATIVE_PLAYBACK_CONTROL_H
 #define TF2_NATIVE_PLAYBACK_CONTROL_H
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace tf2::native {
@@ -316,7 +318,43 @@ inline ServerTickSample mapPlaybackTickToServerTick(
   const std::size_t row = static_cast<std::size_t>(floored);
   if (row >= packetServerTickKnown.size() || packetServerTickKnown[row] == 0) return sample;
   sample.known = true;
-  sample.tick = static_cast<double>(packetServerTicks[row]);
+  const std::int32_t cur = packetServerTicks[row];
+  sample.tick = static_cast<double>(cur);
+  // POV demos often repeat the same server tick across 2-3 consecutive client
+  // packets and then advance by 2-4 server ticks on the next packet. Spread
+  // short held-tick plateaus smoothly across the run so fractional server time
+  // advances monotonically without integer holds or 2x-3x jumps. On SourceTV
+  // (where server tick advances every packet), runEnd - runStart == 1 so this
+  // plateau branch never triggers.
+  constexpr std::size_t kMaxHeldRun = 16u;
+  constexpr std::int32_t kMaxGapTicks = 16;
+  std::size_t runStart = row;
+  while (runStart > 0u && (row - runStart) < kMaxHeldRun
+      && packetServerTickKnown[runStart - 1u] != 0
+      && packetServerTicks[runStart - 1u] == cur) {
+    --runStart;
+  }
+  std::size_t runEnd = row + 1u;
+  while (runEnd < packetServerTicks.size() && runEnd < packetServerTickKnown.size()
+      && (runEnd - runStart) <= kMaxHeldRun
+      && packetServerTickKnown[runEnd] != 0
+      && packetServerTicks[runEnd] == cur) {
+    ++runEnd;
+  }
+  const std::size_t runLen = runEnd - runStart;
+  if (runLen > 1u && runLen <= kMaxHeldRun
+      && runEnd < packetServerTicks.size()
+      && runEnd < packetServerTickKnown.size()
+      && packetServerTickKnown[runEnd] != 0) {
+    const std::int32_t nextTick = packetServerTicks[runEnd];
+    const std::int32_t delta = nextTick - cur;
+    if (delta > 0 && delta <= kMaxGapTicks) {
+      const double progress = (playbackTick - static_cast<double>(runStart))
+        / static_cast<double>(runLen);
+      sample.tick = static_cast<double>(cur) + progress * static_cast<double>(delta);
+      return sample;
+    }
+  }
   const double fraction = playbackTick - floored;
   if (fraction > 0.0
       && row + 1u < packetServerTicks.size()
@@ -327,6 +365,56 @@ inline ServerTickSample mapPlaybackTickToServerTick(
   }
   return sample;
 }
+
+// Entry tick -> server tick lookup through the packet map; false if out of range or unknown.
+inline bool lookupPacketServerTick(
+    const std::vector<std::int32_t>& packetServerTicks,
+    const std::vector<std::uint8_t>& packetServerTickKnown,
+    std::int32_t firstDataEntryTick,
+    std::int32_t entryTick,
+    std::int32_t& outServerTick) {
+  if (firstDataEntryTick < 0) return false;
+  const std::int64_t row = static_cast<std::int64_t>(entryTick) - firstDataEntryTick;
+  if (row < 0) return false;
+  const std::size_t idx = static_cast<std::size_t>(row);
+  if (idx >= packetServerTicks.size() || idx >= packetServerTickKnown.size()
+      || packetServerTickKnown[idx] == 0u) {
+    return false;
+  }
+  outServerTick = packetServerTicks[idx];
+  return true;
+}
+
+// Inverse dual-clock index: server tick -> 0-based playback row (from firstDataEntryTick).
+// Skips unknown rows and sorts known (serverTick, row) pairs so callers never pass -1 holes
+// or non-monotonic tick runs into std::lower_bound.
+struct ServerTickToRowIndex {
+  std::vector<std::pair<std::int32_t, std::int32_t>> entries;
+  std::size_t rowCount = 0;
+
+  void build(const std::vector<std::int32_t>& packetServerTicks,
+             const std::vector<std::uint8_t>& packetServerTickKnown) {
+    rowCount = packetServerTicks.size();
+    entries.clear();
+    const std::size_t limit = (std::min)(packetServerTicks.size(), packetServerTickKnown.size());
+    entries.reserve(limit);
+    for (std::size_t i = 0u; i < limit; ++i) {
+      if (packetServerTickKnown[i] == 0u) continue;
+      entries.emplace_back(packetServerTicks[i], static_cast<std::int32_t>(i));
+    }
+    std::sort(entries.begin(), entries.end());
+  }
+
+  std::int32_t lookupRow(std::int32_t serverTick) const {
+    if (entries.empty()) return rowCount > 0 ? static_cast<std::int32_t>(rowCount - 1u) : 0;
+    const auto it = std::lower_bound(entries.begin(), entries.end(), serverTick,
+      [](const std::pair<std::int32_t, std::int32_t>& entry, std::int32_t target) {
+        return entry.first < target;
+      });
+    if (it == entries.end()) return entries.back().second;
+    return it->second;
+  }
+};
 
 } // namespace tf2::native
 

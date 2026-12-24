@@ -316,9 +316,29 @@ enum class UiTextId {
   Count,
 };
 
-// Returns the localized Chinese label for `id`. Never returns null or empty.
+enum class UiLanguage : int {
+  Chinese = 0,
+  English = 1,
+  Korean = 2,
+  Count = 3,
+};
+
+void setUiLanguage(UiLanguage language);
+UiLanguage uiLanguage();
+inline UiLanguage nextUiLanguage(UiLanguage current) {
+  return static_cast<UiLanguage>((static_cast<int>(current) + 1) % static_cast<int>(UiLanguage::Count));
+}
+inline const wchar_t* uiPick(const wchar_t* zh, const wchar_t* en, const wchar_t* ko) {
+  switch (uiLanguage()) {
+    case UiLanguage::English: return en;
+    case UiLanguage::Korean: return ko;
+    case UiLanguage::Chinese:
+    default: return zh;
+  }
+}
 void setUiEnglish(bool english);
 bool uiEnglish();
+bool uiKorean();
 const wchar_t* uiText(UiTextId id);
 
 // Converts `uiText(id)` to UTF-8 for D3D HUD rendering without duplicating tables.

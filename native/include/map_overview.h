@@ -111,7 +111,8 @@ struct OverviewInput {
 // entity loop would be a second reader of the same properties.
 OverviewInput mapOverviewBuildInput(const std::vector<EntityState>& states,
     const DemoNetworkSummary& summary, const std::string& mapName,
-    int clientWidth, int clientHeight, std::int32_t tick, double tickRate);
+    int clientWidth, int clientHeight, std::int32_t tick, double tickRate,
+    const DemoRecordingClassification* recordingOverride = nullptr);
 
 // ---------------------------------------------------------------- the screen
 struct OverviewDraw {

@@ -755,14 +755,20 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             g_pane1CameraMode.setMode(tf2::native::CameraMode::FirstPerson);
           }
         } else {
-          g_followPendingEntity = bhEntity;
-          g_spectateManualTarget = bhEntity;
-          g_povDesiredTargetEntity = bhEntity;
-          if (g_workspaceCameraEnabled) {
-            g_workspaceFollowOverride = true;
-            g_workspaceDeathCamera.valid = false;
-            if (g_cameraMode.mode() == tf2::native::CameraMode::FreeLook) {
-              g_cameraMode.setMode(tf2::native::CameraMode::FirstPerson);
+          if (g_recordingClassification.kind == tf2::native::DemoRecordingKind::Pov
+              && g_recordingClassification.recorderEntityIndex > 0
+              && bhEntity == g_recordingClassification.recorderEntityIndex) {
+            followQueuePush(tf2::native::FollowAction::BackToPov, -1, 0);
+          } else {
+            g_followPendingEntity = bhEntity;
+            g_spectateManualTarget = bhEntity;
+            g_povDesiredTargetEntity = bhEntity;
+            if (g_workspaceCameraEnabled) {
+              g_workspaceFollowOverride = true;
+              g_workspaceDeathCamera.valid = false;
+              if (g_cameraMode.mode() == tf2::native::CameraMode::FreeLook) {
+                g_cameraMode.setMode(tf2::native::CameraMode::FirstPerson);
+              }
             }
           }
         }
@@ -927,14 +933,20 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             g_pane1CameraMode.setMode(tf2::native::CameraMode::FirstPerson);
           }
         } else {
-          g_followPendingEntity = kfVictim;
-          g_spectateManualTarget = kfVictim;
-          g_povDesiredTargetEntity = kfVictim;
-          if (g_workspaceCameraEnabled) {
-            g_workspaceFollowOverride = true;
-            g_workspaceDeathCamera.valid = false;
-            if (g_cameraMode.mode() == tf2::native::CameraMode::FreeLook) {
-              g_cameraMode.setMode(tf2::native::CameraMode::FirstPerson);
+          if (g_recordingClassification.kind == tf2::native::DemoRecordingKind::Pov
+              && g_recordingClassification.recorderEntityIndex > 0
+              && kfVictim == g_recordingClassification.recorderEntityIndex) {
+            followQueuePush(tf2::native::FollowAction::BackToPov, -1, 0);
+          } else {
+            g_followPendingEntity = kfVictim;
+            g_spectateManualTarget = kfVictim;
+            g_povDesiredTargetEntity = kfVictim;
+            if (g_workspaceCameraEnabled) {
+              g_workspaceFollowOverride = true;
+              g_workspaceDeathCamera.valid = false;
+              if (g_cameraMode.mode() == tf2::native::CameraMode::FreeLook) {
+                g_cameraMode.setMode(tf2::native::CameraMode::FirstPerson);
+              }
             }
           }
         }
@@ -1026,7 +1038,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         : (g_cameraMode.mode() == tf2::native::CameraMode::FreeLook);
       if (activePaneFreeLook) {
         const float factor = wheelSteps > 0.0f ? 1.15f : (1.0f / 1.15f);
-        g_freeCameraSpeedScale = std::clamp(g_freeCameraSpeedScale * factor, 0.25f, 4.0f);
+        g_freeCameraSpeedScale = std::clamp(g_freeCameraSpeedScale * factor, 0.10f, 8.0f);
         return 0;
       }
       // U4 step 3: the wheel zooms the selected pane, like the drag orbits it.
@@ -1039,25 +1051,34 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     return 0;
   }
   case WM_DROPFILES: {
+    const HDROP drop = reinterpret_cast<HDROP>(wParam);
+    std::wstring droppedPath;
     if (g_nativeUi) {
-      const HDROP drop = reinterpret_cast<HDROP>(wParam);
-      wchar_t path[MAX_PATH]{};
-      if (DragQueryFileW(drop, 0, path, static_cast<UINT>(std::size(path))) != 0) {
-        if (g_d2dShellMode) {
-          DragFinish(drop);
-          (void)d2dOpenDemoPath(std::filesystem::path(path));
-          return 0;
+      const UINT needed = DragQueryFileW(drop, 0, nullptr, 0);
+      if (needed > 0 && needed < 32768u) {
+        droppedPath.resize(static_cast<std::size_t>(needed) + 1u);
+        const UINT copied = DragQueryFileW(drop, 0, droppedPath.data(), static_cast<UINT>(droppedPath.size()));
+        if (copied > 0 && copied <= needed) {
+          droppedPath.resize(copied);
+        } else {
+          droppedPath.clear();
         }
-        const bool accepted = g_nativeUi->dropDemo(std::filesystem::path(path));
-        const auto state = g_nativeUi->snapshot();
-        std::wstring title = L"TF2 Demo Player - ";
-        title += std::wstring(state.error.begin(), state.error.end());
-        if (accepted) title = L"TF2 Demo Player - import review: "
-          + std::wstring(state.mapName.begin(), state.mapName.end());
-        SetWindowTextW(window, title.c_str());
-        updateNativeUiControls(window);
       }
-      DragFinish(drop);
+    }
+    DragFinish(drop);
+    if (g_nativeUi && !droppedPath.empty()) {
+      if (g_d2dShellMode) {
+        (void)d2dOpenDemoPath(std::filesystem::path(std::move(droppedPath)));
+        return 0;
+      }
+      const bool accepted = g_nativeUi->dropDemo(std::filesystem::path(std::move(droppedPath)));
+      const auto state = g_nativeUi->snapshot();
+      std::wstring title = L"TF2 Demo Player - ";
+      title += std::wstring(state.error.begin(), state.error.end());
+      if (accepted) title = L"TF2 Demo Player - import review: "
+        + std::wstring(state.mapName.begin(), state.mapName.end());
+      SetWindowTextW(window, title.c_str());
+      updateNativeUiControls(window);
     }
     return 0;
   }
@@ -1492,6 +1513,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             bms.push_back(g_playback.tick);
             std::sort(bms.begin(), bms.end());
           }
+          tf2::native::main_internal::saveTickBookmarksSidecar(g_activeDemoFilePath, bms);
           InvalidateRect(window, nullptr, FALSE);
           return 0;
         } else if (!g_playback.tickBookmarks.empty()) {
@@ -1513,13 +1535,50 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         }
       }
     }
+    // Item 10/11: FreeCam Campath (Ctrl+Alt+K/P/C), Clean Screenshot (F10), Clip Export (Ctrl+E).
+    if ((lParam & (1u << 30)) == 0u && !g_textFieldFocused) {
+      const bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+      const bool altDown = (GetKeyState(VK_MENU) & 0x8000) != 0;
+      if (ctrlDown && altDown && wParam == 'K' && g_workspaceFreeCamera.valid) {
+        g_freeCamPath.addKeyframe(static_cast<double>(g_playback.tick),
+          g_workspaceFreeCamera.eye, g_workspaceFreeCamera.pitch, g_workspaceFreeCamera.yaw);
+        traceFmt("campath: add-keyframe tick=%d count=%zu", g_playback.tick, g_freeCamPath.size());
+        return 0;
+      }
+      if (ctrlDown && altDown && wParam == 'P') {
+        const bool active = g_freeCamPath.togglePlaying();
+        if (active && g_cameraMode.mode() != tf2::native::CameraMode::FreeLook) {
+          g_cameraMode.setMode(tf2::native::CameraMode::FreeLook);
+        }
+        traceFmt("campath: playing=%d count=%zu", active ? 1 : 0, g_freeCamPath.size());
+        return 0;
+      }
+      if (ctrlDown && altDown && wParam == 'C') {
+        g_freeCamPath.clear();
+        traceFmt("campath: cleared");
+        return 0;
+      }
+      if (!ctrlDown && !altDown && wParam == VK_F10 && g_renderer) {
+        const std::wstring outPng = tf2::native::main_internal::buildScreenshotOutputPath(
+          g_activeMapName, g_playback.tick);
+        g_renderer->requestFrameCapture(outPng);
+        traceFmt("capture: f10-screenshot tick=%d", g_playback.tick);
+        return 0;
+      }
+      if (ctrlDown && !altDown && wParam == 'E' && !g_activeDemoFilePath.empty()) {
+        const auto bat = tf2::native::main_internal::writeClipExportBatch(
+          g_activeDemoFilePath, g_activeMapName, g_playback.tick, g_playback.tickBookmarks);
+        traceFmt("export: clip-batch=%s", bat.string().c_str());
+        return 0;
+      }
+    }
     // SET-1 (wiring for F): Ctrl+, opens the owned settings panel. Checked before
     // the repeat filter because isSettingsPanelOpenHotkey rejects repeats itself.
     if (g_d2dRuntime.enabled() && (lParam & (1u << 30)) == 0u
         && wParam == VK_OEM_COMMA && (GetKeyState(VK_CONTROL) & 0x8000)
         && !(GetKeyState(VK_SHIFT) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000)) {
       releaseFreeCamMouseLock(window);
-      tf2::native::openShortcutSettings(window, g_keybinds, g_keyBinds, g_renderer, g_nativeUi);
+      tf2::native::openShortcutSettings(window, g_keybinds, g_keyBinds, g_renderer, g_nativeUi, &g_stackDamageNumbers);
       return 0;
     }
     if (tf2::native::main_internal::handleSettingsPanelKeyDown(window,
@@ -1553,13 +1612,13 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     // fullscreen, Esc is the way out even if a user bound it to something else.
     // Windowed, Esc falls through unchanged (it has no default binding).
     if (wParam == VK_ESCAPE) {
+      if (g_freeCamLock.locked) {
+        releaseFreeCamMouseLock(window);
+        return 0;
+      }
       if (windowFullscreen()) {
         setWindowFullscreen(window, false, g_windowSizePinned, "escape");
         releaseFullscreenFreeCapture(window);
-        return 0;
-      }
-      if (g_freeCamLock.locked) {
-        releaseFreeCamMouseLock(window);
         return 0;
       }
     }
@@ -1780,7 +1839,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
       }
     } else if (wParam == 'R' && g_playback.enabled) {
       if (g_recordingClassification.kind == tf2::native::DemoRecordingKind::Pov
-          && (g_workspaceFollowOverride || g_povTargetLeftPvs)) {
+          && (g_workspaceFollowOverride || g_povTargetLeftPvs || g_workspaceDeathCamera.valid)) {
         followQueuePush(tf2::native::FollowAction::BackToPov, -1, g_activePane);
         traceFmt("camera: hotkey R -> BackToPov");
         return 0;

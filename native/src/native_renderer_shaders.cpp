@@ -755,8 +755,15 @@ float4 main(float4 position : SV_POSITION, float4 colour : COLOR0, float2 uv : T
     if ((featureMask & 16u) != 0u && sampledTexel.a < alphaTestReference) discard;
     const float3 radiance = lightmapTexture.Sample(sampler0, lightUv).rgb;
     const float3 linearColour = pow(max(sampled, 0.0), 2.2) * max(colour.rgb, 0.0) * radiance;
-    const float3 exposed = pow(1.0 - exp(-linearColour * 2.2), 1.0 / 2.2);
-    const float alpha = (featureMask & 8u) != 0u ? sampledTexel.a : 1.0;
+    float3 exposed = pow(1.0 - exp(-linearColour * 2.2), 1.0 / 2.2);
+    float alpha = (featureMask & 8u) != 0u ? sampledTexel.a : 1.0;
+    if ((featureMask & 2048u) != 0u) {
+      float3 glassView = safeNormalize(cameraPositionAndSpecular.xyz - worldPosition);
+      float glassFresnel = pow(saturate(1.0 - abs(dot(safeNormalize(normal), glassView))), 2.2);
+      float3 glassSheen = float3(0.76, 0.85, 0.92);
+      exposed = lerp(exposed, glassSheen, 0.42 + 0.45 * glassFresnel);
+      alpha = saturate(max(alpha, 0.24 + 0.30 * glassFresnel));
+    }
     return float4(exposed, alpha * cloakOpacity);
   }
   float3 lightColour = float3(lightmapFactor, lightmapFactor, lightmapFactor);
@@ -1071,7 +1078,14 @@ float4 main(float4 position : SV_POSITION, float4 colour : COLOR0, float2 uv : T
   // blended sub-batch with SrcAlpha/InvSrcAlpha and depth writes off. Every
   // vertex without bit 8 keeps 1.0, so the opaque frame is unchanged.
   if ((featureMask & 16u) != 0u && sampledTexel.a < alphaTestReference) discard;
-  const float outputAlpha = cloakOpacity * ((featureMask & 8u) != 0u ? sampledTexel.a : 1.0f);
+  float rawOutputAlpha = (featureMask & 8u) != 0u ? sampledTexel.a : 1.0f;
+  if ((featureMask & 2048u) != 0u) {
+    float3 glassView = safeNormalize(cameraPositionAndSpecular.xyz - worldPosition);
+    float glassFresnel = pow(saturate(1.0 - abs(dot(safeNormalize(Ng), glassView))), 2.2);
+    albedo = lerp(albedo, float3(0.76, 0.85, 0.92), 0.42 + 0.45 * glassFresnel);
+    rawOutputAlpha = saturate(max(rawOutputAlpha, 0.24 + 0.30 * glassFresnel));
+  }
+  const float outputAlpha = cloakOpacity * rawOutputAlpha;
   // T101: environment fog, on bit 32 (32/64/128 were free) AND on the constant
   // itself. The vertex bit says "this surface is in the fogged set"; the
   // constant's w says the pass is fogged at all. Both are required so a stale

@@ -53,6 +53,8 @@ bool addFireBulletsEvent(const TempEntityEvent& source, TempEffectTimeline& time
   }
   if (source.hasWeaponId) event.weaponId = static_cast<std::int32_t>(source.weaponId);
   if (source.hasSeed) event.seed = static_cast<std::uint32_t>(source.seed);
+  event.shooterTeam = source.shooterTeam;
+  event.shooterCritState = source.shooterCritState;
   event.shots = 1; // One CTEFireBullets event; protocol shot count is not decoded.
   return timeline.add(event);
 }

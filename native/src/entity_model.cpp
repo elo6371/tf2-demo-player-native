@@ -503,6 +503,20 @@ EntityPackedFields EntityFieldCache::pack(const EntityState& state,
           }
         }
         break;
+      case 'x':
+        if (value.type == SendPropType::Int) {
+          if (!out.hasWorldModelIndex && suffixEndsWith(name, "m_iWorldModelIndex", 18)) {
+            out.hasWorldModelIndex = true;
+            out.worldModelIndex = value.intValue;
+          } else if (!out.hasNModelIndex && suffixEndsWith(name, "m_nModelIndex", 13)) {
+            out.hasNModelIndex = true;
+            out.nModelIndex = value.intValue;
+          } else if (!out.hasIModelIndex && suffixEndsWith(name, "m_iModelIndex", 13)) {
+            out.hasIModelIndex = true;
+            out.iModelIndex = value.intValue;
+          }
+        }
+        break;
       default:
         break;
     }
@@ -1609,29 +1623,31 @@ std::vector<ModelInstance> EntityModelResolver::buildInstances(
     return out;
   };
 
-  const auto resolveLivePrecacheModel = [&](const EntityState& liveState,
+  const auto resolveLivePrecacheModel = [&](std::size_t entityIdx,
+                                            const EntityState& liveState,
                                             bool preferWorldModelIndex,
                                             std::string& livePathOut,
                                             bool& brushOrClearedOut) {
     livePathOut.clear();
     brushOrClearedOut = false;
-    if (!modelPrecache) return;
-    bool hasIdx = false;
-    std::int64_t idx = -1;
-    if (preferWorldModelIndex) {
-      idx = readIntSlot(liveState, "m_iWorldModelIndex", hasIdx);
-      if (hasIdx && idx > 0 && idx <= 0xffff) {
-        const auto found = modelPrecache->find(static_cast<std::uint16_t>(idx));
-        if (found != modelPrecache->end() && !found->second.empty()) {
-          if (found->second[0] == '*') { brushOrClearedOut = true; return; }
-          livePathOut = found->second;
-          return;
-        }
+    if (!modelPrecache || liveState.properties.empty()) return;
+    const auto& pf = cache->fields(entityIdx);
+    const bool hasWorld = pf.hasWorldModelIndex;
+    const bool hasN = pf.hasNModelIndex;
+    const bool hasI = pf.hasIModelIndex;
+    const std::int64_t worldIdx = pf.worldModelIndex;
+    const std::int64_t nIdx = pf.nModelIndex;
+    const std::int64_t iIdx = pf.iModelIndex;
+    if (preferWorldModelIndex && hasWorld && worldIdx > 0 && worldIdx <= 0xffff) {
+      const auto found = modelPrecache->find(static_cast<std::uint16_t>(worldIdx));
+      if (found != modelPrecache->end() && !found->second.empty()) {
+        if (found->second[0] == '*') { brushOrClearedOut = true; return; }
+        livePathOut = found->second;
+        return;
       }
     }
-    hasIdx = false;
-    idx = readIntSlot(liveState, "m_nModelIndex", hasIdx);
-    if (!hasIdx) idx = readIntSlot(liveState, "m_iModelIndex", hasIdx);
+    const bool hasIdx = hasN || hasI;
+    const std::int64_t idx = hasN ? nIdx : iIdx;
     if (!hasIdx) return;
     if (idx == 0) { brushOrClearedOut = true; return; }
     if (idx > 0 && idx <= 0xffff) {
@@ -1687,7 +1703,7 @@ std::vector<ModelInstance> EntityModelResolver::buildInstances(
         if (modelPrecache && !isPlayerClassName(instance.className)) {
           std::string liveModelPath;
           bool brushOrCleared = false;
-          resolveLivePrecacheModel(liveState, request.modelPathFromWorldModelIndex, liveModelPath, brushOrCleared);
+          resolveLivePrecacheModel(request.entityIndex, liveState, request.modelPathFromWorldModelIndex, liveModelPath, brushOrCleared);
           if (brushOrCleared) {
             continue;
           }
@@ -1784,7 +1800,7 @@ std::vector<ModelInstance> EntityModelResolver::buildInstances(
       }
       std::string liveModelPath;
       bool brushOrCleared = false;
-      resolveLivePrecacheModel(state, *className == "CTFDroppedWeapon", liveModelPath, brushOrCleared);
+      resolveLivePrecacheModel(entityIndex, state, *className == "CTFDroppedWeapon", liveModelPath, brushOrCleared);
       if (brushOrCleared || liveModelPath.empty() || isViewModelPath(liveModelPath)) continue;
       ModelInstance instance;
       instance.entityIndex = index16;
@@ -1969,11 +1985,16 @@ bool resolveEntityWorldMatrix(const std::vector<EntityState>& statesByIndex,
     const std::size_t currentIndex = chain[rev - 1];
     const auto& currentState = statesByIndex[currentIndex];
     if (enforceRenderVisibility && currentIndex != requestedIndex) {
-      bool hasParentEffects = false;
-      const auto parentEffects = readIntSlot(currentState, "m_fEffects", hasParentEffects);
-      if (hasParentEffects && (parentEffects & kEffectNoDraw) != 0) {
-        error = "map model parent is hidden by EF_NODRAW";
-        return false;
+      // Only propagate EF_NODRAW from player parents (slots 1..33, e.g. dead/cloaked
+      // players hiding attached items). Invisible nodraw func_door / func_movelinear
+      // brushes commonly parent visible prop_dynamic doors (e.g. pl_upward gates).
+      if (currentIndex > 0 && currentIndex <= 33) {
+        bool hasParentEffects = false;
+        const auto parentEffects = readIntSlot(currentState, "m_fEffects", hasParentEffects);
+        if (hasParentEffects && (parentEffects & kEffectNoDraw) != 0) {
+          error = "map model parent is hidden by EF_NODRAW";
+          return false;
+        }
       }
     }
     auto pose = EntityModelResolver::extractTransform(currentState);

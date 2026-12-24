@@ -160,6 +160,132 @@ constexpr std::string_view kOwnerSlots[] = {
   "m_hOwnerEntity",       // DT_BaseEntity
 };
 
+struct ProjTrackTableBindings {
+  const SendTableSchema* table = nullptr;
+  const SendPropSchema* propsData = nullptr;
+  std::size_t propsSize = 0;
+  bool canUseFastPath = false;
+  std::vector<std::uint16_t> originIndices;
+  std::int16_t teamIdx = -1;
+  std::int16_t critIdx = -1;
+  std::int16_t deflIdx = -1;
+  std::int16_t typeIdx = -1;
+  std::int16_t ownerIdx[4] = {-1, -1, -1, -1};
+  bool ownerTeamSingle = false;
+};
+
+const ProjTrackTableBindings& getProjTrackBindings(const SendTableSchema* table) {
+  thread_local std::vector<ProjTrackTableBindings> cache;
+  for (const auto& entry : cache) {
+    if (entry.table == table && entry.propsData == table->flattenedProps.data()
+        && entry.propsSize == table->flattenedProps.size()) {
+      return entry;
+    }
+  }
+  if (cache.size() >= 512u) cache.clear();
+  ProjTrackTableBindings b{};
+  b.table = table;
+  b.propsData = table->flattenedProps.data();
+  b.propsSize = table->flattenedProps.size();
+  bool dupNonOrigin = false;
+  int teamCount = 0;
+  for (std::size_t i = 0; i < table->flattenedProps.size(); ++i) {
+    const auto& prop = table->flattenedProps[i];
+    const std::string& key = prop.fullName.empty() ? prop.name : prop.fullName;
+    const auto name = std::string_view(key).substr(key.rfind('.') + 1u);
+    if (name == "m_vecOrigin") {
+      b.originIndices.push_back(static_cast<std::uint16_t>(i));
+    } else if (name == "m_iTeamNum") {
+      ++teamCount;
+      if (b.teamIdx < 0) b.teamIdx = static_cast<std::int16_t>(i);
+      else dupNonOrigin = true;
+    } else if (name == "m_bCritical") {
+      if (b.critIdx < 0) b.critIdx = static_cast<std::int16_t>(i);
+      else dupNonOrigin = true;
+    } else if (name == "m_iDeflected") {
+      if (b.deflIdx < 0) b.deflIdx = static_cast<std::int16_t>(i);
+      else dupNonOrigin = true;
+    } else if (name == "m_iType") {
+      if (b.typeIdx < 0) b.typeIdx = static_cast<std::int16_t>(i);
+      else dupNonOrigin = true;
+    } else {
+      for (std::size_t k = 0; k < std::size(kOwnerSlots); ++k) {
+        if (name == kOwnerSlots[k]) {
+          if (b.ownerIdx[k] < 0) b.ownerIdx[k] = static_cast<std::int16_t>(i);
+          else dupNonOrigin = true;
+        }
+      }
+    }
+  }
+  b.ownerTeamSingle = (teamCount == 1);
+  b.canUseFastPath = !dupNonOrigin && !b.originIndices.empty();
+  cache.push_back(std::move(b));
+  return cache.back();
+}
+
+bool readProjectileTrackPropertiesFast(const DemoNetworkSummary& summary, std::size_t entity,
+                                       const EntityState& state, ProjectileTrackSample& sample) {
+  if (state.classId < 0 || entity >= summary.entitySlotPropCaches.size()) return false;
+  const auto* table = tableForClass(summary, static_cast<std::uint32_t>(state.classId));
+  if (!table) return false;
+  const auto& sc = summary.entitySlotPropCaches[entity];
+  if (sc.table != table || sc.expectedSize != state.properties.size()
+      || sc.props.size() != table->flattenedProps.size()) {
+    return false;
+  }
+  const auto& b = getProjTrackBindings(table);
+  if (!b.canUseFastPath) return false;
+  const EntityPropertyValue* origin = nullptr;
+  for (const std::uint16_t idx : b.originIndices) {
+    const auto* val = sc.props[idx];
+    if (!val) continue;
+    if ((val->type == SendPropType::Vector || val->type == SendPropType::VectorXY)
+        && (!origin || val->lastWriteTick > origin->lastWriteTick)) {
+      origin = val;
+    }
+  }
+  if (!origin) return false;
+  sample.origin[0] = origin->x;
+  sample.origin[1] = origin->y;
+  sample.origin[2] = origin->type == SendPropType::Vector ? origin->z : 0.0f;
+  for (const float coordinate : sample.origin) {
+    if (!std::isfinite(coordinate)) return false;
+  }
+  if (b.teamIdx >= 0) {
+    if (const auto* v = sc.props[static_cast<std::size_t>(b.teamIdx)]; v && v->type == SendPropType::Int) {
+      sample.hasTeam = true;
+      sample.teamRaw = v->intValue;
+    }
+  }
+  if (b.critIdx >= 0) {
+    if (const auto* v = sc.props[static_cast<std::size_t>(b.critIdx)]; v && v->type == SendPropType::Int) {
+      sample.critical = v->intValue != 0;
+    }
+  }
+  if (b.deflIdx >= 0) {
+    if (const auto* v = sc.props[static_cast<std::size_t>(b.deflIdx)]; v && v->type == SendPropType::Int) {
+      sample.deflected = static_cast<std::int32_t>(v->intValue);
+    }
+  }
+  if (b.typeIdx >= 0) {
+    if (const auto* v = sc.props[static_cast<std::size_t>(b.typeIdx)]; v && v->type == SendPropType::Int) {
+      sample.type = static_cast<std::int32_t>(v->intValue);
+    }
+  }
+  for (std::size_t k = 0; k < std::size(kOwnerSlots); ++k) {
+    if (b.ownerIdx[k] < 0) continue;
+    const auto* owner = sc.props[static_cast<std::size_t>(b.ownerIdx[k])];
+    if (!owner || owner->type != SendPropType::Int) continue;
+    const auto raw = static_cast<std::uint32_t>(owner->intValue);
+    if (raw == kTrackInvalidHandle || raw == 0 || raw == kTrackHandleIndexMask) continue;
+    sample.hasOwner = true;
+    sample.ownerHandle = raw;
+    sample.ownerIndex = static_cast<std::uint16_t>(raw & kTrackHandleIndexMask);
+    break;
+  }
+  return true;
+}
+
 bool readProjectileTrackProperties(const EntityState& state, ProjectileTrackSample& sample) {
   const EntityPropertyValue* origin = nullptr;
   const EntityPropertyValue* owners[std::size(kOwnerSlots)]{};
@@ -290,11 +416,28 @@ void appendProjectileTrackSamples(DemoNetworkSummary& summary, std::int32_t tick
     if (static_cast<std::size_t>(state.classId) >= summary.projectileTrackClassMask.size()) return;
     if (!summary.projectileTrackClassMask[static_cast<std::size_t>(state.classId)]) return;
     ProjectileTrackSample sample;
-    if (!readProjectileTrackProperties(state, sample)) return;
+    if (!readProjectileTrackPropertiesFast(summary, entity, state, sample)) {
+      sample = {};
+      if (!readProjectileTrackProperties(state, sample)) return;
+    }
     if ((!sample.hasTeam || (sample.teamRaw != 2 && sample.teamRaw != 3))
         && sample.hasOwner && sample.ownerIndex < summary.entityStates.size()) {
       const auto& owner = summary.entityStates[sample.ownerIndex];
-      const auto* team = findPropertySuffix(owner.properties, "m_iTeamNum");
+      const EntityPropertyValue* team = nullptr;
+      bool usedFastOwner = false;
+      if (owner.classId >= 0 && sample.ownerIndex < summary.entitySlotPropCaches.size()) {
+        const auto* oTable = tableForClass(summary, static_cast<std::uint32_t>(owner.classId));
+        const auto& osc = summary.entitySlotPropCaches[sample.ownerIndex];
+        if (oTable && osc.table == oTable && osc.expectedSize == owner.properties.size()
+            && osc.props.size() == oTable->flattenedProps.size()) {
+          const auto& ob = getProjTrackBindings(oTable);
+          if (ob.ownerTeamSingle && ob.teamIdx >= 0) {
+            team = osc.props[static_cast<std::size_t>(ob.teamIdx)];
+            usedFastOwner = true;
+          }
+        }
+      }
+      if (!usedFastOwner) team = findPropertySuffix(owner.properties, "m_iTeamNum");
       if (owner.classId >= 0 && team && team->type == SendPropType::Int
           && (team->intValue == 2 || team->intValue == 3)) {
         sample.hasTeam = true;
@@ -461,6 +604,18 @@ DemoRecordingClassification classifyDemoRecording(const DemoHeader& header, cons
         if (!entry.isHltv && entry.name == header.clientName && entry.entityIndex > 0) {
           result.playerSlot = static_cast<std::int32_t>(entry.entryIndex);
           result.recorderEntityIndex = static_cast<std::int32_t>(entry.entityIndex);
+          break;
+        }
+      }
+    }
+    if (result.recorderEntityIndex < 0 && summary.setViewCount > 0
+        && summary.lastViewEntity >= 1u && summary.lastViewEntity <= 64u) {
+      result.recorderEntityIndex = static_cast<std::int32_t>(summary.lastViewEntity);
+      result.playerSlot = result.recorderEntityIndex - 1;
+      for (const auto& entry : summary.userInfos) {
+        if (!entry.isHltv && static_cast<std::int32_t>(entry.entityIndex) == result.recorderEntityIndex
+            && !entry.name.empty()) {
+          if (result.recorderName.empty()) result.recorderName = entry.name;
           break;
         }
       }

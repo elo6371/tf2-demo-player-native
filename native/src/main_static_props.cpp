@@ -40,7 +40,7 @@ const std::vector<VisibleStaticProp>& StaticPropVisibility::rank(int cluster, co
     const float dz = origin[2] - eye[2];
     candidate.distanceSquared = dx * dx + dy * dy + dz * dz;
   }
-  std::stable_sort(visible_.begin(), visible_.end(),
+  std::sort(visible_.begin(), visible_.end(),
     [](const VisibleStaticProp& left, const VisibleStaticProp& right) {
       if (left.distanceSquared != right.distanceSquared) return left.distanceSquared < right.distanceSquared;
       return left.index < right.index;

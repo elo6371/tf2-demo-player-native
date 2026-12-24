@@ -61,6 +61,44 @@ bool readTravelledOrigin(const EntityState& state, float out[3]) {
 // reading from main.cpp:15995-15997: absence of m_lifeState means this entity did not send it,
 // not that this body is a corpse. A demo that never sends the property would otherwise retain
 // nothing at all, which reads exactly like a sink that does not work.
+struct TravelledTableBindings {
+  const SendTableSchema* table = nullptr;
+  const SendPropSchema* propsData = nullptr;
+  std::size_t propsSize = 0;
+  std::vector<std::uint16_t> originIndices;
+  std::int16_t lifeStateIdx = -1;
+  bool lifeStateSingle = false;
+};
+
+const TravelledTableBindings& getTravelledBindings(const SendTableSchema* table) {
+  thread_local std::vector<TravelledTableBindings> cache;
+  for (const auto& entry : cache) {
+    if (entry.table == table && entry.propsData == table->flattenedProps.data()
+        && entry.propsSize == table->flattenedProps.size()) {
+      return entry;
+    }
+  }
+  if (cache.size() >= 512u) cache.clear();
+  TravelledTableBindings b{};
+  b.table = table;
+  b.propsData = table->flattenedProps.data();
+  b.propsSize = table->flattenedProps.size();
+  int lsCount = 0;
+  for (std::size_t i = 0; i < table->flattenedProps.size(); ++i) {
+    const auto& prop = table->flattenedProps[i];
+    const std::string& key = prop.fullName.empty() ? prop.name : prop.fullName;
+    if (travelledSuffixMatch(key, "m_vecOrigin")) {
+      b.originIndices.push_back(static_cast<std::uint16_t>(i));
+    } else if (travelledSuffixMatch(key, "m_lifeState")) {
+      ++lsCount;
+      if (b.lifeStateIdx < 0) b.lifeStateIdx = static_cast<std::int16_t>(i);
+    }
+  }
+  b.lifeStateSingle = (lsCount <= 1);
+  cache.push_back(std::move(b));
+  return cache.back();
+}
+
 bool readTravelledAlive(const EntityState& state) {
   const EntityPropertyValue* life = findPropertySuffix(state.properties, "m_lifeState");
   if (life == nullptr) return true;
@@ -151,13 +189,47 @@ void appendTravelledSamples(DemoNetworkSummary& summary, std::int32_t tick) {
       series.slot = static_cast<std::uint16_t>(slot);
       ++summary.travelledTrackResets;
     }
-    if (!readTravelledAlive(state)) {
+    const SendTableSchema* tvTable = tableForClass(summary, static_cast<std::uint32_t>(state.classId));
+    const DemoNetworkSummary::EntitySlotPropCache* tvSc = (tvTable && slot < summary.entitySlotPropCaches.size())
+        ? &summary.entitySlotPropCaches[slot] : nullptr;
+    const bool tvFast = tvSc && tvSc->table == tvTable
+        && tvSc->expectedSize == state.properties.size()
+        && tvSc->props.size() == tvTable->flattenedProps.size();
+    const TravelledTableBindings* tvBind = tvFast ? &getTravelledBindings(tvTable) : nullptr;
+    bool alive = true;
+    if (tvBind && tvBind->lifeStateSingle) {
+      if (tvBind->lifeStateIdx >= 0) {
+        const auto* life = tvSc->props[static_cast<std::size_t>(tvBind->lifeStateIdx)];
+        if (life != nullptr && life->type == SendPropType::Int) alive = (life->intValue == 0);
+      }
+    } else {
+      alive = readTravelledAlive(state);
+    }
+    if (!alive) {
       // A dead player keeps no origin continuity: the respawn places it somewhere else.
       series.hasPrevOrigin = false;
       continue;
     }
     float origin[3] = {0.0f, 0.0f, 0.0f};
-    if (!readTravelledOrigin(state, origin)) continue;
+    bool hasOrigin = false;
+    if (tvBind) {
+      const EntityPropertyValue* best = nullptr;
+      for (const std::uint16_t oi : tvBind->originIndices) {
+        const auto* val = tvSc->props[oi];
+        if (!val) continue;
+        if (val->type != SendPropType::Vector && val->type != SendPropType::VectorXY) continue;
+        if (best == nullptr || val->lastWriteTick > best->lastWriteTick) best = val;
+      }
+      if (best != nullptr) {
+        origin[0] = best->x;
+        origin[1] = best->y;
+        origin[2] = best->type == SendPropType::Vector ? best->z : 0.0f;
+        hasOrigin = std::isfinite(origin[0]) && std::isfinite(origin[1]) && std::isfinite(origin[2]);
+      }
+    } else {
+      hasOrigin = readTravelledOrigin(state, origin);
+    }
+    if (!hasOrigin) continue;
     if (!series.hasPrevOrigin) {
       series.prevOrigin[0] = origin[0];
       series.prevOrigin[1] = origin[1];

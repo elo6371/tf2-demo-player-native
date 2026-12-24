@@ -33,7 +33,8 @@ struct MedigunUberEntry {
 };
 
 std::unordered_map<std::int32_t, MedigunUberEntry> buildMedigunUberMap(
-    const std::vector<EntityState>& states);
+    const std::vector<EntityState>& states,
+    const std::vector<std::uint8_t>* medigunClassMask = nullptr);
 
 PlaybackHudState readPlaybackHud(const std::vector<EntityState>& states, std::int32_t viewEntity);
 

@@ -118,7 +118,7 @@ void Renderer::capturePassDepth(const char* name) {
     if (SUCCEEDED(device_->CreateTexture2D(&stagingDepth, nullptr, depthReadback.GetAddressOf()))) {
       context_->CopyResource(depthReadback.Get(), depthTexture_.Get());
       D3D11_MAPPED_SUBRESOURCE depthMapped{};
-      if (SUCCEEDED(context_->Map(depthReadback.Get(), 0, D3D11_MAP_READ, 0, &depthMapped))) {
+      if (SUCCEEDED(context_->Map(depthReadback.Get(), 0, D3D11_MAP_READ, 0, &depthMapped)) && depthMapped.pData) {
         plane.assign(static_cast<std::size_t>(width) * static_cast<std::size_t>(height), -1.0f);
         const auto* rows = static_cast<const std::uint8_t*>(depthMapped.pData);
         for (unsigned y = 0; y < height; ++y) {
@@ -230,7 +230,7 @@ void Renderer::captureRangeDepth(const char* phase, int rangeIndex, int blended,
   std::vector<float> plane;
   bool mappedOk = false;
   D3D11_MAPPED_SUBRESOURCE mapped{};
-  if (SUCCEEDED(context_->Map(rangeDepthStaging_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+  if (SUCCEEDED(context_->Map(rangeDepthStaging_.Get(), 0, D3D11_MAP_READ, 0, &mapped)) && mapped.pData) {
     plane.assign(static_cast<std::size_t>(width) * static_cast<std::size_t>(height), -1.0f);
     const auto* rows = static_cast<const std::uint8_t*>(mapped.pData);
     for (unsigned y = 0; y < height; ++y) {
@@ -337,7 +337,7 @@ bool Renderer::writeBackBufferToFile(const std::wstring& path) {
   context_->CopyResource(readback.Get(), backBuffer.Get());
   D3D11_MAPPED_SUBRESOURCE mapped{};
   result = context_->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped);
-  if (FAILED(result)) { captureError_ = L"mapping the staging texture for read failed"; return false; }
+  if (FAILED(result) || !mapped.pData) { captureError_ = L"mapping the staging texture for read failed"; return false; }
 
   const UINT width = desc.Width;
   const UINT height = desc.Height;
@@ -436,7 +436,7 @@ void Renderer::captureDepthBuffer(bool finalPass) {
       if (SUCCEEDED(device_->CreateTexture2D(&stagingDepth, nullptr, depthReadback.GetAddressOf()))) {
         context_->CopyResource(depthReadback.Get(), depthTexture_.Get());
         D3D11_MAPPED_SUBRESOURCE depthMapped{};
-        if (SUCCEEDED(context_->Map(depthReadback.Get(), 0, D3D11_MAP_READ, 0, &depthMapped))) {
+        if (SUCCEEDED(context_->Map(depthReadback.Get(), 0, D3D11_MAP_READ, 0, &depthMapped)) && depthMapped.pData) {
           target.assign(static_cast<std::size_t>(depthDesc.Width) * depthDesc.Height, -1.0f);
           if (!finalPass) capturedDepthRaw_.assign(static_cast<std::size_t>(depthDesc.Width) * depthDesc.Height, 0u);
           capturedDepthWidth_ = static_cast<int>(depthDesc.Width);

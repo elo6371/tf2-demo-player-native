@@ -50,6 +50,147 @@ static void applyD2dStartupWindowSize(HWND window) {
   SetWindowPos(window, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
+struct RecentDemoMetaCacheEntry {
+  bool exists = false;
+  bool analyzed = false;
+  std::string mapName;
+};
+
+static std::unordered_map<std::wstring, RecentDemoMetaCacheEntry> g_recentDemoMetaCache;
+static bool g_demoCacheStatsValid = false;
+static std::uint64_t g_demoCacheBytes = 0;
+static std::size_t g_demoCacheFiles = 0;
+
+static void refreshDemoCacheStats(bool force = false) {
+  if (g_demoCacheStatsValid && !force) return;
+  g_demoCacheBytes = 0;
+  g_demoCacheFiles = 0;
+  std::error_code ec;
+  const auto dir = tf2::native::demoCacheDirectory();
+  if (!dir.empty() && std::filesystem::is_directory(dir, ec) && !ec) {
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+      if (ec) break;
+      std::error_code fe;
+      if (!entry.is_regular_file(fe) || fe) continue;
+      const auto ext = entry.path().extension().wstring();
+      if (ext == L".analysis" || ext == L".playback") {
+        const auto sz = entry.file_size(fe);
+        if (!fe) { g_demoCacheBytes += static_cast<std::uint64_t>(sz); ++g_demoCacheFiles; }
+      }
+    }
+  }
+  g_demoCacheStatsValid = true;
+}
+
+void d2dClearDemoCacheCallback(void*) {
+  if (g_launcherImport.load == LauncherLoad::Analyzing
+      || g_launcherImport.load == LauncherLoad::Preparing) return;
+  refreshDemoCacheStats(true);
+  if (g_demoCacheFiles == 0) {
+    MessageBoxW(g_productWindow,
+      tf2::native::uiPick(L"当前没有可清理的 Demo 缓存文件。", L"Demo cache is already empty.", L"정리할 데모 캐시 파일이 없습니다."),
+      tf2::native::uiPick(L"Demo 缓存", L"Demo Cache", L"데모 캐시"),
+      MB_OK | MB_ICONINFORMATION);
+    return;
+  }
+  const double mb = static_cast<double>(g_demoCacheBytes) / (1024.0 * 1024.0);
+  wchar_t msg[320]{};
+  if (tf2::native::uiKorean()) {
+    _snwprintf_s(msg, _TRUNCATE,
+      L"캐시된 분석/재생 파일 %zu개(약 %.1f MB)를 정리할까요?\n원본 .dem 파일과 북마크는 삭제되지 않습니다.",
+      g_demoCacheFiles, mb);
+  } else if (tf2::native::uiEnglish()) {
+    _snwprintf_s(msg, _TRUNCATE,
+      L"Clear %zu cached analysis/playback file(s) (%.1f MB)?\nOriginal .dem files and bookmarks will NOT be deleted.",
+      g_demoCacheFiles, mb);
+  } else {
+    _snwprintf_s(msg, _TRUNCATE,
+      L"确定清理 %zu 个分析与回放缓存文件（约 %.1f MB）吗？\n不会删除任何 .dem 原文件或书签。",
+      g_demoCacheFiles, mb);
+  }
+  const int choice = MessageBoxW(g_productWindow, msg,
+    tf2::native::uiPick(L"清理 Demo 缓存", L"Clear Demo Cache", L"데모 캐시 정리"),
+    MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION);
+  if (choice != IDYES) return;
+  std::error_code ec;
+  const auto dir = tf2::native::demoCacheDirectory();
+  if (!dir.empty() && std::filesystem::is_directory(dir, ec) && !ec) {
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+      if (ec) break;
+      std::error_code fe;
+      if (!entry.is_regular_file(fe) || fe) continue;
+      const auto ext = entry.path().extension().wstring();
+      if (ext == L".analysis" || ext == L".playback") {
+        std::filesystem::remove(entry.path(), fe);
+      }
+    }
+  }
+  g_recentDemoMetaCache.clear();
+  refreshDemoCacheStats(true);
+  if (g_productWindow) InvalidateRect(g_productWindow, nullptr, FALSE);
+}
+
+static std::wstring normalizeRecentPathKey(const std::filesystem::path& path) {
+  std::wstring key = path.lexically_normal().wstring();
+  for (wchar_t& ch : key) {
+    if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+    if (ch == L'/') ch = L'\\';
+  }
+  return key;
+}
+
+static std::string readDemoHeaderMapNameFast(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in.is_open()) return {};
+  char header[1072]{};
+  in.read(header, sizeof(header));
+  if (in.gcount() < 800) return {};
+  if (std::memcmp(header, "HL2DEMO", 7) != 0) return {};
+  constexpr std::size_t kMapOffset = 536;
+  constexpr std::size_t kMapLen = 260;
+  std::string map;
+  map.reserve(64);
+  for (std::size_t i = 0; i < kMapLen; ++i) {
+    const char c = header[kMapOffset + i];
+    if (c == '\0') break;
+    if (static_cast<unsigned char>(c) >= 0x20u && static_cast<unsigned char>(c) < 0x7Fu) {
+      map.push_back(c);
+    }
+  }
+  while (!map.empty() && map.back() == ' ') map.pop_back();
+  return map;
+}
+
+static const RecentDemoMetaCacheEntry& queryRecentDemoMeta(const std::filesystem::path& path) {
+  static const RecentDemoMetaCacheEntry kEmpty{};
+  if (path.empty()) return kEmpty;
+  const std::wstring key = normalizeRecentPathKey(path);
+  auto it = g_recentDemoMetaCache.find(key);
+  if (it != g_recentDemoMetaCache.end()) return it->second;
+  RecentDemoMetaCacheEntry entry{};
+  std::error_code ec;
+  entry.exists = std::filesystem::is_regular_file(path, ec) && !ec;
+  if (entry.exists) {
+    entry.mapName = readDemoHeaderMapNameFast(path);
+    entry.analyzed = tf2::native::main_internal::hasDemoAnalysisCache(path);
+  }
+  if (g_recentDemoMetaCache.size() >= 128u) {
+    g_recentDemoMetaCache.clear();
+  }
+  auto [inserted, _] = g_recentDemoMetaCache.emplace(key, std::move(entry));
+  return inserted->second;
+}
+
+static void markRecentDemoMetaAnalyzed(const std::filesystem::path& path, const std::string& mapName) {
+  if (path.empty()) return;
+  const std::wstring key = normalizeRecentPathKey(path);
+  auto& entry = g_recentDemoMetaCache[key];
+  entry.exists = true;
+  entry.analyzed = true;
+  if (!mapName.empty()) entry.mapName = mapName;
+  else if (entry.mapName.empty()) entry.mapName = readDemoHeaderMapNameFast(path);
+}
+
 // D2D step 2: the runtime owns drawing and startup input only; every action it
 // performs goes through an existing product path (chooseDemoFile/openDemo,
 // openRecentDemo, cancelImport, WM_CLOSE).
@@ -59,10 +200,31 @@ tf2::native::UiSnapshot d2dSnapshotCallback(void*) {
     ? g_nativeUi->snapshot(launcherVisible) : tf2::native::UiSnapshot{};
   snapshot.analyzeMatch = g_launcherImport.analyzeMatch;
   snapshot.skipMotionAnalysis = g_launcherImport.skipAnalysis;
+  if (g_launcherImport.load == LauncherLoad::Results
+      && !g_launcherImport.demo.empty() && snapshot.motionAnalysis.valid) {
+    const auto& prev = queryRecentDemoMeta(g_launcherImport.demo);
+    const bool newlyAnalyzed = !prev.analyzed;
+    markRecentDemoMetaAnalyzed(g_launcherImport.demo, snapshot.mapName);
+    if (newlyAnalyzed) g_demoCacheStatsValid = false;
+  }
+  if (launcherVisible) {
+    refreshDemoCacheStats(false);
+    snapshot.demoCacheBytes = g_demoCacheBytes;
+    snapshot.demoCacheFiles = g_demoCacheFiles;
+  }
+  if (launcherVisible && !snapshot.recentDemos.empty()) {
+    snapshot.recentDemoAnalyzed.resize(snapshot.recentDemos.size(), false);
+    snapshot.recentDemoMaps.resize(snapshot.recentDemos.size());
+    for (std::size_t i = 0; i < snapshot.recentDemos.size(); ++i) {
+      const auto& meta = queryRecentDemoMeta(snapshot.recentDemos[i]);
+      snapshot.recentDemoAnalyzed[i] = meta.exists && meta.analyzed;
+      snapshot.recentDemoMaps[i] = meta.mapName;
+    }
+  }
   if (g_launcherImport.load == LauncherLoad::Selected) {
     snapshot.demoPath = g_launcherImport.demo;
     snapshot.motionAnalysis = {};
-    snapshot.mapName.clear();
+    snapshot.mapName = queryRecentDemoMeta(g_launcherImport.demo).mapName;
     snapshot.recordingType.clear();
     snapshot.ticks = 0;
     snapshot.screen = tf2::native::UiScreen::Opening;
@@ -71,8 +233,16 @@ tf2::native::UiSnapshot d2dSnapshotCallback(void*) {
   if (g_launcherImport.load == LauncherLoad::Analyzing || g_launcherImport.load == LauncherLoad::Preparing) {
     snapshot.screen = tf2::native::UiScreen::Opening;
     snapshot.demoPath = g_launcherImport.demo;
-    snapshot.importStatus = tf2::native::ImportStatus::Indexing;
-    snapshot.importProgress = g_launcherImport.progress;
+    if (snapshot.mapName.empty()) {
+      snapshot.mapName = queryRecentDemoMeta(g_launcherImport.demo).mapName;
+    }
+    const bool cachedReady = g_launcherImport.load == LauncherLoad::Analyzing
+      && !g_launcherImport.skipAnalysis
+      && queryRecentDemoMeta(g_launcherImport.demo).analyzed;
+    snapshot.importStatus = cachedReady
+      ? tf2::native::ImportStatus::Complete
+      : tf2::native::ImportStatus::Indexing;
+    snapshot.importProgress = cachedReady ? 100u : g_launcherImport.progress;
     snapshot.motionAnalysis = {};
     snapshot.integrity = {};
     snapshot.preparingPlayback = g_launcherImport.load == LauncherLoad::Preparing || g_launcherImport.skipAnalysis;
@@ -100,10 +270,12 @@ tf2::native::UiSnapshot d2dSnapshotCallback(void*) {
   return snapshot;
 }
 
+static bool g_choosingDemoFile = false;
+
 // Relaunch through the normal map and model loader, with an analysis review
 // before the workspace is opened.
 bool d2dOpenDemoPath(std::filesystem::path path) {
-  if (path.empty()) return false;
+  if (path.empty() || g_choosingDemoFile) return false;
   if (g_launcherImport.load == LauncherLoad::Analyzing || g_launcherImport.load == LauncherLoad::Preparing) return false;
   if (g_launcherImport.load == LauncherLoad::ChooseDemo || g_launcherImport.load == LauncherLoad::Selected
       || g_launcherImport.load == LauncherLoad::Results) {
@@ -115,10 +287,13 @@ bool d2dOpenDemoPath(std::filesystem::path path) {
     g_playback.abLoopEnabled = false;
     g_playback.abLoopStartTick = -1;
     g_playback.abLoopEndTick = -1;
-    g_playback.tickBookmarks.clear();
+    g_activeDemoFilePath = g_launcherImport.demo;
+    g_freeCamPath.clear();
+    tf2::native::main_internal::loadTickBookmarksSidecar(g_activeDemoFilePath, g_playback.tickBookmarks);
     g_launcherImport.progress = 0;
     g_launcherImport.skipAnalysis = false;
     g_launcherImport.selection = -2;
+    SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
     g_launcherImport.load = LauncherLoad::Analyzing;
     return true;
   }
@@ -176,20 +351,26 @@ bool d2dOpenDemoPath(std::filesystem::path path) {
 }
 
 void d2dOpenFileCallback(void*) {
-  if (!g_nativeUi || !g_productWindow) return;
+  if (!g_nativeUi || !g_productWindow || g_choosingDemoFile) return;
   if (g_launcherImport.load == LauncherLoad::Analyzing || g_launcherImport.load == LauncherLoad::Preparing) return;
   std::filesystem::path path;
-  if (chooseDemoFile(g_productWindow, path)) (void)d2dOpenDemoPath(path);
+  bool picked = false;
+  {
+    g_choosingDemoFile = true;
+    struct ResetGuard { ~ResetGuard() { g_choosingDemoFile = false; } } guard;
+    picked = chooseDemoFile(g_productWindow, path);
+  }
+  if (picked && IsWindow(g_productWindow)) (void)d2dOpenDemoPath(std::move(path));
 }
 
 void d2dOpenRecentCallback(void*, std::size_t index) {
-  if (!g_nativeUi) return;
+  if (!g_nativeUi || g_choosingDemoFile) return;
   const auto& recent = g_nativeUi->settings().recentDemos;
   if (index < recent.size()) (void)d2dOpenDemoPath(recent[index]);
 }
 
 void d2dSelectRecentCallback(void*, std::size_t index) {
-  if (!g_nativeUi || g_launcherImport.load == LauncherLoad::Inactive
+  if (!g_nativeUi || g_choosingDemoFile || g_launcherImport.load == LauncherLoad::Inactive
       || g_launcherImport.load == LauncherLoad::Analyzing || g_launcherImport.load == LauncherLoad::Preparing) return;
   const auto& recent = g_nativeUi->settings().recentDemos;
   if (index >= recent.size() || (recent[index] == g_launcherImport.demo
@@ -199,13 +380,13 @@ void d2dSelectRecentCallback(void*, std::size_t index) {
   g_launcherImport.progress = 0;
   g_launcherImport.skipAnalysis = false;
   g_launcherImport.selection = -2;
-  g_launcherImport.load = hasDemoAnalysisCache(g_launcherImport.demo)
+  g_launcherImport.load = queryRecentDemoMeta(g_launcherImport.demo).analyzed
     ? LauncherLoad::Analyzing
     : LauncherLoad::Selected;
 }
 
 void d2dAnalyzeDemoCallback(void*, int selectedRecent) {
-  if (!g_nativeUi || g_launcherImport.load == LauncherLoad::Analyzing
+  if (!g_nativeUi || g_choosingDemoFile || g_launcherImport.load == LauncherLoad::Analyzing
       || g_launcherImport.load == LauncherLoad::Preparing) {
     return;
   }
@@ -293,7 +474,13 @@ bool d2dActivateRowCallback(void*, std::size_t index) {
   pause.source = "d2d-results";
   applyPlaybackRequest(pause);
   if (activation.row.switchesPlayer && activation.row.entity >= 0) {
-    g_spectateManualTarget = activation.row.entity;
+    if (g_recordingClassification.kind == tf2::native::DemoRecordingKind::Pov
+        && g_recordingClassification.recorderEntityIndex > 0
+        && activation.row.entity == g_recordingClassification.recorderEntityIndex) {
+      followQueuePush(tf2::native::FollowAction::BackToPov, -1, 0);
+    } else {
+      g_spectateManualTarget = activation.row.entity;
+    }
   }
   if (g_nativeUi->snapshot().screen == tf2::native::UiScreen::ImportReview) {
     (void)g_nativeUi->confirmImport();
@@ -330,9 +517,11 @@ void d2dWorkspaceDataCallback(void*, tf2::native::D2dWorkspaceInput& input) {
   }
   if (!g_launcherImport.skipAnalysis) {
     input.timeline = &tf2::native::main_internal::uiShellMatchTimeline();
-    input.anomalies = tf2::native::main_internal::hudTimelineAnomalies();
+    input.anomaliesPtr = &tf2::native::main_internal::hudTimelineAnomalies();
     input.focus = tf2::native::main_internal::hudTimelineFocus();
-    input.view = tf2::native::main_internal::hudTimelineView();
+    input.focusedAnomalyIndex = tf2::native::main_internal::hudTimelineFocusIndex();
+    input.viewPtr = &tf2::native::main_internal::hudTimelineViewRef();
+    input.viewSeq = tf2::native::main_internal::hudTimelineViewSeq();
     input.review = g_timelineReview.view();
   }
   // Task 7: the speed row shows the transport's own value; the shell never keeps
@@ -357,6 +546,8 @@ void d2dWorkspaceDataCallback(void*, tf2::native::D2dWorkspaceInput& input) {
   input.isPovDemo = g_recordingClassification.kind == tf2::native::DemoRecordingKind::Pov;
   input.povRecorderEntity = g_recordingClassification.recorderEntityIndex;
   input.povRecorderName = g_recordingClassification.recorderName;
+  input.entityHistoryGapCount = g_entityHistoryGapCount;
+  input.entityArchiveWriteFailed = tf2::native::entityHistoryArchiveWriteFailed();
   input.povTargetLeftPvs = g_povTargetLeftPvs;
   input.povHeldTargetDead = g_povHeldTargetDead;
   input.povHeldTargetName = g_povHeldTargetName;
@@ -704,11 +895,17 @@ void d2dActivateWorkspaceAnomaly(void*, int index) {
   if (!d2dSeekTickCallback(nullptr, playbackTick)) return;
   tf2::native::main_internal::hudSetTimelineFocusIndex(index);
   if (anomaly.entity >= 0) {
-    g_spectateManualTarget = anomaly.entity;
     if (g_recordingClassification.kind == tf2::native::DemoRecordingKind::Pov
-        && anomaly.entity != g_recordingClassification.recorderEntityIndex) {
-      g_povDesiredTargetEntity = anomaly.entity;
-      g_povHeldTargetDead = false;
+        && g_recordingClassification.recorderEntityIndex > 0
+        && anomaly.entity == g_recordingClassification.recorderEntityIndex) {
+      followQueuePush(tf2::native::FollowAction::BackToPov, -1, 0);
+    } else {
+      g_spectateManualTarget = anomaly.entity;
+      if (g_recordingClassification.kind == tf2::native::DemoRecordingKind::Pov
+          && anomaly.entity != g_recordingClassification.recorderEntityIndex) {
+        g_povDesiredTargetEntity = anomaly.entity;
+        g_povHeldTargetDead = false;
+      }
     }
   }
   tf2::native::PlaybackRequest pause;
@@ -771,10 +968,24 @@ void d2dToggleReviewCallback(void*) {
     return;
   }
   if (!g_playback.enabled) return;
-  g_timelineReview.startPaused(g_playback.tick + g_timelineReviewOffset, g_playback.tickRate);
-  traceFmt("review: active=%d reason=d2d-key-f12 index=%d items=%zu savedPlaybackTick=%d",
-    g_timelineReview.active() ? 1 : 0, 0, g_timelineReview.itemCount(),
-    static_cast<int>(g_playback.tick));
+  const auto& anomalies = tf2::native::main_internal::hudTimelineAnomalies();
+  if (anomalies.empty()) return;
+  std::vector<int> realIndices;
+  realIndices.reserve(anomalies.size());
+  for (std::size_t i = 0; i < anomalies.size(); ++i) {
+    if (!tf2::native::isHighlightTimelineKind(anomalies[i].kind)) {
+      realIndices.push_back(static_cast<int>(i));
+    }
+  }
+  if (realIndices.empty()) return;
+  const int cur = tf2::native::main_internal::hudTimelineFocusIndex();
+  int next = realIndices.front();
+  for (std::size_t i = 0; i < realIndices.size(); ++i) {
+    if (realIndices[i] > cur) { next = realIndices[i]; break; }
+  }
+  d2dActivateWorkspaceAnomaly(nullptr, next);
+  traceFmt("review: step-jump index=%d items=%zu playbackTick=%d",
+    next, anomalies.size(), static_cast<int>(g_playback.tick));
 }
 
 void d2dCancelImportCallback(void*) {

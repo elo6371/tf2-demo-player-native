@@ -3,7 +3,9 @@
         static std::size_t cachedMapNetPrecacheCount = static_cast<std::size_t>(-1);
         static std::size_t cachedMapNetPathsCount = static_cast<std::size_t>(-1);
         static std::uintptr_t cachedMapNetDemoPtr = 0;
-        if (cachedMapNetPrecacheCount != demoNetworkSummary.modelPrecache.size()
+        static std::uint64_t cachedMapNetSessionGen = 0;
+        if (cachedMapNetSessionGen != g_demoSessionGeneration
+            || cachedMapNetPrecacheCount != demoNetworkSummary.modelPrecache.size()
             || cachedMapNetPathsCount != mapNetworkModelPaths.size()
             || cachedMapNetDemoPtr != reinterpret_cast<std::uintptr_t>(demoNetworkSummary.modelPrecache.empty() ? nullptr : &*demoNetworkSummary.modelPrecache.begin())) {
           cachedMapNetPathByModelIdx.clear();
@@ -11,11 +13,19 @@
             const auto normP = tf2::native::normalizeModelPath(rawPath);
             if (mapNetworkModelPaths.count(normP)) cachedMapNetPathByModelIdx.emplace(mid, normP);
           }
+          cachedMapNetSessionGen = g_demoSessionGeneration;
           cachedMapNetPrecacheCount = demoNetworkSummary.modelPrecache.size();
           cachedMapNetPathsCount = mapNetworkModelPaths.size();
           cachedMapNetDemoPtr = reinterpret_cast<std::uintptr_t>(demoNetworkSummary.modelPrecache.empty() ? nullptr : &*demoNetworkSummary.modelPrecache.begin());
         }
-        const bool verifyRenderTrack = tf2::native::main_internal::traceActive();
+        static std::size_t s_cachedMapNetBaseDrawCount = 0;
+        static const bool verifyRenderTrack = (std::getenv("TF2_VERIFY_RENDER_TRACK") != nullptr);
+        if (reuseMapNet && s_cachedMapNetBaseDrawCount <= mapNetworkDraws.size()) {
+          mapNetworkDraws.resize(s_cachedMapNetBaseDrawCount);
+        } else {
+          mapNetworkEntities.clear();
+          mapNetworkDraws.clear();
+          sapperParents.clear();
         for (std::size_t entity = 0; entity < currentEntityStates.size(); ++entity) {
           const auto& state = currentEntityStates[entity];
           if (state.classId < 0) continue;
@@ -143,15 +153,20 @@
             }
           }
           std::copy(matrix.begin(), matrix.end(), draw.localPositionRows);
-          // Y-up animated door models (e.g. main_entrance_door.mdl, door_slide_large_dynamic.mdl)
-          // author both VVD bind vertices and bone[0] in Y-up model space (hull = (z, x, y)).
-          // Compose the model-to-Source basis permutation inside the already Source-space world matrix.
-          if (path == "models/props_well/main_entrance_door.mdl"
-              || path == "models/props_gameplay/door_slide_large_dynamic.mdl") {
-            // Both doors author VVD in Y-up space where +VVD X->+Source Y, +VVD Y->+Source Z, +VVD Z->+Source X.
+          // Note: Y-up animated door models (main_entrance_door.mdl, door_slide_large_dynamic.mdl,
+          // door_slide_small_dynamic.mdl) are skinned in main_frame_entities.h, where buildAnimationSkinMatrices
+          // already outputs Z-up model-space vertices and animates open/close slats. Applying a Y-up->Z-up
+          // basis permutation here would double-rotate skinned doors onto their side; unskinned fallback
+          // permutation is applied after the skinning pass only when !prop.skinningEnabled.
+          if (path == "models/props_gameplay/resupply_locker.mdl") {
+            // resupply_locker.vvd authors doors facing -Y while Source expects +X at angles="0 0 0".
+            // Compose +90 deg Z rotation: (x, y, z) -> (-y, x, z), i.e. col0' = col1, col1' = -col0.
             for (std::size_t row = 0; row < 3; ++row) {
               auto* basis = draw.localPositionRows + 4 * row;
-              std::rotate(basis, basis + 1, basis + 3);
+              const float c0 = basis[0];
+              const float c1 = basis[1];
+              basis[0] = c1;
+              basis[1] = -c0;
             }
           }
           // Map-model VVD positions are Source Z-up, including animated props
@@ -184,8 +199,64 @@
           // would resolve every map model to whatever leaf sits at the map
           // origin -- which is a real leaf, so it would answer with a cube and
           // look correct.
-          resolveLeafCube(matrix[3], matrix[7], matrix[11], draw);
+          {
+            struct MapPropLeafCache {
+              std::uint64_t gen = 0;
+              bool daLight = false;
+              bool valid = false;
+              float x = 0.0f, y = 0.0f, z = 0.0f;
+              bool hasLeafCube = false;
+              int leafCubeIndex = -1;
+              bool daSunVisible = false;
+              tf2::native::EntityLeafCubeAbsence absence{};
+              float color[6][3] = {};
+            };
+            static std::array<MapPropLeafCache, 2048> s_mapPropLeafCache{};
+            bool mpLeafHit = false;
+            if (entity < s_mapPropLeafCache.size()) {
+              const auto& lc = s_mapPropLeafCache[entity];
+              if (lc.valid && lc.gen == g_demoSessionGeneration && lc.daLight == g_cliLightingPresetDa) {
+                const float ldx = matrix[3] - lc.x;
+                const float ldy = matrix[7] - lc.y;
+                const float ldz = matrix[11] - lc.z;
+                if (ldx * ldx + ldy * ldy + ldz * ldz <= 1.0f) {
+                  draw.hasLeafCube = lc.hasLeafCube;
+                  draw.leafCubeIndex = lc.leafCubeIndex;
+                  draw.leafCubePoint[0] = matrix[3];
+                  draw.leafCubePoint[1] = matrix[7];
+                  draw.leafCubePoint[2] = matrix[11];
+                  draw.daSunVisible = lc.daSunVisible;
+                  draw.leafCubeAbsence = lc.absence;
+                  if (lc.hasLeafCube) std::memcpy(draw.leafCubeColor, lc.color, sizeof(draw.leafCubeColor));
+                  mpLeafHit = true;
+                }
+              }
+            }
+            if (!mpLeafHit) {
+              resolveLeafCube(matrix[3], matrix[7], matrix[11], draw);
+              if (entity < s_mapPropLeafCache.size()) {
+                auto& lc = s_mapPropLeafCache[entity];
+                lc.gen = g_demoSessionGeneration;
+                lc.daLight = g_cliLightingPresetDa;
+                lc.x = matrix[3]; lc.y = matrix[7]; lc.z = matrix[11];
+                lc.hasLeafCube = draw.hasLeafCube;
+                lc.leafCubeIndex = draw.leafCubeIndex;
+                lc.daSunVisible = draw.daSunVisible;
+                lc.absence = draw.leafCubeAbsence;
+                if (draw.hasLeafCube) std::memcpy(lc.color, draw.leafCubeColor, sizeof(lc.color));
+                lc.valid = true;
+              }
+            }
+          }
           mapNetworkDraws.push_back(std::move(draw));
+        }
+          s_cachedMapNetBaseDrawCount = mapNetworkDraws.size();
+          s_cachedMapNetTickGen = g_demoSessionGeneration;
+          s_cachedMapNetTick = sceneTickKnown ? sceneTick : -2;
+          s_cachedMapNetIdPass = idPassWithholdsProps;
+          s_cachedMapNetDaLight = g_cliLightingPresetDa;
+          s_cachedMapNetValid = sceneTickKnown
+            && entitySnapshotStatus == tf2::native::EntitySnapshotQueryStatus::Available;
         }
         if (sceneTickKnown && !idPassWithholdsProps
             && (demoNetworkSummary.projectileModelLimitTick < 0

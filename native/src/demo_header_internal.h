@@ -22,11 +22,14 @@ inline constexpr std::size_t kMaxViewSamples = 1048576u;
 
 class MessageBits {
 public:
-  explicit MessageBits(const std::vector<std::uint8_t>& bytes) : data_(bytes.data()), size_(bytes.size()), limitBits_(bytes.size() * 8) {}
-  MessageBits(const std::uint8_t* data, std::size_t size) : data_(data), size_(size), limitBits_(size * 8) {}
+  explicit MessageBits(const std::vector<std::uint8_t>& bytes) : data_(bytes.data()), size_(bytes.size()), limitBits_(bytes.size() * 8), effectiveLimit_(bytes.size() * 8) {}
+  MessageBits(const std::uint8_t* data, std::size_t size) : data_(data), size_(size), limitBits_(size * 8), effectiveLimit_(size * 8) {}
   std::size_t offsetBits() const { return offset_; }
   std::size_t remaining() const { return limitBits_ - offset_; }
-  void setMinimumRemaining(std::size_t minimum) { minimumRemaining_ = std::min(minimum, limitBits_ - offset_); }
+  void setMinimumRemaining(std::size_t minimum) {
+    minimumRemaining_ = std::min(minimum, limitBits_ - offset_);
+    effectiveLimit_ = limitBits_ - minimumRemaining_;
+  }
   // A reader over the next `count` bits of this one. Reads past that boundary
   // fail instead of walking into the next message: an svc_GameEvent body is
   // bounded by its own 11-bit length, and a malformed length must not be able
@@ -35,15 +38,22 @@ public:
     MessageBits view(*this);
     view.limitBits_ = offset_ + std::min(count, remaining());
     view.minimumRemaining_ = 0;
+    view.effectiveLimit_ = view.limitBits_;
     return view;
   }
+  inline bool read1(std::uint32_t& value) {
+    if (offset_ >= effectiveLimit_) return false;
+    value = (static_cast<std::uint32_t>(data_[offset_ >> 3]) >> (offset_ & 7u)) & 1u;
+    ++offset_;
+    return true;
+  }
   bool read(std::uint32_t count, std::uint32_t& value) {
-    if (count > 32 || count > remaining() || remaining() - count < minimumRemaining_) return false;
+    if (count > 32u || count > effectiveLimit_ - offset_) return false;
     value = 0;
     if (count == 0) return true;
 
-    const auto first = offset_ / 8;
-    const auto shift = static_cast<unsigned>(offset_ % 8);
+    const auto first = offset_ >> 3;
+    const auto shift = static_cast<unsigned>(offset_ & 7u);
     std::uint64_t word = 0;
     if (first + sizeof(word) <= size_) {
       std::memcpy(&word, data_ + first, sizeof(word));
@@ -121,12 +131,26 @@ public:
     for (std::size_t i = 0; i < maxLength; ++i) { std::uint32_t byte = 0; if (!read(8, byte)) return false; if (byte == 0) return true; value.push_back(static_cast<char>(byte)); }
     return false;
   }
-  bool skip(std::size_t count) { if (count > remaining() || remaining() - count < minimumRemaining_) return false; offset_ += count; return true; }
+  bool skip(std::size_t count) { if (count > effectiveLimit_ - offset_) return false; offset_ += count; return true; }
   void alignToByte() { offset_ = (offset_ + 7u) & ~std::size_t(7u); }
   bool readVarInt(std::uint32_t& value) {
     value = 0; for (std::uint32_t shift = 0; shift < 32; shift += 7) { std::uint32_t byte = 0; if (!read(8, byte)) return false; value |= (byte & 0x7fu) << shift; if ((byte & 0x80u) == 0) return true; } return false;
   }
   bool readBitVar(std::uint32_t& value) {
+    const std::size_t first = offset_ >> 3;
+    if (first + sizeof(std::uint64_t) <= size_ && offset_ + 2u <= effectiveLimit_) {
+      std::uint64_t word = 0;
+      std::memcpy(&word, data_ + first, sizeof(word));
+      word >>= (offset_ & 7u);
+      const std::uint32_t kind = static_cast<std::uint32_t>(word & 3u);
+      static constexpr std::uint32_t kWidths[4] = {4u, 8u, 12u, 32u};
+      static constexpr std::uint64_t kMasks[4] = {0xfull, 0xffull, 0xfffull, 0xffffffffull};
+      const std::uint32_t totalBits = 2u + kWidths[kind];
+      if (totalBits > effectiveLimit_ - offset_) return false;
+      value = static_cast<std::uint32_t>((word >> 2u) & kMasks[kind]);
+      offset_ += totalBits;
+      return true;
+    }
     std::uint32_t kind = 0; if (!read(2, kind)) return false;
     const std::uint32_t width = kind == 0 ? 4u : (kind == 1 ? 8u : (kind == 2 ? 12u : 32u));
     return read(width, value);
@@ -139,7 +163,7 @@ public:
   }
 private:
   const std::uint8_t* data_ = nullptr;
-  std::size_t size_ = 0; std::size_t offset_ = 0; std::size_t limitBits_ = 0; std::size_t minimumRemaining_ = 0;
+  std::size_t size_ = 0; std::size_t offset_ = 0; std::size_t limitBits_ = 0; std::size_t minimumRemaining_ = 0; std::size_t effectiveLimit_ = 0;
 };
 
 // Internal, cross-translation-unit declarations for the demo_header split. Each one
@@ -168,6 +192,24 @@ bool readGameEvent(MessageBits& bits, DemoNetworkSummary& summary, std::int32_t 
 bool readUserMessage(MessageBits& bits, DemoNetworkSummary& summary);
 bool readGameEventList(MessageBits& bits, DemoNetworkSummary& summary);
 const SendTableSchema* tableForClass(const DemoNetworkSummary& summary, std::uint32_t classId);
+inline const std::string* resolveServerClassName(const DemoNetworkSummary& summary, std::int32_t classId) {
+  if (classId < 0) return nullptr;
+  const std::size_t idx = static_cast<std::size_t>(classId);
+  if (idx < summary.serverClassSchemas.size()
+      && summary.serverClassSchemas[idx].id == static_cast<std::uint32_t>(classId)
+      && !summary.serverClassSchemas[idx].name.empty()) {
+    return &summary.serverClassSchemas[idx].name;
+  }
+  for (const auto& schema : summary.serverClassSchemas) {
+    if (schema.id == static_cast<std::uint32_t>(classId) && !schema.name.empty()) {
+      return &schema.name;
+    }
+  }
+  if (idx < summary.serverClassNames.size() && !summary.serverClassNames[idx].empty()) {
+    return &summary.serverClassNames[idx];
+  }
+  return nullptr;
+}
 void ensureSendTableWatchMasks(const SendTableSchema& table);
 std::uint32_t effectiveServerClassCount(const DemoNetworkSummary& summary);
 bool readSendPropValue(MessageBits& bits, const SendPropSchema& prop, EntityPropertyValue& value);

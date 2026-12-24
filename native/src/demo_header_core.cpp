@@ -44,6 +44,17 @@ std::string fixedString(const std::vector<std::uint8_t>& bytes, std::size_t offs
   return value;
 }
 
+std::string fixedUtf8String(const std::vector<std::uint8_t>& bytes, std::size_t offset, std::size_t length) {
+  std::size_t end = 0;
+  while (end < length && bytes[offset + end] != 0) ++end;
+  std::string value(reinterpret_cast<const char*>(bytes.data() + offset), end);
+  for (char& character : value) {
+    const unsigned char byte = static_cast<unsigned char>(character);
+    if (byte < 0x20 || byte == 0x7f) character = '_';
+  }
+  return value;
+}
+
 bool containsInsensitive(std::string value, const char* needle) {
   std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
   std::string wanted(needle);
@@ -86,7 +97,8 @@ bool parseDemoHeader(const std::vector<std::uint8_t>& bytes, DemoHeader& header)
   header.demoProtocol = readValue<std::int32_t>(bytes, 8);
   header.networkProtocol = readValue<std::int32_t>(bytes, 12);
   header.serverName = fixedString(bytes, 16, 260);
-  header.clientName = fixedString(bytes, 276, 260);
+  // Preserve UTF-8 Steam names so POV recorder fallback matches userInfo entries.
+  header.clientName = fixedUtf8String(bytes, 276, 260);
   header.mapName = fixedString(bytes, 536, 260);
   header.gameDirectory = fixedString(bytes, 796, 260);
   header.playbackTime = readValue<float>(bytes, 1056);
@@ -223,10 +235,23 @@ bool findDemoPacketAtOrBeforeTick(const DemoIndex& index, std::int32_t tick, Dem
     [](const DemoIndexEntry& candidate) { return candidate.command == 1 || candidate.command == 2; });
   if (firstPacket == index.entries.end()) return false;
   const std::int64_t absoluteTick = static_cast<std::int64_t>(firstPacket->tick) + tick;
+  // Entries are stored in chronological order; binary-search when sorted, fall back cleanly otherwise.
+  static const auto isPacket = [](const DemoIndexEntry& c) { return c.command == 1 || c.command == 2; };
+  const auto ub = std::upper_bound(firstPacket, index.entries.end(), absoluteTick,
+    [](std::int64_t t, const DemoIndexEntry& c) { return t < static_cast<std::int64_t>(c.tick); });
+  if (ub != firstPacket && (ub == index.entries.end() || ub->tick > absoluteTick)
+      && (ub - 1)->tick <= absoluteTick) {
+    for (auto it = ub; it != firstPacket;) {
+      --it;
+      if (isPacket(*it) && static_cast<std::int64_t>(it->tick) <= absoluteTick) {
+        entry = *it;
+        return true;
+      }
+    }
+  }
   bool found = false;
   for (const auto& candidate : index.entries) {
-    if ((candidate.command != 1 && candidate.command != 2)
-        || static_cast<std::int64_t>(candidate.tick) > absoluteTick) continue;
+    if (!isPacket(candidate) || static_cast<std::int64_t>(candidate.tick) > absoluteTick) continue;
     if (!found || candidate.tick > entry.tick
         || (candidate.tick == entry.tick && candidate.offset > entry.offset)) {
       entry = candidate;
@@ -273,10 +298,28 @@ bool indexDemoFile(const std::filesystem::path& path, const DemoHeader& header, 
   const std::uint64_t fileSize = view.size;
   const std::size_t prefixSize = header.demoProtocol >= 4 ? 6 : 5;
   constexpr std::size_t packetInfoSize = 76;
+  // Pure-C SEH helper guards mapped file reads against EXCEPTION_IN_PAGE_ERROR when
+  // an external process truncates or disconnects the demo file during indexing.
+  const auto sehReadBytes = [](const std::uint8_t* src, std::uint8_t* dst, std::size_t n) -> bool {
+    __try {
+      std::memcpy(dst, src, n);
+      return true;
+    } __except (GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR
+            || GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION
+        ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+      return false;
+    }
+  };
   const auto readI32Mem = [&](std::uint64_t off, std::int32_t& out) -> bool {
     if (off + 4u > fileSize) return false;
-    std::memcpy(&out, buf + off, 4u);
+    std::uint8_t raw[4]{};
+    if (!sehReadBytes(buf + off, raw, 4u)) return false;
+    std::memcpy(&out, raw, 4u);
     return true;
+  };
+  const auto readU8Mem = [&](std::uint64_t off, std::uint8_t& out) -> bool {
+    if (off >= fileSize) return false;
+    return sehReadBytes(buf + off, &out, 1u);
   };
   index.entries.reserve(static_cast<std::size_t>(fileSize / 512u + 64u));
   index.packetInSequence.reserve(static_cast<std::size_t>(fileSize / 600u + 64u));
@@ -284,12 +327,16 @@ bool indexDemoFile(const std::filesystem::path& path, const DemoHeader& header, 
   std::uint64_t cursor = 1072;
   while (cursor < fileSize) {
     const std::uint64_t commandOffset = cursor;
-    const std::uint8_t command = buf[cursor++];
+    std::uint8_t command = 0;
+    if (!readU8Mem(cursor, command)) { index.malformedOffset = static_cast<std::size_t>(cursor); index.error = "demo I/O read fault"; return false; }
+    ++cursor;
     std::int32_t tick = 0;
     if (command == 7 && fileSize - cursor == 3) {
-      tick = static_cast<std::int32_t>(buf[cursor])
-        | (static_cast<std::int32_t>(buf[cursor + 1]) << 8)
-        | (static_cast<std::int32_t>(buf[cursor + 2]) << 16);
+      std::uint8_t tail[3]{};
+      if (!sehReadBytes(buf + cursor, tail, 3u)) { index.malformedOffset = static_cast<std::size_t>(cursor); index.error = "demo I/O read fault"; return false; }
+      tick = static_cast<std::int32_t>(tail[0])
+        | (static_cast<std::int32_t>(tail[1]) << 8)
+        | (static_cast<std::int32_t>(tail[2]) << 16);
       cursor += 3;
     } else {
       if (!readI32Mem(cursor, tick)) { index.malformedOffset = static_cast<std::size_t>(cursor); index.error = "truncated command prefix"; return false; }
@@ -306,13 +353,14 @@ bool indexDemoFile(const std::filesystem::path& path, const DemoHeader& header, 
       cursor += packetInfoSize;
       std::int32_t inSequence = 0;
       std::int32_t outSequence = 0;
-      std::memcpy(&inSequence, buf + cursor, 4u);
-      std::memcpy(&outSequence, buf + cursor + 4u, 4u);
+      if (!readI32Mem(cursor, inSequence) || !readI32Mem(cursor + 4u, outSequence)) {
+        index.malformedOffset = static_cast<std::size_t>(commandOffset); index.error = "demo I/O read fault"; return false;
+      }
       index.packetInSequence.push_back(inSequence);
       index.packetOutSequence.push_back(outSequence);
       cursor += 8;
       std::int32_t length = 0;
-      std::memcpy(&length, buf + cursor, 4u);
+      if (!readI32Mem(cursor, length)) { index.malformedOffset = static_cast<std::size_t>(commandOffset); index.error = "demo I/O read fault"; return false; }
       if (length < 0) { index.malformedOffset = static_cast<std::size_t>(commandOffset); index.error = "invalid packet length"; return false; }
       cursor += 4; payloadOffset = cursor; payloadSize = static_cast<std::uint64_t>(length); ++index.packetCount;
     } else if (command == 3 || command == 7) {

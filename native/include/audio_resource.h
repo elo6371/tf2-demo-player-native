@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -105,6 +106,9 @@ struct WavPcmData {
   // The file's own loop points, in sample frames; absent on the overwhelming
   // majority of sounds. parseWav fills it from 'cue ' and 'smpl' chunks.
   WavLoopInfo loop;
+  // Optional immutable pre-converted interleaved stereo float32 frames at
+  // sampleRate so real-time mixing avoids per-play allocations and conversion.
+  std::shared_ptr<const std::vector<float>> stereoFloatCache;
   bool valid = false;
   std::string error;
 };

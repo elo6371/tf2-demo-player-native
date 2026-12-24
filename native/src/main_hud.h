@@ -50,7 +50,14 @@ struct HudDamageEvent {
   bool playerVictim;
   bool crit = false;
   bool minicrit = false;
+  // True only for synthesized SourceTV m_iHealth-drop fallback events.
+  bool attackerUnknown = false;
+  bool isHeal = false;
 };
+
+void hudSetRecordingClassification(const DemoRecordingClassification& recording);
+void hudClearRecordingClassification();
+const DemoRecordingClassification* hudRecordingClassification();
 
 std::vector<HudDamageEvent> hudCollectDamageEvents(const DemoNetworkSummary& summary);
 void hudUpdateSceneText(Renderer& renderer, const DemoNetworkSummary& summary,
@@ -58,7 +65,8 @@ void hudUpdateSceneText(Renderer& renderer, const DemoNetworkSummary& summary,
     std::int32_t sceneTick, std::int32_t sceneEntryTick, std::int32_t firstPacketTick, double tickRate,
     bool showNames, bool stackDamageNumbers,
     bool (*readIntSlot)(const EntityState&, const char*, std::int32_t&),
-    const std::function<PlayerVisibility(std::uint16_t)>& playerVisibilityAtTick);
+    const std::function<PlayerVisibility(std::uint16_t)>& playerVisibilityAtTick,
+    const DemoRecordingClassification* recordingOverride = nullptr);
 
 // ---------------------------------------------------------------- HUD state
 extern tf2::native::HudState g_hud;
@@ -131,7 +139,10 @@ int hudTimelineReviewButtonAt(int clientX, int clientY);
 // composes for the HUD, so it reads them back instead of building a second copy.
 const std::vector<tf2::native::TimelineHudAnomaly>& hudTimelineAnomalies();
 tf2::native::TimelineHudFocus hudTimelineFocus();
+int hudTimelineFocusIndex();
 tf2::native::TimelineHudView hudTimelineView();
+const tf2::native::TimelineHudView& hudTimelineViewRef();
+std::uint64_t hudTimelineViewSeq();
 
 void hudSetTimelineMotionCensus(const tf2::native::DemoMotionCensus& census);
 void hudSetTimelineFollowEntity(std::int32_t entity);

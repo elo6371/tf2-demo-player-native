@@ -80,6 +80,30 @@ bool findViewModelSwitchSequence(
   float playbackRate = 0.0f,
   const std::string& weaponModelHint = std::string());
 
+bool viewModelSequenceMatchesWeapon(
+  const std::string& sequenceLabel,
+  const std::string& weaponModelHint);
+
+std::int32_t findViewModelIdleSequence(
+  const AnimationBinding* binding,
+  const std::string& weaponModelHint);
+
+enum class ViewModelActionKind : std::uint8_t {
+  AttackPrimary = 0,
+  AttackSecondary,
+  ReloadStart,
+  ReloadLoop,
+  ReloadEnd,
+};
+
+bool findViewModelActionSequence(
+  const AnimationBinding* binding,
+  const std::string& weaponModelHint,
+  ViewModelActionKind kind,
+  std::int32_t variantSeed,
+  float tickRate,
+  ViewModelSwitchSequenceInfo& out);
+
 struct WeaponSwitchState {
   std::int32_t lastWeaponEntityIndex = -1;
   std::string lastArmsModelPath;

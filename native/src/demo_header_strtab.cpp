@@ -609,11 +609,11 @@ bool readDemoStringTablesPayload(const std::vector<std::uint8_t>& payload,
       summary.stringTableMaxEntries[static_cast<std::uint32_t>(summary.stringTableCount)] = entryCount;
     }
     if (summary.stringTableNames.size() < 32u) summary.stringTableNames.push_back(name);
-    if (name == "soundprecache") {
+    if (name == "soundprecache" && summary.soundPrecacheTableId == 0xffffffffu) {
       summary.soundPrecacheTableId = static_cast<std::uint32_t>(summary.stringTableCount);
       summary.soundPrecacheMaxEntries = entryCount;
     }
-    if (name == "userinfo") {
+    if (name == "userinfo" && summary.userInfoTableId == 0xffffffffu) {
       summary.userInfoTableId = static_cast<std::uint32_t>(summary.stringTableCount);
       summary.userInfoMaxEntries = entryCount;
       // dem_stringtables does not declare fixed-size user data; each entry

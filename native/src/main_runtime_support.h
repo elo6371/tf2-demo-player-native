@@ -1,3 +1,6 @@
+#include "main_frame_prop_flags.h"
+#include "free_cam_path.h"
+#include "main_clip_tools.h"
 #pragma once
 // Modularized from main.cpp: runtime helper structs, path/asset/mesh/material helpers.
 namespace {
@@ -93,6 +96,7 @@ bool g_povHeldTargetDead = false;
 std::int32_t g_povDesiredTargetEntity = -1;
 std::string g_povHeldTargetName;
 tf2::native::DemoRecordingClassification g_recordingClassification;
+std::size_t g_entityHistoryGapCount = 0;
 std::chrono::steady_clock::time_point g_povWorkspaceOpenedAt;
 bool g_povWorkspaceTimerStarted = false;
 enum class WorkspaceDeathView { Killer = 1, Teammate, Hold };
@@ -327,6 +331,9 @@ tf2::native::FreeCamMouseLockState g_freeCamLock;
 std::int32_t g_fullscreenFreeTarget[2] = {-1, -1};
 bool g_freeCameraSmoothEnabled = true;
 float g_freeCameraSpeedScale = 1.0f;
+tf2::native::main_internal::FreeCamPath g_freeCamPath;
+std::filesystem::path g_activeDemoFilePath;
+std::string g_activeMapName;
 bool g_rawFreeLookActive = false;
 tf2::native::FreeCameraDampedLook g_freeCameraDampedLook;
 bool g_cameraSplineSmoothEnabled = true;
@@ -1217,6 +1224,10 @@ bool handleFollowAction(tf2::native::FollowAction action, std::int32_t entity,
     g_povHoldCamera.valid = false;
     g_povDesiredTargetEntity = -1;
     g_povHeldTargetName.clear();
+    // Clear death-camera lock and pending manual pick so returning to POV actually switches.
+    g_workspaceDeathCamera.valid = false;
+    g_workspaceDeathCamera.observedDead = false;
+    g_spectateManualTarget = -1;
     if (g_povDemoHasRecorderView) g_cameraDemoViewUsable = true;
     g_followTarget = tf2::native::FollowTarget();
     g_followState = FollowState::Unset;
