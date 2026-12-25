@@ -1,12 +1,19 @@
-# TF2 Demo Player Native (v0.1.3)
+# TF2 Demo Player Native (v0.1.5)
 
 A standalone, Windows-native Team Fortress 2 demo (`.dem`) player built specifically for **6s (6v6) and Highlander (HL) competitive match review** — powered by C++17, Win32, Direct2D, and Direct3D 11, with **zero Source engine dependency**.
 
-> **Official Release:** `v0.1.3` · GPL-3.0-only · No Valve source code or TF2 game assets included.
+> **Official Release:** `v0.1.5` · GPL-3.0-only · No Valve source code or TF2 game assets included.
 
 ## Purpose
 
 **TF2 Demo Player Native** is designed for players, teams, and casters who need to review **6s and Highlander (HL)** POV and SourceTV demos quickly without launching `tf2.exe`. Drop a `.dem` file to inspect match stats and anomaly frames in seconds, scrub timelines, switch viewpoints freely, and review team fights directly on your desktop.
+
+## What's New in v0.1.5
+
+- **Default 240Hz Smooth Playback**: Removed manual FPS caps in favor of a default 240Hz target with sub-tick first-person camera smoothing.
+- **Teamfight FPS & Stability**: Major CPU optimizations for 24-player teamfights, plus security & memory hardening.
+- **Dynamic Map Props & States**: Payload checkpoint signs, roll-up doors, and stage gates (e.g. `pl_upward`) now update accurately with match progress.
+- **Review & Animation Fixes**: Instant spectate switching after seeking while observing a dead player; fixed Heavy third-person minigun upward-pitch bug; includes Highlights tab (Airshots, 15s Multi-Kills, Uber Drops, Air Headshots), green heal numbers, Timeline display toggles, and background Batch Demo Scanner with POV-first sorting.
 
 ## Missing Competitive Maps?
 
@@ -18,7 +25,7 @@ Place downloaded `.bsp` files into your local `Team Fortress 2/tf/download/maps/
 
 ## Quick Start
 
-1. Download `tf2-demo-player-native-v0.1.3-win64.zip` from [Releases](https://github.com/elo6371/tf2-demo-player-native/releases/latest).
+1. Download `tf2-demo-player-native-v0.1.5-win64.zip` from [Releases](https://github.com/elo6371/tf2-demo-player-native/releases/latest).
 2. Extract anywhere and double-click `tf2_demo_native.exe`.
 3. On first launch, it automatically locates your local `Team Fortress 2/tf` folder (or lets you select it). Click the top-right language button to cycle **English / 한국어 / 中文**.
 4. Drag and drop any `.dem` file (or click **Open Demo**) to run quick analysis. Review anomalies or **Match Stats** first, then click **Play Demo** to open the 3D workspace.
@@ -70,9 +77,16 @@ Copyright (C) 2026 elo6371 and contributors. Licensed under **GPL-3.0-only** —
 
 ---
 
-## 中文介绍（v0.1.3）
+## 中文介绍（v0.1.5）
 
 **TF2 Demo Player Native** 是一款基于 C++17、Win32、Direct2D 和 Direct3D 11 开发的 Windows 原生《军团要塞 2》录像（`.dem`）播放器，**核心用途是为 6s（6v6）与 Highlander（HL）竞技比赛提供高效复盘工具**，无需启动游戏客户端或依赖 Source 引擎。
+
+### v0.1.5 核心更新亮点
+
+- **默认 240Hz 流畅渲染**：移除繁琐帧数选项，默认 240Hz 配合第一人称亚 tick 平滑插值。
+- **团战帧数与稳定性大幅提升**：深度优化多人团战 CPU 热点并完成底层内存与安全加固。
+- **地图动态机关同步**：推车指示牌、卷帘门、阶段门（如 `pl_upward`）随对局进度实时变化。
+- **复盘与动画修复**：修复观察阵亡玩家跳转时间轴后无法切视角、修复 Heavy 第三人称机枪莫名抬头；集成精彩时刻标签页（空爆/15秒多杀/Uber Drop/空中爆头）、绿色加血飘字、时间轴显示开关与后台批量 Demo 扫描库。
 
 ### 缺少地图怎么办？
 
@@ -84,7 +98,7 @@ Copyright (C) 2026 elo6371 and contributors. Licensed under **GPL-3.0-only** —
 
 ### 快速使用
 
-1. 前往 [Releases](https://github.com/elo6371/tf2-demo-player-native/releases/latest) 下载 `tf2-demo-player-native-v0.1.3-win64.zip` 并解压。
+1. 前往 [Releases](https://github.com/elo6371/tf2-demo-player-native/releases/latest) 下载 `tf2-demo-player-native-v0.1.5-win64.zip` 并解压。
 2. 双击 `tf2_demo_native.exe`，程序会自动定位本机 `Team Fortress 2/tf` 目录（支持 中文 / English / 한국어 三语循环切换，可在右上角或工作区左下角一键切换）。
 3. 拖入或点击 **Open Demo（打开 Demo）** 即可快速分析异常帧与对局数据；确认后点击 **Play Demo（播放 Demo）** 进入 3D 复盘工作区。
 
@@ -120,9 +134,16 @@ Copyright (C) 2026 elo6371 and contributors. Licensed under **GPL-3.0-only** —
 
 ---
 
-## 한국어 안내 (v0.1.3)
+## 한국어 안내 (v0.1.5)
 
 **TF2 Demo Player Native**는 C++17, Win32, Direct2D, Direct3D 11 기반으로 제작된 **《팀 포트리스 2(Team Fortress 2)》 6s / 하이랜더(HL) 경쟁전 복기 전용 Windows 네이티브 데모(`.dem`) 플레이어**입니다. `tf2.exe`를 실행하거나 Source 엔진에 의존하지 않고 독립 실행되며, `.dem` 파일을 끌어다 놓는 것만으로 경기 통계·이상 프레임 분석과 3D 리플레이 복기를 즉시 진행할 수 있습니다.
+
+### v0.1.5 주요 업데이트
+
+- **기본 240Hz 부드러운 재생**: 수동 프레임 제한을 제거하고 기본 240Hz 및 1인칭 서브틱 스무딩 적용.
+- **한타 프레임 및 안정성 대폭 개선**: 24인 한타 구간 CPU 병목 최적화 및 메모리/보안 강화.
+- **동적 맵 오브젝트 동기화**: `pl_upward` 등 페이로드 표지판·셔터·게이트 상태 변화 정확히 반영.
+- **복기 및 애니메이션 수정**: 사망 플레이어 관전 중 타임라인 이동 시 시점 전환 불가 수정, 헤비 3인칭 조준 상향 버그 수정, 하이라이트 탭·초록색 힐 수치·타임라인 표시 토글·배치 데모 스캐너 포함.
 
 ### 로컬에 경쟁전 맵이 없는 경우
 
@@ -134,7 +155,7 @@ Copyright (C) 2026 elo6371 and contributors. Licensed under **GPL-3.0-only** —
 
 ### 빠른 시작
 
-1. [Releases](https://github.com/elo6371/tf2-demo-player-native/releases/latest)에서 `tf2-demo-player-native-v0.1.3-win64.zip`을 다운로드해 압축을 해제합니다.
+1. [Releases](https://github.com/elo6371/tf2-demo-player-native/releases/latest)에서 `tf2-demo-player-native-v0.1.5-win64.zip`을 다운로드해 압축을 해제합니다.
 2. `tf2_demo_native.exe`를 실행하면 로컬 `Team Fortress 2/tf` 폴더를 자동으로 탐색합니다. 우측 상단(또는 작업 공간 좌측 하단) 언어 버튼으로 **한국어 / English / 中文**을 순환 전환할 수 있습니다.
 3. `.dem` 파일을 창에 끌어다 놓거나 **열기(Open Demo)**로 불러와 이상 항목과 경기 통계를 확인한 뒤, **데모 재생(Play Demo)**을 눌러 3D 복기 작업 공간에 진입하세요.
 
