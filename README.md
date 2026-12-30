@@ -10,7 +10,6 @@ A standalone, Windows-native Team Fortress 2 demo (`.dem`) player built specific
 
 ## What's New in v0.1.7
 
-- **In-Player Display & Quality Control Center**: Redesigned `680×524` DIP dual-column Direct2D + DirectWrite popover directly inside the workspace — adjust **Quality Preset, MSAA, Render Scale, Anisotropic Filtering, Model LOD, VSync, Hi-Res Trails, Extended Taunts, Taunt 3P Camera**, and overlay toggles on the fly (`playerSightLines` default ON, `stickyBlastRadius` default OFF).
 - **Explosion Spheres & Grounded Sticky Blast Radius**: Team-colored (RED/BLU) fading explosion spheres synced to demo speed (including slow motion), plus optional translucent outer (`146 HU`) and 50% high-damage core (`73 HU`) range spheres displayed **only** for stickies resting on the ground.
 - **Taunt, Viewmodel & Cosmetic Sync Fixes**:
   - Added lazy-loaded `scenes/scenes.image` (VSIF v2) taunt sequence lookup (`SceneTauntResolver`), accurate weapon hiding during taunts, and fixed 1P taunt camera lock & right-click artifacts.
@@ -94,7 +93,6 @@ Copyright (C) 2026 elo6371 and contributors. Licensed under **GPL-3.0-only** —
 
 ### v0.1.7 核心更新亮点
 
-- **播放器内「显示与画质控制」中心**：全新 `680×524` DIP 双栏 Direct2D + DirectWrite 浮窗，播放时可直接调整 **画质预设、MSAA 抗锯齿、渲染缩放、各向异性过滤、模型细节 (LOD)、垂直同步、高精度轨迹、扩展嘲讽、嘲讽自动第三人称** 及各类叠加层（默认开启玩家视线方向线，默认关闭粘弹爆炸范围）。
 - **爆炸效果与地面粘弹爆炸范围**：红/蓝队渐变消失爆炸小球（随播放倍速和慢放同步衰减），可选显示仅针对**落地粘弹**的半透明范围球（外圈 `146 HU` + 50% 高伤核心 `73 HU`）。
 - **嘲讽、武器视角与饰品同步修复**：
   - 通过 `scenes/scenes.image`（VSIF v2）按需解析真实嘲讽序列（`SceneTauntResolver`），修正嘲讽时武器隐藏逻辑与第一人称嘲讽锁定/右键异常。
@@ -162,7 +160,6 @@ Copyright (C) 2026 elo6371 and contributors. Licensed under **GPL-3.0-only** —
 
 ### v0.1.7 주요 업데이트
 
-- **플레이어 내 「표시 및 화질 제어」 센터**: 작업 공간에서 바로 여는 `680×524` DIP 2단 Direct2D + DirectWrite 패널 — **화질 프리셋, MSAA, 렌더 스케일, 이방성 필터링, 모델 LOD, 수직 동기화, 고정밀 궤적, 확장 도발, 도발 3인칭 시점** 및 오버레이 옵션을 즉시 조정(`playerSightLines` 기본 ON, `stickyBlastRadius` 기본 OFF).
 - **폭발 구체 & 바닥 점착 폭탄 폭발 범위**: 재생 속도(슬로모션 포함)에 맞춰 페이드되는 RED/BLU 폭발 구체와, 바닥에 놓인 점착 폭탄에만 표시되는 반투명 범위(`146 HU` 외곽 / `73 HU` 고피해 코어) 옵션 추가.
 - **도발, 뷰모델 및 장식 동기화 수정**: `scenes/scenes.image` 기반 도발 시퀀스 해석(`SceneTauntResolver`), 도발 중 무기 숨김 및 1인칭 시점 버그 수정, 근접/활 1·3인칭 방향 수정, 빨리감기 후 장식 지연 및 스카웃 스캐터건 장전 레버 깜빡임 해결.
 - **듀얼 창, 타임라인, 재진입 및 킬피드 아이콘 수정**: 보조 창 흐림 및 `WM_DPICHANGED` 수정, 캐시 열기 시 시선 회전 속도(`视角转速`) 곡선 복구(`DMAK`), 런처 복귀 후 **데모 재생** 재진입 수정, 재진입·데모 전환 시 킬피드 무기 아이콘 누락 수정.
